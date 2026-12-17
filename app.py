@@ -28,6 +28,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -39,7 +40,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 TOKEN = secrets.token_urlsafe(24)          # required on every change (POST)
@@ -735,6 +736,310 @@ def self_update():
     print(f"Done: {VERSION} → {new}. Reload the page in your browser.")
 
 
+# ---------------------------------------------------------------- one-click commands (app actions + tools)
+
+JOBS = {}
+JOB_LOCK = threading.Lock()
+HOST_RE = re.compile(r"[A-Za-z0-9.\-:]{1,253}")
+CONFIG_TESTS = {   # app name -> command that checks its config without restarting
+    "nginx": ["nginx", "-t"], "apache2": ["apache2ctl", "configtest"], "httpd": ["apachectl", "configtest"],
+    "ssh": ["sshd", "-t"], "sshd": ["sshd", "-t"], "smbd": ["testparm", "-s"], "nmbd": ["testparm", "-s"],
+    "samba": ["testparm", "-s"], "named": ["named-checkconf"], "bind9": ["named-checkconf"],
+    "haproxy": ["haproxy", "-c", "-f", "/etc/haproxy/haproxy.cfg"],
+    "caddy": ["caddy", "validate", "--config", "/etc/caddy/Caddyfile"], "postfix": ["postfix", "check"],
+    "dnsmasq": ["dnsmasq", "--test"], "fail2ban": ["fail2ban-client", "-t"], "squid": ["squid", "-k", "parse"],
+    "unbound": ["unbound-checkconf"], "lighttpd": ["lighttpd", "-tt", "-f", "/etc/lighttpd/lighttpd.conf"],
+}
+
+
+def shown(step):
+    if callable(step):
+        return getattr(step, "shown", "")
+    return " ".join(shlex.quote(x) for x in step)
+
+
+def py_step(text):
+    """Mark a Python helper with the shell command it stands for (for display)."""
+    def wrap(fn):
+        fn.shown = text
+        return fn
+    return wrap
+
+
+def owning_package(path):
+    if not path or not shutil.which("dpkg"):
+        return ""
+    for p in (path, os.path.realpath(path)):
+        code, out, _ = run_full(["dpkg", "-S", p])
+        if code == 0 and ":" in out:
+            return out.split(":")[0].split(",")[0].strip()
+    return ""
+
+
+def act(id, title, desc, steps, confirm="", danger=False, group="", param=None):
+    return {"id": id, "title": title, "desc": desc, "steps": steps, "confirm": confirm,
+            "danger": danger, "group": group, "param": param}
+
+
+def apt_steps(pkg):
+    return [["apt-get", "install", "--only-upgrade", "-y", "-o", "Dpkg::Options::=--force-confold", pkg]]
+
+
+def app_actions(kind, name):
+    check_name(kind, name)
+    acts = []
+    if kind == "service":
+        unit = name + ".service"
+        props = {}
+        for line in run(["systemctl", "show", unit, "-p",
+                         "ExecStart,MainPID,UnitFileState,CanReload,FragmentPath"]).splitlines():
+            k, _, v = line.partition("=")
+            props[k] = v
+        m = re.search(r"path=([^ ;]+)", props.get("ExecStart", ""))
+        prog = m.group(1) if m else ""
+        pkg = owning_package(prog) or owning_package(props.get("FragmentPath", ""))
+        if pkg:
+            @py_step(f"apt-cache policy {pkg}")
+            def check():
+                code, out, err = run_full(["apt-cache", "policy", pkg])
+                inst = re.search(r"Installed: (\S+)", out)
+                cand = re.search(r"Candidate: (\S+)", out)
+                if inst and cand:
+                    i, c = inst.group(1), cand.group(1)
+                    head = (f"✓ Up to date ({i})" if i == c else
+                            f"⬆ Update available: {i} → {c}\n  Click 'Update {name}' to install it.")
+                    if UPD["checked"]:
+                        head += f"\n  (Package lists last refreshed {time.strftime('%Y-%m-%d %H:%M', time.localtime(UPD['checked']))})"
+                    out = head + "\n\n" + out
+                return out + err, code
+            acts.append(act("check", "Check for update", f"Compares the installed version of {pkg} with the newest one available.",
+                            [check], group="Update"))
+            acts.append(act("update", f"Update {name}", f"Installs the newest version of the {pkg} package. "
+                            "Your config files are kept.", apt_steps(pkg),
+                            confirm=f"Update {pkg} now? The app may restart for a moment.", group="Update"))
+        else:
+            acts.append(act("noupdate", "How do I update this?", "This app wasn't installed with apt, so it can't be updated "
+                            "from here. Update it the same way you installed it. This shows where its program lives.",
+                            [["systemctl", "cat", unit]], group="Update"))
+        base = name.split("@")[0]
+        test = CONFIG_TESTS.get(base) or CONFIG_TESTS.get(base.rstrip("d"))
+        if test and shutil.which(test[0]):
+            acts.append(act("test", "Test config", "Checks the config files for mistakes without restarting anything. "
+                            "Run this after editing a file and before restarting.", [test], group="Config"))
+        if props.get("CanReload") == "yes":
+            acts.append(act("reload", "Reload config", "Applies config changes without a full restart (no downtime).",
+                            [["systemctl", "reload", unit]], group="Config"))
+        if props.get("UnitFileState") == "enabled":
+            acts.append(act("disable", "Don't start at boot", "The app stays as it is now but won't start "
+                            "automatically next time the server boots.", [["systemctl", "disable", unit]],
+                            confirm=f"Stop {name} from starting at boot?", group="Startup"))
+        elif props.get("UnitFileState") in ("disabled", ""):
+            acts.append(act("enable", "Start at boot", "Makes the app start automatically every time the server boots.",
+                            [["systemctl", "enable", unit]], group="Startup"))
+        acts.append(act("status", "Full status", "Everything systemd knows: state, memory, recent log lines.",
+                        [["systemctl", "status", unit, "--no-pager", "-l"]], group="Info"))
+        acts.append(act("errors", "Recent errors only", "Only warnings and errors from the last 7 days.",
+                        [["journalctl", "-u", unit, "-p", "warning", "--since", "-7d", "-n", "100", "--no-pager"]], group="Info"))
+        pid = props.get("MainPID", "0")
+
+        @py_step(f"ss -tulpn | grep 'pid={pid},'")
+        def ports():
+            if pid in ("", "0"):
+                return "The app isn't running, so it has no open ports.", 0
+            code, out, err = run_full(["ss", "-tulpnH"])
+            lines = [l for l in out.splitlines() if f"pid={pid}," in l]
+            return ("\n".join(lines) if lines else "Not listening on any network port."), 0
+        acts.append(act("ports", "Network ports", "Which ports the app is listening on (e.g. 80 = web, 22 = SSH).",
+                        [ports], group="Info"))
+        if pkg:
+            acts.append(act("pkginfo", "Package info", f"Details about the {pkg} package: version, size, description.",
+                            [["dpkg", "-s", pkg]], group="Info"))
+        if props.get("UnitFileState") != "" and name in [a["name"] for a in list_apps() if a["status"] == "failed"]:
+            acts.append(act("resetfail", "Clear failed state", "Clears the red 'failed' mark after you've fixed the problem.",
+                            [["systemctl", "reset-failed", unit]], group="Startup"))
+        folders = guess_folders(name)
+    else:
+        out = run(["docker", "inspect", name])
+        if not out:
+            raise ApiError(404, "container not found")
+        d = json.loads(out)[0]
+        image = d.get("Config", {}).get("Image", "")
+        labels = d.get("Config", {}).get("Labels") or {}
+        wd = labels.get("com.docker.compose.project.working_dir")
+        files = labels.get("com.docker.compose.project.config_files")
+        proj = labels.get("com.docker.compose.project")
+        compose = ["docker", "compose"] if run_full(["docker", "compose", "version"])[0] == 0 else (
+            ["docker-compose"] if shutil.which("docker-compose") else None)
+        if wd and files and proj and compose:
+            fargs = sum((["-f", f] for f in files.split(",")), [])
+            base = compose + ["--project-directory", wd] + fargs + ["-p", proj]
+            acts.append(act("update", f"Update {name}", "Downloads the newest image and recreates the container with it. "
+                            "Your data in volumes is kept.", [base + ["pull"], base + ["up", "-d"]],
+                            confirm=f"Update {name}? It will restart for a moment.", group="Update"))
+        else:
+            acts.append(act("update", "Download newest image", f"Pulls the newest {image}. This container was made with "
+                            "'docker run', so after this you'd recreate it with the same options to use the new image.",
+                            [["docker", "pull", image]], group="Update"))
+        acts.append(act("stats", "Resource usage", "CPU, memory, network and disk use right now.",
+                        [["docker", "stats", "--no-stream", name]], group="Info"))
+        acts.append(act("top", "Processes inside", "Programs running inside the container.",
+                        [["docker", "top", name]], group="Info"))
+        acts.append(act("ports", "Network ports", "Which ports on the server lead into this container.",
+                        [["docker", "port", name]], group="Info"))
+        pol = d.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") or "no"
+        if pol in ("no", ""):
+            acts.append(act("autostart", "Start at boot", "Makes Docker start this container automatically after a reboot "
+                            "or crash (unless you stopped it yourself).",
+                            [["docker", "update", "--restart", "unless-stopped", name]], group="Startup"))
+        else:
+            acts.append(act("noautostart", "Don't start at boot", "Docker won't start this container automatically anymore.",
+                            [["docker", "update", "--restart", "no", name]], confirm=f"Stop {name} from starting at boot?",
+                            group="Startup"))
+        folders = [m["Source"] for m in d.get("Mounts", []) if m.get("Source") and os.path.isdir(m["Source"])]
+    if folders:
+        acts.append(act("du", "Disk space used", "How much space the app's folders take up.",
+                        [["du", "-sh"] + folders[:8]], group="Info"))
+    return acts
+
+
+def server_tools():
+    t = []
+    t.append(act("health", "Quick health check", "Uptime, memory and free disk space at a glance.",
+                 [["uptime"], ["free", "-h"], ["df", "-h", "-x", "tmpfs", "-x", "devtmpfs", "-x", "overlay", "-x", "squashfs"]],
+                 group="Health"))
+    t.append(act("failed", "Failed services", "Lists anything that crashed or failed to start.",
+                 [["systemctl", "--failed", "--no-pager"]], group="Health"))
+    if shutil.which("dmesg"):
+        t.append(act("dmesg", "Hardware & kernel warnings", "Recent warnings from the Linux kernel: disk errors, "
+                     "overheating, USB problems and so on.", [["dmesg", "--level=err,warn", "-T"]], group="Health"))
+    if shutil.which("smartctl"):
+        disks = sorted(disk_models())
+        t.append(act("smart", "Disk health (SMART)", "Asks each drive whether it thinks it's healthy.",
+                     [["smartctl", "-H", "/dev/" + d] for d in disks], group="Health"))
+    else:
+        t.append(act("smartinstall", "Install disk health tool", "Installs smartmontools so the dashboard can check "
+                     "whether your drives are healthy.", [["apt-get", "install", "-y", "smartmontools"]],
+                     confirm="Install smartmontools?", group="Health"))
+    if shutil.which("sensors"):
+        t.append(act("sensors", "All temperature sensors", "Every temperature and fan sensor the system can read.",
+                     [["sensors"]], group="Health"))
+
+    @py_step("du -xh --max-depth=1 FOLDER | sort -hr | head -20")
+    def bigdirs(path="/"):
+        full = safe_path(path)
+        if not os.path.isdir(full):
+            return "That folder doesn't exist.", 1
+        code, out, err = run_full(["du", "-xh", "--max-depth=1", full], timeout=600)
+        units = {"K": 1, "M": 2, "G": 3, "T": 4, "P": 5}
+
+        def key(line):
+            sz = line.split("\t")[0]
+            try:
+                return float(sz[:-1]) * 1024 ** units.get(sz[-1], 0) if sz[-1] in units else float(sz)
+            except ValueError:
+                return 0
+        lines = sorted((l for l in out.splitlines() if "\t" in l), key=key, reverse=True)[:20]
+        return "\n".join(lines) or err, 0
+    t.append(act("bigdirs", "Biggest folders", "Finds what's using up your disk space. Type a folder to look inside.",
+                 [bigdirs], group="Disk", param={"name": "path", "label": "Folder", "default": "/"}))
+    t.append(act("aptclean", "Clean up old packages", "Removes packages nothing needs anymore and clears the "
+                 "download cache. Safe and frees space.", [["apt-get", "autoremove", "-y"], ["apt-get", "clean"]],
+                 confirm="Remove unused packages and clear the cache?", group="Disk"))
+    t.append(act("journal", "Shrink old logs", "Shows how much space system logs use, then trims them to 200 MB.",
+                 [["journalctl", "--disk-usage"], ["journalctl", "--vacuum-size=200M"]],
+                 confirm="Trim system logs down to 200 MB?", group="Disk"))
+    if shutil.which("docker"):
+        t.append(act("dockerdf", "Docker disk usage", "Space used by Docker images, containers and volumes.",
+                     [["docker", "system", "df"]], group="Disk"))
+        t.append(act("dockerprune", "Docker cleanup", "Removes stopped containers, unused networks and old images "
+                     "nothing uses. Your volumes (data) are kept.", [["docker", "system", "prune", "-f"]],
+                     confirm="Remove stopped containers and unused images?", group="Disk"))
+    t.append(act("ips", "IP addresses", "This server's addresses on each network connection, and its gateway.",
+                 [["ip", "-brief", "address"], ["ip", "route"]], group="Network"))
+    t.append(act("listening", "Open ports", "Every program waiting for connections and the port it uses.",
+                 [["ss", "-tulpn"]], group="Network"))
+
+    @py_step("ping -c 4 HOST")
+    def ping(host="1.1.1.1"):
+        if not HOST_RE.fullmatch(host) or host.startswith("-"):
+            return "Please enter a plain address like google.com or 192.168.1.1", 1
+        code, out, err = run_full(["ping", "-c", "4", "-W", "3", host], timeout=30)
+        return out + err, code
+    t.append(act("ping", "Ping test", "Checks if the internet (or another machine) is reachable, and how fast.",
+                 [ping], group="Network", param={"name": "host", "label": "Address", "default": "1.1.1.1"}))
+    if shutil.which("ufw"):
+        t.append(act("ufw", "Firewall status", "Which ports the firewall lets in.", [["ufw", "status", "verbose"]],
+                     group="Network"))
+    t.append(act("who", "Who's logged in", "People connected right now, and the last logins.",
+                 [["who"], ["last", "-n", "15"]], group="Security"))
+    if shutil.which("fail2ban-client"):
+        t.append(act("f2b", "Blocked attackers (fail2ban)", "IP addresses fail2ban has banned for too many bad logins.",
+                     [["fail2ban-client", "status", "sshd"]], group="Security"))
+    t.append(act("reboot", "Restart server", "Reboots the whole server. The dashboard comes back by itself in a minute or two.",
+                 [["systemctl", "reboot"]], confirm="Really RESTART the whole server now?", danger=True, group="Power"))
+    t.append(act("poweroff", "Shut down server", "Turns the server off. You'll need to press its power button to turn it back on!",
+                 [["systemctl", "poweroff"]], confirm="Really SHUT DOWN the server? You'll need physical access to turn it back on.",
+                 danger=True, group="Power"))
+    return t
+
+
+def public(actions):
+    return [{k: v for k, v in a.items() if k != "steps"} | {"cmds": [shown(s) for s in a["steps"]]} for a in actions]
+
+
+def start_job(actions, action_id, param):
+    a = next((x for x in actions if x["id"] == action_id), None)
+    if not a:
+        raise ApiError(404, "unknown action")
+    if a["param"] and not isinstance(param, str):
+        param = a["param"]["default"]
+    job_id = secrets.token_hex(8)
+    job = {"title": a["title"], "output": "", "done": False, "code": None}
+    with JOB_LOCK:
+        JOBS[job_id] = job
+        for old in list(JOBS)[:-30]:
+            JOBS.pop(old, None)
+
+    def work():
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive", SYSTEMD_PAGER="", PAGER="cat")
+        code = 0
+        for step in a["steps"]:
+            cmd = shown(step) if not (callable(step) and a["param"]) else shown(step).replace(
+                a["param"]["name"].upper() if a["param"]["name"] != "path" else "FOLDER", shlex.quote(param))
+            job["output"] += f"$ {cmd}\n"
+            try:
+                if callable(step):
+                    text, code = step(param) if a["param"] else step()
+                    job["output"] += text.rstrip() + "\n"
+                else:
+                    p = subprocess.Popen(step, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+                    for line in p.stdout:
+                        job["output"] = (job["output"] + line)[-200_000:]
+                    code = p.wait()
+            except FileNotFoundError:
+                job["output"] += f"{step[0]}: command not installed\n"
+                code = 127
+            except ApiError as e:
+                job["output"] += str(e) + "\n"
+                code = 1
+            job["output"] += "\n"
+            if code not in (0, None) and step is not a["steps"][-1] and not callable(step):
+                job["output"] += f"Stopped: that step failed (code {code}).\n"
+                break
+        if code and os.geteuid() != 0:
+            job["output"] += "Tip: many of these need the dashboard to run with sudo.\n"
+        job["code"], job["done"] = code, True
+    threading.Thread(target=work, daemon=True).start()
+    return {"job": job_id}
+
+
+def get_job(job_id):
+    job = JOBS.get(job_id or "")
+    if not job:
+        raise ApiError(404, "job not found")
+    return job
+
+
 # ---------------------------------------------------------------- appearance (wallpaper, colors, font)
 
 WALLPAPERS = {
@@ -1058,6 +1363,7 @@ PAGE = r"""<!DOCTYPE html>
   #bellCount{position:absolute;top:-4px;right:-4px;background:var(--accent);color:#fff;font-size:11px;font-weight:700;
        min-width:18px;height:18px;border-radius:9px;display:flex;align-items:center;justify-content:center;padding:0 5px}
   #bellCount.bad{background:#eb3b5a}
+  #bellCount[hidden]{display:none}
   #notes{position:absolute;right:0;top:44px;width:340px;max-width:90vw;background:#fff;color:#222;border-radius:14px;
        box-shadow:0 12px 40px rgba(0,0,0,.35);overflow:hidden;z-index:6}
   #notes .nh{padding:12px 16px;font-weight:600;border-bottom:1px solid #eee}
@@ -1111,12 +1417,24 @@ PAGE = r"""<!DOCTYPE html>
   .fontsw.on,.iconsw.on{border-color:var(--accent)}
   .iconsw div{width:34px;height:34px;background:var(--accent)}
   code{background:rgba(0,0,0,.08);padding:1px 5px;border-radius:4px;font-size:12px}
+  .agroup{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:#c8cbe0;margin:18px 0 10px;font-weight:600}
+  .agroup:first-child{margin-top:0}
+  .agrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+  .acard{background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px 16px;display:flex;flex-direction:column;gap:8px}
+  .acard.danger{border:2px solid #eb3b5a}
+  .at{font-weight:600;font-size:15px}.ad{font-size:13px;color:#555;flex:1}
+  .acmd{font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#1b1d28;color:#9fd3a6;border-radius:8px;padding:7px 10px;overflow-x:auto;white-space:nowrap}
+  .arow{display:flex;gap:8px;align-items:center;justify-content:space-between}
+  .arow .find{max-width:180px}
+  .console{max-width:900px!important;height:75vh!important}
+  .console pre{flex:1;max-height:none}
+  .jst{font-size:13px;color:#888}.jst.ok{color:#1e8e3e;font-weight:600}.jst.bad{color:#d63031;font-weight:600}
   #toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#222;color:#fff;padding:10px 18px;
       border-radius:10px;font-size:14px;white-space:pre-wrap;max-width:90vw;z-index:9;display:none}
   #toast.err{background:#c0392b}
 </style></head><body>
 <header><h1 id="host">Server</h1>
-  <nav id="nav"><button class="pill on" data-t="apps">Apps</button><button class="pill" data-t="monitor">Monitor</button><button class="pill" data-t="files">Files</button><button class="pill" data-t="updates">Updates</button><button class="pill" data-t="settings" title="Settings">⚙</button><button class="pill bell" id="bell" title="Notifications">🔔<span id="bellCount" hidden></span></button><a class="pill" href="logout" style="text-decoration:none">Log out</a>
+  <nav id="nav"><button class="pill on" data-t="apps">Apps</button><button class="pill" data-t="monitor">Monitor</button><button class="pill" data-t="files">Files</button><button class="pill" data-t="tools">Tools</button><button class="pill" data-t="updates">Updates</button><button class="pill" data-t="settings" title="Settings">⚙</button><button class="pill bell" id="bell" title="Notifications">🔔<span id="bellCount" hidden></span></button><a class="pill" href="logout" style="text-decoration:none">Log out</a>
     <div id="notes" hidden></div></nav></header>
 <main>
   <section id="vApps">
@@ -1129,6 +1447,7 @@ PAGE = r"""<!DOCTYPE html>
   <section id="vMon" hidden></section>
   <section id="vUpd" hidden></section>
   <section id="vSet" hidden></section>
+  <section id="vTools" hidden></section>
 </main>
 <footer>Server GUI v__VERSION__</footer>
 <div id="toast"></div>
@@ -1168,6 +1487,7 @@ function route(){
   if(parts[0]==='monitor'){ show('monitor'); openMonitor(); }
   else if(parts[0]==='updates'){ show('updates'); loadUpdates(); }
   else if(parts[0]==='settings'){ show('settings'); openSettings(); }
+  else if(parts[0]==='tools'){ show('tools'); openTools(); }
   else if(parts[0]==='files'){
     show('files'); browse($('#mainBrowser'), new URLSearchParams(query||'').get('p') || '/', true);
   } else if(parts[0]==='app' && parts.length>=3){
@@ -1178,7 +1498,7 @@ function route(){
 }
 function show(view){
   VIEW = view;
-  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet'};
+  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', tools:'#vTools'};
   Object.entries(V).forEach(([k,sel]) => $(sel).hidden = k!==view);
   $('#nav').querySelectorAll('button.pill').forEach(b => b.classList.toggle('on', b.dataset.t===view));
 }
@@ -1254,7 +1574,7 @@ async function openApp(kind, name, tab){
         <button class="btn red" data-act="stop">■ Stop</button>
       </div>
     </div>
-    <div class="subtabs"><button class="pill" data-s="overview">Overview</button><button class="pill" data-s="logs">Logs</button><button class="pill" data-s="files">Files</button></div>
+    <div class="subtabs"><button class="pill" data-s="overview">Overview</button><button class="pill" data-s="logs">Logs</button><button class="pill" data-s="actions">⚡ Actions</button><button class="pill" data-s="files">Files</button></div>
     <div id="sub"></div>`;
   $('#back').onclick = () => go('#/apps');
   const star = () => { $('#star').textContent = isFav(a) ? '★' : '☆'; $('#star').classList.toggle('on', isFav(a)); };
@@ -1298,6 +1618,8 @@ function subTab(s){
       if($('#follow').checked) LOGTIMER = setInterval(load, 3000); };
     $('#refLogs').onclick = load; $('#nLines').onchange = load; $('#logFind').oninput = draw; $('#follow').onchange = live;
     load(); live();
+  } else if(s==='actions'){
+    loadAppActions();
   } else if(s==='files'){
     if(!DETAIL.paths.length){ sub.innerHTML = `<div class="card"><div class="empty">No config folders found for this app. Use the Files tab at the top to browse the whole server.</div></div>`; return; }
     sub.innerHTML = `<div class="chips">${DETAIL.paths.map((p,i)=>`<button class="chip" data-i="${i}">${p.dir?'📁':'📄'} ${esc(p.label)}</button>`).join('')}</div><div class="card" id="appBrowser"></div>`;
@@ -1628,6 +1950,62 @@ async function openSettings(){
     save({wallpaper:'night', accent:'#3b6ef5', font:'system', icons:'rounded', dim:35, color:'#1e2a4a'});
 }
 
+
+/* ---------- one-click commands (app Actions tab + Tools page) ---------- */
+function drawActions(el, actions, runBody){
+  const groups = [...new Set(actions.map(a => a.group))];
+  el.innerHTML = groups.map(g => `<h3 class="agroup">${esc(g)}</h3><div class="agrid">${actions.filter(a => a.group===g).map(a => `
+    <div class="acard ${a.danger?'danger':''}">
+      <div class="at">${esc(a.title)}</div><div class="ad">${esc(a.desc)}</div>
+      <div class="acmd" title="The Linux command this runs">${a.cmds.map(c => `<div>$ ${esc(c)}</div>`).join('')}</div>
+      <div class="arow">${a.param ? `<input class="find" data-param="${a.id}" value="${esc(a.param.default)}" placeholder="${esc(a.param.label)}" title="${esc(a.param.label)}">` : '<span></span>'}
+        <button class="btn ${a.danger?'red':'blue'}" data-run="${a.id}">${a.danger?'⚠ ':'▶ '}Run</button></div>
+    </div>`).join('')}</div>`).join('');
+  el.querySelectorAll('[data-run]').forEach(b => b.onclick = async () => {
+    const a = actions.find(x => x.id===b.dataset.run);
+    if(a.confirm && !confirm(a.confirm)) return;
+    const pe = el.querySelector(`[data-param="${a.id}"]`);
+    try {
+      const r = await call('api/run', {...runBody, id:a.id, param: pe ? pe.value.trim() : undefined});
+      showJob(r.job, a.title);
+    } catch(e){ toast(e.message, true); }
+  });
+}
+function showJob(id, title){
+  const m = document.createElement('div'); m.className = 'modal';
+  m.innerHTML = `<div class="card console"><div class="bar"><b style="flex:1">${esc(title)}</b><span id="jst" class="jst">⏳ Running…</span>
+    <button class="btn" data-copy>Copy</button><button class="btn" data-close>Close</button></div><pre>Starting…</pre></div>`;
+  document.body.appendChild(m);
+  const pre = m.querySelector('pre'); let stop = false;
+  const close = () => { stop = true; m.remove(); };
+  m.querySelector('[data-close]').onclick = close; m.onclick = e => { if(e.target===m) close(); };
+  m.querySelector('[data-copy]').onclick = () => navigator.clipboard?.writeText(pre.textContent).then(() => toast('Copied'));
+  const poll = async () => {
+    if(stop) return;
+    let j; try { j = await call('api/job?id='+enc(id)); } catch(e){ pre.textContent = e.message; return; }
+    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    pre.textContent = j.output || '…'; if(atBottom) pre.scrollTop = pre.scrollHeight;
+    const st = m.querySelector('#jst');
+    if(j.done){ st.textContent = j.code===0 ? '✓ Done' : `✗ Finished with a problem (code ${j.code})`; st.className = 'jst ' + (j.code===0?'ok':'bad');
+      if(VIEW==='app' && CUR) refreshApp(); }
+    else setTimeout(poll, 800);
+  };
+  poll();
+}
+async function loadAppActions(){
+  const sub = $('#sub'); sub.innerHTML = '<div class="empty" style="color:#ccc">Loading…</div>';
+  try { const r = await call(`api/actions?kind=${CUR.kind}&name=${enc(CUR.name)}`);
+        sub.innerHTML = '<div class="actions"></div>'; drawActions(sub.firstChild, r.actions, {kind:CUR.kind, name:CUR.name}); }
+  catch(e){ sub.innerHTML = `<div class="card"><div class="empty">${esc(e.message)}</div></div>`; }
+}
+async function openTools(){
+  $('#vTools').innerHTML = '<div class="empty" style="color:#ccc">Loading…</div>';
+  try { const r = await call('api/tools');
+        $('#vTools').innerHTML = (r.root ? '' : '<div class="banner warn">The dashboard isn\'t running with sudo, so many of these will say "permission denied".</div>') + '<div class="actions"></div>';
+        drawActions($('#vTools .actions'), r.actions, {tool:true}); }
+  catch(e){ toast(e.message, true); }
+}
+
 /* ---------- keep things fresh ---------- */
 setInterval(() => { if(document.hidden) return;
   if(VIEW==='apps'){ loadStats(); loadApps(); } }, 5000);
@@ -1762,6 +2140,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(404, "no wallpaper")
             with open(f, "rb") as fh:
                 self.send(200, fh.read(), mimetypes.guess_type(f)[0] or "image/jpeg")
+        elif url.path == "/api/actions":
+            self.send_json({"actions": public(app_actions(q.get("kind"), q.get("name")))})
+        elif url.path == "/api/tools":
+            self.send_json({"actions": public(server_tools()), "root": os.geteuid() == 0})
+        elif url.path == "/api/job":
+            self.send_json(get_job(q.get("id")))
         elif url.path == "/api/apps":
             self.send_json({"host": os.uname().nodename, "apps": list_apps()})
         elif url.path == "/api/app":
@@ -1805,7 +2189,13 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(min(length, 10 * 1024 * 1024)) or b"{}")
         except ValueError:
             raise ApiError(400, "bad request")
-        if path == "/api/kill":
+        if path == "/api/run":
+            if body.get("tool"):
+                acts = server_tools()
+            else:
+                acts = app_actions(body.get("kind"), body.get("name"))
+            self.send_json(start_job(acts, body.get("id"), body.get("param")))
+        elif path == "/api/kill":
             self.send_json(kill_process(body.get("pid"), body.get("signal")))
         elif path == "/api/updates/check":
             threading.Thread(target=check_updates, daemon=True).start()

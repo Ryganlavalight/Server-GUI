@@ -5,6 +5,11 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **Home screen:** iPhone-style grid of your services and Docker containers (green = running),
   live CPU / memory / disk / temperature, search, filters (Running / Stopped / Failed) and ★ favorites
 - **App screen:** overview, live logs with search, config files you can edit, Start / Restart / Stop
+- **⚡ Actions (on each app):** one-click Check for update / Update, Test config, Reload, Start at
+  boot, Full status, Recent errors, Network ports, Disk space used
+- **Tools:** everyday server commands: health check, failed services, kernel warnings, disk health,
+  biggest folders, cleanup, IP addresses, open ports, ping, firewall, who's logged in, restart/shut down.
+  Every button shows the real Linux command it runs, so you learn them as you go.
 - **Monitor:** a Task Manager: CPU (per core), memory, network, disks, storage, temperatures
   with live graphs, plus a process list where you can end tasks (hold Shift to force kill)
 - **Updates:** see available system updates (security ones flagged) and install them with one click
