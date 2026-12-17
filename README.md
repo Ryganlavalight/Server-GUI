@@ -2,9 +2,15 @@
 
 A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in the terminal.
 
-- **Home screen:** iPhone-style grid of your services and Docker containers (green = running)
-- **App screen:** overview, logs, config files you can edit, and Start / Restart / Stop buttons
-- **Files:** browse the whole server and edit text files (old versions are backed up automatically)
+- **Home screen:** iPhone-style grid of your services and Docker containers (green = running),
+  live CPU / memory / disk / temperature, search, filters (Running / Stopped / Failed) and ★ favorites
+- **App screen:** overview, live logs with search, config files you can edit, Start / Restart / Stop
+- **Monitor:** a Task Manager: CPU (per core), memory, network, disks, storage, temperatures
+  with live graphs, plus a process list where you can end tasks (hold Shift to force kill)
+- **Updates:** see available system updates (security ones flagged) and install them with one click
+- **🔔 Notifications:** updates waiting, restart required, failed apps, disk almost full, running hot
+- **Files:** browse, edit, upload (button or drag & drop), new file/folder, rename, delete to trash
+- **⚙ Settings:** wallpapers, your own picture, accent color, font and icon shape
 - **Login page** with a welcome screen
 
 One file, plain Python 3. Nothing to install.
@@ -26,11 +32,14 @@ If the page won't load: `sudo ufw allow 8080/tcp`
 
 | Command | What it does |
 |---|---|
+| `sudo python3 /opt/server-gui/app.py --update` | Download the newest version from GitHub and restart |
 | `sudo python3 app.py --setup` | Change name / username / password (then `sudo systemctl restart server-gui`) |
 | `sudo python3 app.py --uninstall` | Remove the background service |
 | `sudo python3 app.py` | Run it by hand (Ctrl+C to stop) |
 
-To update: download `app.py` again and re-run `sudo python3 app.py --install`.
+Deleted files go to `/root/.server-gui-trash/` and every edited file keeps its old version in
+`/root/.server-gui-backups/`, so mistakes can be undone. For more temperature sensors on a
+physical machine: `sudo apt install lm-sensors && sudo sensors-detect`.
 
 ## Safety
 

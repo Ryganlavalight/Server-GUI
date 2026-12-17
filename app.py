@@ -12,12 +12,14 @@ Easiest (one time):  sudo python3 app.py --install
     background and starts it at every boot. Open http://SERVER-IP:8080
 
 Other commands:
+    sudo python3 app.py --update      download the newest version from GitHub and restart
     sudo python3 app.py --setup       change name / username / password
     sudo python3 app.py --uninstall   remove the background service
     sudo python3 app.py               run it by hand (Ctrl+C to stop)
 """
 import argparse
 import getpass
+import glob
 from html import escape as html_esc
 import hashlib
 import hmac
@@ -27,18 +29,24 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+VERSION = "0.3.0"
+UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 TOKEN = secrets.token_urlsafe(24)          # required on every change (POST)
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 CHECK_HOST = True
 BACKUP_DIR = os.path.expanduser("~/.server-gui-backups")
+TRASH_DIR = os.path.expanduser("~/.server-gui-trash")
 MAX_EDIT = 2 * 1024 * 1024                 # don't open files bigger than 2 MB in the editor
 NAME_RE = re.compile(r"[A-Za-z0-9@._:\-]+")
 CONFIG_PATH = ("/etc/server-gui/config.json" if os.geteuid() == 0
@@ -297,6 +305,533 @@ def write_text(p, text, create):
     return {"ok": True, "path": rel(full)}
 
 
+# ---------------------------------------------------------------- system monitor
+
+PREV = {"t": 0, "cpu": {}, "net": {}, "disk": {}, "proc": {}}
+MON_LOCK = threading.Lock()
+FS_TYPES = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "vfat", "exfat", "ntfs", "ntfs3",
+            "fuseblk", "f2fs", "jfs", "reiserfs", "nfs", "nfs4", "cifs"}
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def cpu_times():
+    out = {}
+    for line in read("/proc/stat").splitlines():
+        if line.startswith("cpu"):
+            p = line.split()
+            vals = list(map(int, p[1:9]))
+            idle = vals[3] + vals[4]
+            out[p[0]] = (sum(vals), idle)
+    return out
+
+
+def temperatures():
+    temps, seen = [], set()
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        chip = read(hw + "/name").strip() or os.path.basename(hw)
+        for f in sorted(glob.glob(hw + "/temp*_input")):
+            try:
+                c = int(read(f).strip()) / 1000
+            except ValueError:
+                continue
+            label = read(f.replace("_input", "_label")).strip() or chip
+            high = read(f.replace("_input", "_crit")).strip() or read(f.replace("_input", "_max")).strip()
+            key = (chip, label, round(c))
+            if key in seen or c <= 0:
+                continue
+            seen.add(key)
+            temps.append({"chip": chip, "label": label, "c": round(c, 1),
+                          "high": round(int(high) / 1000) if high.isdigit() and int(high) > 0 else None})
+    if not temps:   # fall back to thermal zones (e.g. Raspberry Pi)
+        for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+            try:
+                c = int(read(z + "/temp").strip()) / 1000
+            except ValueError:
+                continue
+            if c > 0:
+                temps.append({"chip": "thermal", "label": read(z + "/type").strip(), "c": round(c, 1), "high": None})
+    return temps
+
+
+def disk_models():
+    out = {}
+    for b in glob.glob("/sys/block/*"):
+        name = os.path.basename(b)
+        if name.startswith(("loop", "ram", "zram", "dm-", "sr", "md")):
+            continue
+        sectors = read(b + "/size").strip()
+        if not sectors.isdigit() or int(sectors) * 512 < 1024 ** 3:   # skip tiny/virtual devices (< 1 GB)
+            continue
+        out[name] = {"model": (read(b + "/device/model").strip() or read(b + "/device/name").strip() or name),
+                     "size": int(sectors) * 512 if sectors.isdigit() else 0,
+                     "ssd": read(b + "/queue/rotational").strip() == "0"}
+    return out
+
+
+def users():
+    m = {}
+    for line in read("/etc/passwd").splitlines():
+        p = line.split(":")
+        if len(p) > 2:
+            m[p[2]] = p[0]
+    return m
+
+
+def processes(dt, prev, clk):
+    procs, now, uid_names = [], {}, users()
+    page = os.sysconf("SC_PAGE_SIZE")
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        stat = read(f"/proc/{pid}/stat")
+        if not stat:
+            continue
+        r = stat.rfind(")")
+        comm = stat[stat.find("(") + 1:r]
+        f = stat[r + 2:].split()
+        if len(f) < 22:
+            continue
+        ticks = int(f[11]) + int(f[12])
+        rss = int(f[21]) * page
+        now[pid] = ticks
+        cpu = (ticks - prev.get(pid, ticks)) / clk / dt * 100 if dt > 0 else 0
+        uid = ""
+        for line in read(f"/proc/{pid}/status").splitlines():
+            if line.startswith("Uid:"):
+                uid = line.split()[1]
+                break
+        cmd = read(f"/proc/{pid}/cmdline").replace("\0", " ").strip()
+        if not cmd:                  # kernel threads: nothing a person can manage
+            continue
+        procs.append({"pid": int(pid), "name": comm, "user": uid_names.get(uid, uid), "cpu": round(cpu, 1),
+                      "mem": rss, "state": f[0], "cmd": cmd[:300] or f"[{comm}]"})
+    return procs, now
+
+
+def system_info(with_procs=False):
+    with MON_LOCK:
+        t = time.time()
+        dt = t - PREV["t"] if PREV["t"] else 0
+        if dt and dt < 0.3:            # called again too soon: wait a moment for useful numbers
+            time.sleep(0.3 - dt)
+            t = time.time()
+            dt = t - PREV["t"]
+        first = not PREV["t"]
+        if first:                      # first call ever: take a quick baseline
+            PREV["cpu"] = cpu_times()
+            time.sleep(0.25)
+            t2 = time.time()
+            dt = t2 - t
+            t = t2
+        # CPU
+        ct = cpu_times()
+        cpu = {}
+        for k, (tot, idle) in ct.items():
+            pt, pi = PREV["cpu"].get(k, (tot, idle))
+            cpu[k] = round(100 * (1 - (idle - pi) / (tot - pt)), 1) if tot > pt else 0.0
+        PREV["cpu"] = ct
+        # memory
+        mi = {}
+        for line in read("/proc/meminfo").splitlines():
+            k, _, v = line.partition(":")
+            mi[k] = int(v.split()[0]) * 1024 if v.split() else 0
+        mem_total = mi.get("MemTotal", 0)
+        mem_avail = mi.get("MemAvailable", mi.get("MemFree", 0))
+        # network
+        nets = []
+        for line in read("/proc/net/dev").splitlines()[2:]:
+            name, _, rest = line.partition(":")
+            name = name.strip()
+            v = rest.split()
+            if name == "lo" or len(v) < 9:
+                continue
+            rx, tx = int(v[0]), int(v[8])
+            prx, ptx = PREV["net"].get(name, (rx, tx))
+            PREV["net"][name] = (rx, tx)
+            up = read(f"/sys/class/net/{name}/operstate").strip()
+            nets.append({"name": name, "rx": rx, "tx": tx, "up": up in ("up", "unknown"),
+                         "rx_rate": max(0, (rx - prx) / dt) if dt else 0,
+                         "tx_rate": max(0, (tx - ptx) / dt) if dt else 0,
+                         "speed": read(f"/sys/class/net/{name}/speed").strip()})
+        # disks (whole devices) + mounted filesystems
+        models = disk_models()
+        disks = []
+        for line in read("/proc/diskstats").splitlines():
+            v = line.split()
+            if len(v) < 14 or v[2] not in models:
+                continue
+            name = v[2]
+            rd, wr, busy = int(v[5]) * 512, int(v[9]) * 512, int(v[12])
+            prd, pwr, pbusy = PREV["disk"].get(name, (rd, wr, busy))
+            PREV["disk"][name] = (rd, wr, busy)
+            disks.append({"name": name, **models[name],
+                          "read_rate": max(0, (rd - prd) / dt) if dt else 0,
+                          "write_rate": max(0, (wr - pwr) / dt) if dt else 0,
+                          "busy": min(100, round((busy - pbusy) / (dt * 10), 1)) if dt else 0})
+        mounts, seen = [], set()
+        for line in read("/proc/mounts").splitlines():
+            dev, mnt, fs = line.split()[:3]
+            if fs not in FS_TYPES or dev in seen:
+                continue
+            seen.add(dev)
+            mnt = mnt.replace("\\040", " ")
+            try:
+                u = shutil.disk_usage(mnt)
+            except OSError:
+                continue
+            mounts.append({"mount": mnt, "dev": dev, "fs": fs, "total": u.total, "used": u.used})
+        if not mounts:
+            u = shutil.disk_usage("/")
+            mounts.append({"mount": "/", "dev": "", "fs": "", "total": u.total, "used": u.used})
+        procs = None
+        if with_procs:
+            procs, PREV["proc"] = processes(dt, PREV["proc"], os.sysconf("SC_CLK_TCK"))
+        PREV["t"] = t
+
+    info = {}
+    for line in read("/proc/cpuinfo").splitlines():
+        k, _, v = line.partition(":")
+        info.setdefault(k.strip().lower(), v.strip())
+    model = info.get("model name") or info.get("hardware") or info.get("model", "")
+    if model.isdigit():          # some ARM boards only give a number here
+        model = ""
+    load = [float(x) for x in read("/proc/loadavg", "0 0 0").split()[:3]]
+    root_mount = next((m for m in mounts if m["mount"] == "/"), mounts[0])
+    out = {
+        "cpu": cpu.get("cpu", 0.0),
+        "cores": [cpu[k] for k in sorted((k for k in cpu if k != "cpu"), key=lambda k: int(k[3:]))],
+        "cpu_model": model, "load": load,
+        "uptime": float(read("/proc/uptime", "0").split()[0]),
+        "mem_total": mem_total, "mem_used": mem_total - mem_avail,
+        "mem_cached": mi.get("Cached", 0) + mi.get("Buffers", 0),
+        "swap_total": mi.get("SwapTotal", 0), "swap_used": mi.get("SwapTotal", 0) - mi.get("SwapFree", 0),
+        "disk_total": root_mount["total"], "disk_used": root_mount["used"],
+        "net": nets, "disks": disks, "mounts": mounts, "temps": temperatures(),
+    }
+    if procs is not None:
+        out["procs"] = sorted(procs, key=lambda p: (-p["cpu"], -p["mem"]))[:150]
+        out["proc_count"] = len(procs)
+    return out
+
+
+def kill_process(pid, sig):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        raise ApiError(400, "bad process id")
+    if pid <= 1 or pid == os.getpid():
+        raise ApiError(400, "that process can't be ended from here")
+    try:
+        os.kill(pid, signal.SIGKILL if sig == "KILL" else signal.SIGTERM)
+    except ProcessLookupError:
+        raise ApiError(404, "process already gone")
+    except PermissionError:
+        raise ApiError(403, "permission denied (run the dashboard with sudo)")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- updates & notifications
+
+UPD = {"packages": [], "checked": 0, "checking": False, "installing": False, "log": "",
+       "error": "", "gui_latest": None}
+UPD_LOCK = threading.Lock()
+
+
+def check_updates(refresh=True):
+    with UPD_LOCK:
+        if UPD["checking"] or UPD["installing"]:
+            return
+        UPD["checking"] = True
+    try:
+        if not shutil.which("apt"):
+            UPD["error"] = "apt not found (not a Debian/Ubuntu system)"
+            return
+        if refresh and os.geteuid() == 0:
+            code, _, err = run_full(["apt-get", "update", "-qq"], timeout=600)
+            UPD["error"] = "" if code == 0 else ("apt-get update failed: " + err.strip()[-300:])
+        elif os.geteuid() != 0:
+            UPD["error"] = "Run the dashboard with sudo to check for and install updates."
+        pk = []
+        _, out, _ = run_full(["apt", "list", "--upgradable"], timeout=120)
+        for line in out.splitlines():
+            m = re.match(r"^([^/\s]+)/(\S+)\s+(\S+)\s+\S+\s+\[upgradable from: ([^\]]+)\]", line)
+            if m:
+                pk.append({"name": m.group(1), "from": m.group(4), "to": m.group(3),
+                           "security": "security" in m.group(2)})
+        UPD["packages"] = pk
+        UPD["checked"] = time.time()
+        try:   # is there a newer Server GUI on GitHub?
+            with urllib.request.urlopen(UPDATE_URL, timeout=15) as r:
+                m = re.search(rb'^VERSION = "([^"]+)"', r.read(200_000), re.M)
+                UPD["gui_latest"] = m.group(1).decode() if m else None
+        except Exception:
+            pass
+    finally:
+        UPD["checking"] = False
+
+
+def install_updates():
+    if os.geteuid() != 0:
+        raise ApiError(403, "Run the dashboard with sudo to install updates.")
+    with UPD_LOCK:
+        if UPD["installing"] or UPD["checking"]:
+            raise ApiError(409, "already busy, try again in a moment")
+        UPD["installing"], UPD["log"] = True, ""
+
+    def work():
+        try:
+            env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+            p = subprocess.Popen(["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef",
+                                  "-o", "Dpkg::Options::=--force-confold", "upgrade"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+            for line in p.stdout:
+                UPD["log"] = (UPD["log"] + line)[-60_000:]
+            p.wait()
+            UPD["log"] += "\nDone." if p.returncode == 0 else f"\nFinished with errors (code {p.returncode})."
+        finally:
+            UPD["installing"] = False
+            check_updates(refresh=False)
+    threading.Thread(target=work, daemon=True).start()
+    return {"ok": True}
+
+
+def update_loop():
+    while True:
+        try:
+            check_updates()
+        except Exception:
+            pass
+        time.sleep(6 * 3600)
+
+
+def notifications():
+    items = []
+    n = len(UPD["packages"])
+    if n:
+        sec = sum(p["security"] for p in UPD["packages"])
+        items.append({"level": "warn" if sec else "info", "icon": "⬆️",
+                      "title": f"{n} system update{'s' if n != 1 else ''} available",
+                      "detail": f"{sec} security update{'s' if sec != 1 else ''}" if sec else "Click to review and install",
+                      "link": "#/updates"})
+    if os.path.exists("/var/run/reboot-required"):
+        items.append({"level": "warn", "icon": "🔁", "title": "Restart required",
+                      "detail": "Updates were installed that need the server to reboot.", "link": "#/updates"})
+    if UPD["gui_latest"] and UPD["gui_latest"] != VERSION:
+        items.append({"level": "info", "icon": "✨", "title": f"Server GUI {UPD['gui_latest']} is out",
+                      "detail": "On the server run:  sudo python3 /opt/server-gui/app.py --update", "link": ""})
+    failed = [a["name"] for a in list_apps() if a["status"] == "failed"]
+    if failed:
+        items.append({"level": "bad", "icon": "⛔", "title": f"{len(failed)} app{'s' if len(failed) != 1 else ''} failed",
+                      "detail": ", ".join(failed[:6]) + ("…" if len(failed) > 6 else ""), "link": "#/apps?failed"})
+    s = system_info()
+    for m in s["mounts"]:
+        if m["total"] and m["used"] / m["total"] > 0.9:
+            items.append({"level": "bad", "icon": "💾", "title": f"Disk {m['mount']} is {m['used'] * 100 // m['total']}% full",
+                          "detail": f"{human_bytes(m['total'] - m['used'])} free", "link": "#/monitor"})
+    hot = [t for t in s["temps"] if t["c"] >= (t["high"] - 5 if t["high"] else 85)]
+    if hot:
+        t = max(hot, key=lambda x: x["c"])
+        items.append({"level": "bad", "icon": "🌡️", "title": f"Running hot: {t['c']:.0f}°C",
+                      "detail": f"{t['chip']} {t['label']}", "link": "#/monitor"})
+    if s["mem_total"] and s["mem_used"] / s["mem_total"] > 0.92:
+        items.append({"level": "warn", "icon": "🧠", "title": "Memory almost full",
+                      "detail": f"{human_bytes(s['mem_used'])} of {human_bytes(s['mem_total'])} used", "link": "#/monitor"})
+    return {"items": items, "checked": UPD["checked"]}
+
+
+# ---------------------------------------------------------------- file actions
+
+PROTECTED = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root",
+             "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var"}
+
+
+def to_trash(full):
+    dest = os.path.join(TRASH_DIR, time.strftime("%Y%m%d-%H%M%S"), full.lstrip("/"))
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    shutil.move(full, dest)
+
+
+def check_name_only(name):
+    if not name or "/" in name or name in (".", ".."):
+        raise ApiError(400, "enter a name only, without slashes")
+
+
+def delete_path(p):
+    full = safe_path(p)
+    if full in PROTECTED or full == os.path.realpath(ROOT) or full.count("/") < 2:
+        raise ApiError(403, "that's a system folder, it can't be deleted from here")
+    if not os.path.lexists(full):
+        raise ApiError(404, "not found")
+    try:
+        to_trash(full)
+    except PermissionError:
+        raise ApiError(403, "permission denied (try running with sudo)")
+    return {"ok": True}
+
+
+def rename_path(p, name):
+    check_name_only(name)
+    full = safe_path(p)
+    if full in PROTECTED:
+        raise ApiError(403, "that's a system folder, it can't be renamed")
+    dest = os.path.join(os.path.dirname(full), name)
+    if os.path.lexists(dest):
+        raise ApiError(409, "something with that name already exists")
+    try:
+        os.rename(full, dest)
+    except FileNotFoundError:
+        raise ApiError(404, "not found")
+    except PermissionError:
+        raise ApiError(403, "permission denied (try running with sudo)")
+    return {"ok": True}
+
+
+def make_dir(p):
+    full = safe_path(p)
+    check_name_only(os.path.basename(full))
+    if os.path.lexists(full):
+        raise ApiError(409, "something with that name already exists")
+    try:
+        os.mkdir(full)
+    except FileNotFoundError:
+        raise ApiError(404, "folder not found")
+    except PermissionError:
+        raise ApiError(403, "permission denied (try running with sudo)")
+    return {"ok": True}
+
+
+def self_update():
+    need_root("--update")
+    print(f"Downloading the newest version from\n  {UPDATE_URL}")
+    try:
+        with urllib.request.urlopen(UPDATE_URL, timeout=60) as r:
+            data = r.read()
+    except Exception as e:
+        sys.exit(f"Download failed: {e}")
+    try:
+        compile(data, "app.py", "exec")
+    except SyntaxError as e:
+        sys.exit(f"The downloaded file looks broken, nothing changed ({e})")
+    m = re.search(rb'^VERSION = "([^"]+)"', data, re.M)
+    new = m.group(1).decode() if m else "?"
+    targets = {os.path.realpath(__file__)}
+    if os.path.exists(SERVICE_FILE):
+        targets.add(os.path.join(INSTALL_DIR, "app.py"))
+    for t in targets:
+        os.makedirs(os.path.dirname(t), exist_ok=True)
+        with open(t, "wb") as f:
+            f.write(data)
+        print(f"  updated {t}")
+    if os.path.exists(SERVICE_FILE):
+        subprocess.run(["systemctl", "restart", "server-gui"])
+        print("  restarted the dashboard")
+    print(f"Done: {VERSION} → {new}. Reload the page in your browser.")
+
+
+# ---------------------------------------------------------------- appearance (wallpaper, colors, font)
+
+WALLPAPERS = {
+    "night":  "linear-gradient(160deg,#1e2a4a,#3b2a5c)",
+    "ocean":  "linear-gradient(160deg,#0f2027,#203a43 50%,#2c5364)",
+    "sunset": "linear-gradient(160deg,#41295a,#2f0743 40%,#8e2d4f)",
+    "forest": "linear-gradient(160deg,#0b2b26,#163832 50%,#235347)",
+    "ember":  "linear-gradient(160deg,#1f1c18,#4a2511 60%,#8e3b15)",
+    "aurora": "linear-gradient(160deg,#0f0c29,#302b63 50%,#24243e)",
+    "slate":  "linear-gradient(160deg,#232526,#414345)",
+    "berry":  "linear-gradient(160deg,#2b0f3a,#5b1a4a 55%,#3a1c71)",
+}
+FONTS = {
+    "system":  '-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Ubuntu,sans-serif',
+    "rounded": 'ui-rounded,"SF Pro Rounded","Nunito","Varela Round","Quicksand",-apple-system,"Segoe UI",sans-serif',
+    "serif":   'Georgia,"Iowan Old Style","Palatino Linotype",Cambria,serif',
+    "mono":    'ui-monospace,"JetBrains Mono","Cascadia Code",Menlo,Consolas,monospace',
+    "clean":   '"Inter","Helvetica Neue",Arial,sans-serif',
+}
+DEFAULT_LOOK = {"wallpaper": "night", "color": "#1e2a4a", "accent": "#3b6ef5", "font": "system",
+                "icons": "rounded", "dim": 35, "image": ""}
+HEX_RE = re.compile(r"#[0-9a-fA-F]{6}")
+IMAGE_TYPES = {b"\x89PNG": "png", b"\xff\xd8\xff": "jpg", b"GIF8": "gif", b"RIFF": "webp"}
+
+
+def look_path():
+    return os.path.join(os.path.dirname(CONFIG_PATH), "appearance.json")
+
+
+def get_look():
+    look = dict(DEFAULT_LOOK)
+    try:
+        with open(look_path()) as f:
+            look.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return look
+
+
+def save_look(new, image=None):
+    look = get_look()
+    if image is not None:
+        look["image"] = image
+    if new.get("wallpaper") in list(WALLPAPERS) + ["color", "image"]:
+        look["wallpaper"] = new["wallpaper"]
+    for k in ("color", "accent"):
+        if isinstance(new.get(k), str) and HEX_RE.fullmatch(new[k]):
+            look[k] = new[k].lower()
+    if new.get("font") in FONTS:
+        look["font"] = new["font"]
+    if new.get("icons") in ("rounded", "circle", "square"):
+        look["icons"] = new["icons"]
+    if isinstance(new.get("dim"), (int, float)):
+        look["dim"] = max(0, min(85, int(new["dim"])))
+    if look["wallpaper"] == "image" and not look.get("image"):
+        look["wallpaper"] = "night"
+    os.makedirs(os.path.dirname(look_path()), exist_ok=True)
+    with open(look_path(), "w") as f:
+        json.dump(look, f)
+    return look
+
+
+def wallpaper_file(look=None):
+    look = look or get_look()
+    p = os.path.join(os.path.dirname(CONFIG_PATH), look.get("image") or "")
+    return p if look.get("image") and os.path.isfile(p) else None
+
+
+def save_wallpaper(data):
+    kind = next((v for k, v in IMAGE_TYPES.items() if data.startswith(k)), None)
+    if not kind or (kind == "webp" and data[8:12] != b"WEBP"):
+        raise ApiError(415, "please pick a PNG, JPG, GIF or WebP picture")
+    d = os.path.dirname(CONFIG_PATH)
+    os.makedirs(d, exist_ok=True)
+    for old in glob.glob(os.path.join(d, "wallpaper.*")):
+        os.remove(old)
+    name = f"wallpaper.{kind}"
+    with open(os.path.join(d, name), "wb") as f:
+        f.write(data)
+    return save_look({"wallpaper": "image"}, image=name)
+
+
+def theme_css(look, allow_image=True):
+    """CSS variables for the chosen look, injected into the page so it shows instantly."""
+    if look["wallpaper"] == "image" and allow_image and wallpaper_file(look):
+        a = look["dim"] / 100
+        bg = (f"linear-gradient(rgba(0,0,0,{a}),rgba(0,0,0,{a})),"
+              f"url('wallpaper?v={int(os.path.getmtime(wallpaper_file(look)))}') center/cover")
+    elif look["wallpaper"] == "color":
+        bg = look["color"]
+    else:
+        bg = WALLPAPERS.get(look["wallpaper"], WALLPAPERS["night"])
+    radius = {"rounded": "16px", "circle": "50%", "square": "6px"}[look["icons"]]
+    return (f":root{{--bg:{bg};--accent:{look['accent']};--font:{FONTS[look['font']]};"
+            f"--icon-radius:{radius}}}")
+
+
 # ---------------------------------------------------------------- login & install
 
 def hash_pw(pw, salt=None):
@@ -405,13 +940,12 @@ def uninstall():
 LOGIN_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in</title>
-<style>
+<style>/*__THEME__*/
   *{box-sizing:border-box}
   body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-       font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
-       background:linear-gradient(160deg,#1e2a4a,#3b2a5c);color:#fff}
+       font-family:var(--font);background:var(--bg);background-attachment:fixed;color:#fff}
   .box{width:100%;max-width:340px;padding:24px;text-align:center}
-  .logo{width:76px;height:76px;border-radius:20px;margin:0 auto 18px;background:#4b7bec;display:flex;
+  .logo{width:76px;height:76px;border-radius:20px;margin:0 auto 18px;background:var(--accent);display:flex;
        align-items:center;justify-content:center;font-size:36px;box-shadow:0 6px 18px rgba(0,0,0,.35)}
   h1{margin:0 0 6px;font-size:26px;font-weight:600}
   p{margin:0 0 26px;color:#c8cbe0;font-size:14px}
@@ -440,23 +974,24 @@ PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Server</title>
+<style id="theme">/*__THEME__*/</style>
 <style>
   *{box-sizing:border-box}
-  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
-       background:linear-gradient(160deg,#1e2a4a,#3b2a5c) fixed;color:#fff;min-height:100vh}
+  body{margin:0;font-family:var(--font);background:var(--bg);background-attachment:fixed;color:#fff;min-height:100vh}
+  input,select,textarea,button{font-family:inherit}
   header{display:flex;justify-content:space-between;align-items:center;padding:16px 24px;gap:12px}
   header h1{font-size:18px;margin:0;font-weight:600}
   .pill{background:rgba(255,255,255,.15);border:0;color:#fff;padding:8px 16px;border-radius:999px;
        margin-left:8px;cursor:pointer;font-size:14px}
   .pill.on{background:#fff;color:#222}
   main{padding:8px 24px 40px;max-width:1100px;margin:0 auto}
-  .search{width:100%;max-width:320px;padding:10px 14px;border-radius:12px;border:0;margin:0 0 20px;
+  .search{width:100%;max-width:280px;padding:10px 14px;border-radius:12px;border:0;margin:0 0 20px;
        background:rgba(255,255,255,.15);color:#fff;font-size:14px;outline:none}
   .search::placeholder{color:#ccc}
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:24px 12px}
   .app{text-align:center;font-size:12px;cursor:pointer;border-radius:14px;padding:6px 2px}
   .app:hover{background:rgba(255,255,255,.08)}
-  .icon{width:64px;height:64px;border-radius:16px;margin:0 auto 6px;display:flex;
+  .icon{width:64px;height:64px;border-radius:var(--icon-radius);margin:0 auto 6px;display:flex;
        align-items:center;justify-content:center;font-size:28px;font-weight:700;position:relative;
        box-shadow:0 4px 12px rgba(0,0,0,.3);flex-shrink:0}
   .dot{position:absolute;right:-3px;top:-3px;width:14px;height:14px;border-radius:50%;border:2px solid #2a2a4a}
@@ -464,10 +999,10 @@ PAGE = r"""<!DOCTYPE html>
   .card{background:rgba(255,255,255,.96);color:#222;border-radius:14px;overflow:hidden}
   .bar{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid #eee;font-size:14px;flex-wrap:wrap}
   .crumbs{flex:1}
-  .crumbs a{color:#3366cc;cursor:pointer}
+  .crumbs a{color:var(--accent);cursor:pointer;filter:brightness(.85)}
   .btn{border:0;border-radius:8px;padding:7px 14px;font-size:13px;cursor:pointer;background:#eef1f7;color:#222}
   .btn:hover{filter:brightness(.95)}
-  .btn.blue{background:#3b6ef5;color:#fff}.btn.green{background:#20bf6b;color:#fff}
+  .btn.blue{background:var(--accent);color:#fff}.btn.green{background:#20bf6b;color:#fff}
   .btn.red{background:#eb3b5a;color:#fff}.btn.orange{background:#fd9644;color:#fff}
   .btn:disabled{opacity:.5;cursor:wait}
   .row{display:flex;padding:10px 16px;border-bottom:1px solid #f2f2f2;font-size:14px;cursor:pointer}
@@ -492,20 +1027,113 @@ PAGE = r"""<!DOCTYPE html>
   .modal .card{width:100%;max-width:1000px;height:90vh;display:flex;flex-direction:column}
   .modal .path{flex:1;font-family:ui-monospace,Menlo,monospace;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   textarea{flex:1;border:0;padding:14px 16px;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;resize:none;outline:none;tab-size:4}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:0 0 22px}
+  .stat{background:rgba(255,255,255,.1);border-radius:14px;padding:12px 14px}
+  .stat .lbl{font-size:12px;color:#c8cbe0;text-transform:uppercase;letter-spacing:.04em}
+  .stat .val{font-size:16px;font-weight:600;margin:4px 0 8px}
+  .stat .sub{font-size:12px;color:#c8cbe0}
+  .meter{height:6px;background:rgba(255,255,255,.15);border-radius:3px;overflow:hidden}
+  .meter div{height:100%;border-radius:3px;transition:width .5s}
+  .tools{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:0 0 20px}
+  .tools .search,.tools .chips{margin:0}
+  .chip b{font-weight:600;opacity:.7;margin-left:2px}
+  .chip.bad{background:#eb3b5a;color:#fff}
+  .fav{position:absolute;left:-4px;top:-6px;font-size:16px;color:#ffd43b;text-shadow:0 1px 3px rgba(0,0,0,.6)}
+  .star{background:none;border:0;color:#c8cbe0;font-size:22px;cursor:pointer;vertical-align:middle;padding:0 4px}
+  .star.on{color:#ffd43b}
+  .find{flex:1;min-width:140px;padding:7px 12px;border:1px solid #ddd;border-radius:8px;font-size:13px;outline:none}
+  .follow{font-size:13px;display:flex;align-items:center;gap:4px;cursor:pointer}
+  .row .ra{width:64px;text-align:right;visibility:hidden}
+  .row:hover .ra{visibility:visible}
+  .ra button{background:none;border:0;cursor:pointer;font-size:14px;padding:0 4px;opacity:.7}
+  .ra button:hover{opacity:1}
+  .drop{display:none;padding:16px;text-align:center;color:#3b6ef5;background:#eef3ff;border-bottom:1px solid #dde6ff;font-size:14px}
+  .dragging .drop{display:block}
+  .dragging{outline:3px dashed #3b6ef5;outline-offset:-3px}
+  footer{text-align:center;color:rgba(255,255,255,.35);font-size:12px;padding:0 0 20px}
+  @media (max-width:600px){ main{padding:8px 14px 40px} header{padding:14px} .apphead{flex-wrap:wrap} .apphead .acts{margin-left:0} }
+  nav{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;position:relative}
+  nav .pill{margin:0}
+  .bell{position:relative}
+  #bellCount{position:absolute;top:-4px;right:-4px;background:var(--accent);color:#fff;font-size:11px;font-weight:700;
+       min-width:18px;height:18px;border-radius:9px;display:flex;align-items:center;justify-content:center;padding:0 5px}
+  #bellCount.bad{background:#eb3b5a}
+  #notes{position:absolute;right:0;top:44px;width:340px;max-width:90vw;background:#fff;color:#222;border-radius:14px;
+       box-shadow:0 12px 40px rgba(0,0,0,.35);overflow:hidden;z-index:6}
+  #notes .nh{padding:12px 16px;font-weight:600;border-bottom:1px solid #eee}
+  .note{display:flex;gap:12px;padding:12px 16px;border-bottom:1px solid #f2f2f2;cursor:pointer;font-size:14px;border-left:4px solid #4b7bec}
+  .note:hover{background:#f6f7fb}.note.warn{border-left-color:#f7b731}.note.bad{border-left-color:#eb3b5a}
+  .note .ni{font-size:20px}
+  .ms{font-size:12px;color:#888}
+  .stat.link{cursor:pointer}
+  .mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px}
+  .mcard{background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px 16px}
+  .mh{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+  .mh h3{margin:0;font-size:15px}.big{font-size:22px;font-weight:700}.big small{font-size:13px;color:#888;font-weight:400}
+  .chart{position:relative;margin:10px 0 4px}
+  .chart svg{width:100%;height:90px;display:block;background:#fafbfd;border-radius:8px}
+  .chart .axis{display:flex;justify-content:space-between;font-size:11px;color:#999;margin-top:2px}
+  .tip{position:absolute;top:6px;background:#222;color:#fff;font-size:12px;padding:6px 9px;border-radius:8px;pointer-events:none;width:150px;z-index:2}
+  .tip .t{color:#bbb;margin-bottom:2px}
+  .tip i,.legend i{display:inline-block;width:10px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
+  .legend{display:flex;gap:16px;font-size:13px;margin-top:6px}.legend b{font-weight:600}
+  .cores{display:flex;gap:3px;height:40px;align-items:flex-end;margin:8px 0 4px}
+  .cores>div{flex:1;height:100%;background:#eef1f7;border-radius:3px;display:flex;align-items:flex-end;overflow:hidden}
+  .cores>div>div{width:100%;background:#257de0;border-radius:3px 3px 0 0}
+  .meter.lt{background:#eef1f7;margin:6px 0 4px}
+  .mount{margin:10px 0}.mrow{display:flex;justify-content:space-between;font-size:14px}.mrow span{color:#666;font-size:13px}
+  table.temps td{padding:7px 0;border:0;width:auto;word-break:normal;color:#222}
+  table.temps td:first-child{width:auto}
+  .ptable th{text-align:left;font-size:12px;color:#777;font-weight:600;padding:8px 16px;border-bottom:1px solid #eee;cursor:pointer;user-select:none;white-space:nowrap}
+  .ptable th.on{color:#222}
+  .ptable td{padding:7px 16px;font-size:13px;width:auto;color:#222;word-break:normal}
+  .ptable td:first-child{width:auto;color:#222}
+  .ptable .pn{font-weight:500;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ptable .pa{text-align:right;width:1%;white-space:nowrap}
+  .ptable tr:hover td{background:#f6f7fb}
+  .btn.sm{padding:4px 10px;font-size:12px}
+  .banner{border-radius:12px;padding:12px 16px;margin:0 0 14px;font-size:14px}
+  .banner.warn{background:#fff4d6;color:#6b4e00}.banner.bad{background:#ffe1e5;color:#8a1427}
+  .badge{display:inline-block;background:#ffe1e5;color:#b3123b;font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;margin-left:8px}
+  #updlog{max-height:300px}
+  .settings{padding:6px 22px 22px}.settings h3{font-size:15px;margin:22px 0 10px}
+  .wps{display:flex;flex-wrap:wrap;gap:12px}
+  .wp{width:92px;height:62px;border-radius:12px;border:3px solid transparent;cursor:pointer;position:relative;color:#555;font-size:20px;line-height:1.1;overflow:hidden}
+  .wp.on{border-color:var(--accent);box-shadow:0 0 0 2px #fff inset}
+  .wp.pic{background:#eef1f7}.wp.pic small{font-size:11px}
+  .wp input,.dotsw input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%;height:100%}
+  .srow{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:12px 0 0;font-size:14px}
+  .srow input[type=range]{width:200px}
+  .dotsw{width:34px;height:34px;border-radius:50%;border:3px solid #fff;box-shadow:0 0 0 1px #ddd;cursor:pointer;position:relative}
+  .dotsw.on{box-shadow:0 0 0 3px var(--accent)}
+  .fontsw,.iconsw{border:2px solid #e3e6ee;background:#fff;border-radius:12px;padding:10px 16px;cursor:pointer;font-size:20px;color:#222;display:flex;flex-direction:column;align-items:center;gap:4px;min-width:84px}
+  .fontsw span,.iconsw{font-size:12px;color:#666}
+  .fontsw.on,.iconsw.on{border-color:var(--accent)}
+  .iconsw div{width:34px;height:34px;background:var(--accent)}
+  code{background:rgba(0,0,0,.08);padding:1px 5px;border-radius:4px;font-size:12px}
   #toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#222;color:#fff;padding:10px 18px;
       border-radius:10px;font-size:14px;white-space:pre-wrap;max-width:90vw;z-index:9;display:none}
   #toast.err{background:#c0392b}
 </style></head><body>
 <header><h1 id="host">Server</h1>
-  <nav id="nav"><button class="pill on" data-t="apps">Apps</button><button class="pill" data-t="files">Files</button><a class="pill" href="logout" style="text-decoration:none">Log out</a></nav></header>
+  <nav id="nav"><button class="pill on" data-t="apps">Apps</button><button class="pill" data-t="monitor">Monitor</button><button class="pill" data-t="files">Files</button><button class="pill" data-t="updates">Updates</button><button class="pill" data-t="settings" title="Settings">⚙</button><button class="pill bell" id="bell" title="Notifications">🔔<span id="bellCount" hidden></span></button><a class="pill" href="logout" style="text-decoration:none">Log out</a>
+    <div id="notes" hidden></div></nav></header>
 <main>
-  <section id="vApps"><input class="search" id="search" placeholder="Search apps…"><div class="grid" id="grid"></div></section>
+  <section id="vApps">
+    <div class="stats" id="stats"></div>
+    <div class="tools"><input class="search" id="search" placeholder="Search apps…"><div class="chips" id="filters"></div></div>
+    <div class="grid" id="grid"></div>
+  </section>
   <section id="vFiles" hidden><div class="card" id="mainBrowser"></div></section>
   <section id="vApp" hidden></section>
+  <section id="vMon" hidden></section>
+  <section id="vUpd" hidden></section>
+  <section id="vSet" hidden></section>
 </main>
+<footer>Server GUI v__VERSION__</footer>
 <div id="toast"></div>
 <script>
-const TOKEN = "__TOKEN__";
+const TOKEN = "__TOKEN__", TRASH = "__TRASH__";
 const $ = s => document.querySelector(s);
 const enc = encodeURIComponent;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -514,6 +1142,8 @@ const color = s => colors[[...s].reduce((a,c)=>a+c.charCodeAt(0),0) % colors.len
 const dotColor = st => st==='active' ? '#2ecc71' : st==='failed' ? '#e74c3c' : '#95a5a6';
 const statusText = st => st==='active' ? 'running' : st==='failed' ? 'failed' : 'stopped';
 const size = b => b<1024?b+' B':b<1048576?(b/1024).toFixed(1)+' KB':b<1073741824?(b/1048576).toFixed(1)+' MB':(b/1073741824).toFixed(1)+' GB';
+const store = { get:(k,d)=>{ try{ return JSON.parse(localStorage.getItem('sgui.'+k)) ?? d; }catch{ return d; } },
+                set:(k,v)=>localStorage.setItem('sgui.'+k, JSON.stringify(v)) };
 async function call(url, body){
   const opt = body===undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json','X-Token':TOKEN}, body:JSON.stringify(body)};
   const r = await fetch(url, opt);
@@ -526,80 +1156,149 @@ let toastTimer;
 function toast(msg, err){ const t=$('#toast'); t.textContent=msg; t.className=err?'err':''; t.style.display='block';
   clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.style.display='none', err?6000:2500); }
 
-/* ---------- views ---------- */
+/* ---------- navigation (address bar remembers where you are) ---------- */
+// #/apps   #/files?p=/etc   #/app/service/nginx/logs
+let VIEW = 'apps', LOGTIMER = null;
+function go(hash){ if(location.hash === hash) route(); else location.hash = hash; }
+function route(){
+  clearInterval(LOGTIMER); clearInterval(MONTIMER); clearTimeout(UPDTIMER);
+  const h = location.hash.slice(1) || '/apps';
+  const [path, query] = h.split('?');
+  const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
+  if(parts[0]==='monitor'){ show('monitor'); openMonitor(); }
+  else if(parts[0]==='updates'){ show('updates'); loadUpdates(); }
+  else if(parts[0]==='settings'){ show('settings'); openSettings(); }
+  else if(parts[0]==='files'){
+    show('files'); browse($('#mainBrowser'), new URLSearchParams(query||'').get('p') || '/', true);
+  } else if(parts[0]==='app' && parts.length>=3){
+    const tab = parts[3] || 'overview';
+    if(VIEW==='app' && CUR && CUR.kind===parts[1] && CUR.name===parts[2]) subTab(tab);
+    else { show('app'); openApp(parts[1], parts[2], tab); }
+  } else { if(query==='failed') store.set('filter','failed'); show('apps'); loadApps(); loadStats(); }
+}
 function show(view){
-  $('#vApps').hidden = view!=='apps'; $('#vFiles').hidden = view!=='files'; $('#vApp').hidden = view!=='app';
+  VIEW = view;
+  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet'};
+  Object.entries(V).forEach(([k,sel]) => $(sel).hidden = k!==view);
   $('#nav').querySelectorAll('button.pill').forEach(b => b.classList.toggle('on', b.dataset.t===view));
 }
-$('#nav').querySelectorAll('button.pill').forEach(b => b.onclick = () => {
-  show(b.dataset.t);
-  if(b.dataset.t==='apps') loadApps();
-  if(b.dataset.t==='files' && !$('#mainBrowser').innerHTML) browse($('#mainBrowser'), '/');
-});
+$('#nav').querySelectorAll('button.pill').forEach(b => b.onclick = () => go('#/'+b.dataset.t));
+window.addEventListener('hashchange', route);
+
+/* ---------- system stats ---------- */
+function bar(label, pct, text, sub){
+  const c = pct>90 ? '#eb3b5a' : pct>70 ? '#f7b731' : '#20bf6b';
+  return `<div class="stat"><div class="lbl">${label}</div><div class="val">${text}</div>
+    <div class="meter"><div style="width:${Math.min(100,pct).toFixed(0)}%;background:${c}"></div></div>${sub?`<div class="sub" style="margin-top:6px">${sub}</div>`:''}</div>`;
+}
+function dur(s){ const d=Math.floor(s/86400), h=Math.floor(s%86400/3600), m=Math.floor(s%3600/60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`; }
+async function loadStats(){
+  try {
+    const s = await call('api/stats');
+    $('#stats').innerHTML =
+      bar('CPU', s.cpu, s.cpu.toFixed(0)+'%', `${s.cores.length} cores`) +
+      bar('Memory', s.mem_used/s.mem_total*100, `${size(s.mem_used)} / ${size(s.mem_total)}`) +
+      bar('Disk', s.disk_used/s.disk_total*100, `${size(s.disk_used)} / ${size(s.disk_total)}`) +
+      (s.temps.length ? (() => { const t = s.temps.reduce((a,b) => b.c>a.c?b:a); const [,,l] = tempState(t);
+        return `<div class="stat link" onclick="go('#/monitor')"><div class="lbl">Temperature</div><div class="val">${t.c.toFixed(0)}°C</div><div class="sub">${l} · ${esc(t.chip)}</div></div>`; })() : '') +
+      `<div class="stat"><div class="lbl">Up for</div><div class="val">${dur(s.uptime)}</div><div class="sub">load ${s.load.map(x=>x.toFixed(2)).join(' · ')}</div></div>`;
+  } catch(e){}
+}
 
 /* ---------- home grid ---------- */
 let APPS = [];
+const favKey = a => a.kind+':'+a.name;
+const isFav = a => store.get('favs', []).includes(favKey(a));
+function toggleFav(a){ let f = store.get('favs', []); f = f.includes(favKey(a)) ? f.filter(x=>x!==favKey(a)) : [...f, favKey(a)]; store.set('favs', f); }
 async function loadApps(){
-  try { const r = await call('api/apps'); $('#host').textContent = r.host; APPS = r.apps; drawGrid(); }
+  try { const r = await call('api/apps'); $('#host').textContent = r.host; document.title = r.host; APPS = r.apps; drawGrid(); }
   catch(e){ toast(e.message, true); }
 }
+const FILTERS = [['all','All',()=>true],['fav','★ Favorites',isFav],['active','Running',a=>a.status==='active'],
+                 ['inactive','Stopped',a=>a.status!=='active'&&a.status!=='failed'],['failed','Failed',a=>a.status==='failed']];
 function drawGrid(){
+  const cur = store.get('filter', 'all');
+  $('#filters').innerHTML = FILTERS.map(([k,l,f]) => { const n = APPS.filter(f).length;
+    if(k!=='all' && k!==cur && !n) return '';
+    return `<button class="chip ${k===cur?'on':''} ${k==='failed'&&n?'bad':''}" data-f="${k}">${l} <b>${n}</b></button>`; }).join('');
+  $('#filters').querySelectorAll('.chip').forEach(c => c.onclick = () => { store.set('filter', c.dataset.f); drawGrid(); });
   const q = $('#search').value.toLowerCase();
-  const list = APPS.filter(a => (a.name+' '+a.desc).toLowerCase().includes(q));
-  $('#grid').innerHTML = list.length ? list.map((a,i) => `
+  const fn = (FILTERS.find(f=>f[0]===cur) || FILTERS[0])[2];
+  const list = APPS.filter(a => fn(a) && (a.name+' '+a.desc).toLowerCase().includes(q))
+                   .sort((a,b) => isFav(b) - isFav(a));
+  $('#grid').innerHTML = list.length ? list.map(a => `
     <div class="app" data-i="${APPS.indexOf(a)}" title="${esc(a.name)}\n${esc(a.desc)}">
       <div class="icon" style="background:${color(a.name)}">${esc(a.name[0].toUpperCase())}
-        <div class="dot" style="background:${dotColor(a.status)}"></div></div>
+        <div class="dot" style="background:${dotColor(a.status)}"></div>${isFav(a)?'<div class="fav">★</div>':''}</div>
       <span>${esc(a.name)}</span></div>`).join('')
-    : '<div class="empty" style="color:#ccc">No apps found</div>';
-  $('#grid').querySelectorAll('.app').forEach(el => el.onclick = () => openApp(APPS[el.dataset.i]));
+    : '<div class="empty" style="color:#ccc">No apps here</div>';
+  $('#grid').querySelectorAll('.app').forEach(el => el.onclick = () => { const a = APPS[el.dataset.i]; go(`#/app/${a.kind}/${enc(a.name)}`); });
 }
 $('#search').oninput = drawGrid;
 
 /* ---------- app screen ---------- */
-let CUR = null;
-async function openApp(a){
-  CUR = a; show('app');
+let CUR = null, DETAIL = null;
+async function openApp(kind, name, tab){
+  const a = APPS.find(x => x.kind===kind && x.name===name) || {kind, name, desc:'', status:''};
+  CUR = a;
   $('#vApp').innerHTML = `
     <button class="pill" id="back" style="margin:0 0 18px">‹ All apps</button>
     <div class="apphead">
       <div class="icon" style="background:${color(a.name)};margin:0">${esc(a.name[0].toUpperCase())}</div>
-      <div><h2>${esc(a.name)} <span class="status" id="stPill"></span></h2><p id="desc">${esc(a.desc)}</p></div>
+      <div><h2>${esc(a.name)} <span class="status" id="stPill"></span>
+        <button class="star" id="star" title="Favorite"></button></h2><p id="desc">${esc(a.desc)}</p></div>
       <div class="acts">
         <button class="btn green" data-act="start">▶ Start</button>
         <button class="btn orange" data-act="restart">↻ Restart</button>
         <button class="btn red" data-act="stop">■ Stop</button>
       </div>
     </div>
-    <div class="subtabs"><button class="pill on" data-s="overview">Overview</button><button class="pill" data-s="logs">Logs</button><button class="pill" data-s="files">Files</button></div>
+    <div class="subtabs"><button class="pill" data-s="overview">Overview</button><button class="pill" data-s="logs">Logs</button><button class="pill" data-s="files">Files</button></div>
     <div id="sub"></div>`;
-  $('#back').onclick = () => { show('apps'); loadApps(); };
+  $('#back').onclick = () => go('#/apps');
+  const star = () => { $('#star').textContent = isFav(a) ? '★' : '☆'; $('#star').classList.toggle('on', isFav(a)); };
+  star(); $('#star').onclick = () => { toggleFav(a); star(); };
   $('#vApp').querySelectorAll('[data-act]').forEach(b => b.onclick = () => doAction(b.dataset.act));
-  $('#vApp').querySelectorAll('[data-s]').forEach(b => b.onclick = () => subTab(b.dataset.s));
-  await refreshApp(); subTab('overview');
+  $('#vApp').querySelectorAll('[data-s]').forEach(b => b.onclick = () => go(`#/app/${a.kind}/${enc(a.name)}/${b.dataset.s}`));
+  await refreshApp(); subTab(tab);
 }
-let DETAIL = null;
 async function refreshApp(){
   try { DETAIL = await call(`api/app?kind=${CUR.kind}&name=${enc(CUR.name)}`); }
   catch(e){ DETAIL = {info:[['Error', e.message]], paths:[], status:CUR.status}; }
-  const p = $('#stPill'); p.textContent = statusText(DETAIL.status); p.style.background = dotColor(DETAIL.status);
+  const p = $('#stPill'); if(!p) return;
+  p.textContent = statusText(DETAIL.status); p.style.background = dotColor(DETAIL.status);
   if(DETAIL.desc) $('#desc').textContent = DETAIL.desc;
 }
 function subTab(s){
+  clearInterval(LOGTIMER);
   $('#vApp').querySelectorAll('[data-s]').forEach(b => b.classList.toggle('on', b.dataset.s===s));
   const sub = $('#sub');
-  if(s==='overview'){
-    sub.innerHTML = `<div class="card"><table>${DETAIL.info.map(([k,v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table></div>`;
-  } else if(s==='logs'){
-    sub.innerHTML = `<div class="card"><div class="bar"><span style="flex:1">Latest log lines (newest at the bottom)</span>
+  if(s==='logs'){
+    sub.innerHTML = `<div class="card"><div class="bar">
+      <input class="find" id="logFind" placeholder="Search logs…">
+      <label class="follow"><input type="checkbox" id="follow" ${store.get('follow', true)?'checked':''}> Live</label>
       <select id="nLines" class="btn"><option>100</option><option selected>200</option><option>1000</option></select>
       <button class="btn blue" id="refLogs">↻ Refresh</button></div><pre id="logs">Loading…</pre></div>`;
-    const load = async () => { const pre=$('#logs'); pre.textContent='Loading…';
-      try { const r = await call(`api/logs?kind=${CUR.kind}&name=${enc(CUR.name)}&lines=${$('#nLines').value}`);
-            pre.textContent = r.text; pre.scrollTop = pre.scrollHeight; }
-      catch(e){ pre.textContent = e.message + '\n\nTip: start the dashboard with  sudo python3 app.py  to see all logs.'; } };
-    $('#refLogs').onclick = load; $('#nLines').onchange = load; load();
-  } else {
+    let raw = '';
+    const draw = () => {
+      const pre = $('#logs'); if(!pre) return;
+      const q = $('#logFind').value.toLowerCase();
+      const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+      const lines = q ? raw.split('\n').filter(l => l.toLowerCase().includes(q)) : raw.split('\n');
+      pre.textContent = lines.join('\n') || (q ? '(no matching lines)' : '');
+      if(atBottom || !q) pre.scrollTop = pre.scrollHeight;
+    };
+    const load = async () => {
+      try { raw = (await call(`api/logs?kind=${CUR.kind}&name=${enc(CUR.name)}&lines=${$('#nLines').value}`)).text; }
+      catch(e){ raw = e.message + '\n\nTip: run the dashboard with sudo to see all logs.'; }
+      draw();
+    };
+    const live = () => { clearInterval(LOGTIMER); store.set('follow', $('#follow').checked);
+      if($('#follow').checked) LOGTIMER = setInterval(load, 3000); };
+    $('#refLogs').onclick = load; $('#nLines').onchange = load; $('#logFind').oninput = draw; $('#follow').onchange = live;
+    load(); live();
+  } else if(s==='files'){
     if(!DETAIL.paths.length){ sub.innerHTML = `<div class="card"><div class="empty">No config folders found for this app. Use the Files tab at the top to browse the whole server.</div></div>`; return; }
     sub.innerHTML = `<div class="chips">${DETAIL.paths.map((p,i)=>`<button class="chip" data-i="${i}">${p.dir?'📁':'📄'} ${esc(p.label)}</button>`).join('')}</div><div class="card" id="appBrowser"></div>`;
     const chips = sub.querySelectorAll('.chip');
@@ -607,6 +1306,8 @@ function subTab(s){
       if(p.dir){ chips.forEach(x=>x.classList.toggle('on', x===c)); browse($('#appBrowser'), p.path); } else openFile(p.path); });
     const firstDir = [...chips].find(c => DETAIL.paths[c.dataset.i].dir);
     if(firstDir) firstDir.click(); else $('#appBrowser').innerHTML = '<div class="empty">Click the file above to open it.</div>';
+  } else {
+    sub.innerHTML = `<div class="card"><table>${DETAIL.info.map(([k,v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table></div>`;
   }
 }
 async function doAction(act){
@@ -618,26 +1319,67 @@ async function doAction(act){
   await refreshApp(); const on = $('#vApp').querySelector('[data-s].on'); if(on && on.dataset.s==='overview') subTab('overview');
 }
 
-/* ---------- file browser + editor ---------- */
-async function browse(el, p){
+/* ---------- file manager + editor ---------- */
+async function browse(el, p, main){
   let d;
   try { d = await call('api/files?path='+enc(p)); }
   catch(e){ el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  const nav = q => main ? go('#/files?p='+enc(q)) : browse(el, q, main);
+  const again = () => browse(el, d.path, main);
   const parts = d.path.split('/').filter(Boolean); let acc = '';
   const crumbs = '<a data-p="/">/</a> ' + parts.map(x => { acc += '/'+x; return `<a data-p="${esc(acc)}">${esc(x)}</a>`; }).join(' / ');
   const base = d.path==='/' ? '' : d.path;
-  el.innerHTML = `<div class="bar"><div class="crumbs">${crumbs}</div><button class="btn" data-new>＋ New file</button></div>` +
-    (d.entries.length ? d.entries.map(e => `<div class="row" data-p="${esc(base+'/'+e.name)}" data-dir="${e.dir}">
-      <div class="n">${e.dir?'📁':'📄'} ${esc(e.name)}</div><div class="s">${e.dir?'':size(e.size)}</div></div>`).join('')
+  el.innerHTML = `<div class="bar"><div class="crumbs">${crumbs}</div>
+      <button class="btn" data-newfile>＋ File</button><button class="btn" data-newdir>＋ Folder</button>
+      <button class="btn blue" data-up>⬆ Upload</button><input type="file" multiple hidden>
+      ${main ? '<button class="btn" data-trash title="Deleted items go here">🗑 Trash</button>' : ''}</div>
+    <div class="drop">Drop files here to upload to <b>${esc(d.path)}</b></div>` +
+    (d.entries.length ? d.entries.map(e => `<div class="row" data-p="${esc(base+'/'+e.name)}" data-dir="${e.dir}" data-name="${esc(e.name)}">
+      <div class="n">${e.dir?'📁':'📄'} ${esc(e.name)}</div><div class="s">${e.dir?'':size(e.size)}</div>
+      <div class="ra"><button title="Rename" data-ren>✏️</button><button title="Delete" data-del>🗑</button></div></div>`).join('')
      : '<div class="empty">Empty folder</div>');
-  el.querySelectorAll('.crumbs a').forEach(a => a.onclick = () => browse(el, a.dataset.p));
-  el.querySelectorAll('.row').forEach(r => r.onclick = () => r.dataset.dir==='true' ? browse(el, r.dataset.p) : openFile(r.dataset.p, () => browse(el, d.path)));
-  el.querySelector('[data-new]').onclick = async () => {
+  el.querySelectorAll('.crumbs a').forEach(a => a.onclick = () => nav(a.dataset.p));
+  el.querySelectorAll('.row').forEach(r => r.onclick = ev => {
+    const p = r.dataset.p;
+    if(ev.target.closest('[data-ren]')){
+      const name = prompt('New name:', r.dataset.name); if(!name || name===r.dataset.name) return;
+      return call('api/rename', {path:p, name}).then(again, e => toast(e.message, true));
+    }
+    if(ev.target.closest('[data-del]')){
+      if(!confirm(`Move "${r.dataset.name}" to the trash?`)) return;
+      return call('api/delete', {path:p}).then(() => { toast('Moved to trash'); again(); }, e => toast(e.message, true));
+    }
+    r.dataset.dir==='true' ? nav(p) : openFile(p, again);
+  });
+  el.querySelector('[data-newfile]').onclick = async () => {
     const name = prompt('New file name:'); if(!name) return;
-    if(name.includes('/')) return toast('Name only, no slashes', true);
-    try { await call('api/write', {path: base+'/'+name, text:'', create:true}); await browse(el, d.path); openFile(base+'/'+name, () => browse(el, d.path)); }
+    try { await call('api/write', {path: base+'/'+name, text:'', create:true}); await again(); openFile(base+'/'+name, again); }
     catch(e){ toast(e.message, true); }
   };
+  el.querySelector('[data-newdir]').onclick = async () => {
+    const name = prompt('New folder name:'); if(!name) return;
+    try { await call('api/mkdir', {path: base+'/'+name}); again(); } catch(e){ toast(e.message, true); }
+  };
+  if(main) el.querySelector('[data-trash]').onclick = () => nav(TRASH);
+  const input = el.querySelector('input[type=file]');
+  el.querySelector('[data-up]').onclick = () => input.click();
+  input.onchange = () => upload(input.files, base, again);
+  el.ondragover = e => { e.preventDefault(); el.classList.add('dragging'); };
+  el.ondragleave = e => { if(!el.contains(e.relatedTarget)) el.classList.remove('dragging'); };
+  el.ondrop = e => { e.preventDefault(); el.classList.remove('dragging'); upload(e.dataTransfer.files, base, again); };
+}
+async function upload(files, base, done){
+  for(const f of files){
+    const send = overwrite => fetch(`api/upload?path=${enc(base+'/'+f.name)}${overwrite?'&overwrite=1':''}`,
+                                   {method:'POST', headers:{'X-Token':TOKEN}, body:f});
+    toast(`Uploading ${f.name}…`);
+    let r = await send(false);
+    if(r.status===409 && confirm(`"${f.name}" already exists. Replace it? (the old one goes to the trash)`)) r = await send(true);
+    if(r.status===401){ location.href='login'; return; }
+    if(r.ok) toast(`Uploaded ${f.name} ✓`);
+    else if(r.status!==409) toast(`${f.name}: ${(await r.json().catch(()=>({}))).error || r.status}`, true);
+  }
+  done();
 }
 async function openFile(path, onSaved){
   let f;
@@ -658,13 +1400,240 @@ async function openFile(path, onSaved){
   };
   m.querySelector('[data-save]').onclick = save; m.querySelector('[data-close]').onclick = close;
   m.onclick = e => { if(e.target===m) close(); };
+  m.onkeydown = e => { if(e.key==='Escape') close(); };
   ta.onkeydown = e => {
     if((e.ctrlKey||e.metaKey) && e.key==='s'){ e.preventDefault(); save(); }
     if(e.key==='Tab'){ e.preventDefault(); ta.setRangeText('\t', ta.selectionStart, ta.selectionEnd, 'end'); }
   };
   document.body.appendChild(m); ta.focus();
 }
-loadApps();
+
+
+/* ---------- charts (small line graphs, last 2 minutes) ---------- */
+const C1 = '#257de0', C2 = '#f47230';          // validated series colors (blue, orange)
+const HIST = {}; const HLEN = 60;
+function push(key, v){ (HIST[key] = HIST[key] || []).push(v); if(HIST[key].length > HLEN) HIST[key].shift(); return HIST[key]; }
+function chart(id, series, max, fmt){
+  // series: [{key,label,color}] ; returns svg html; hover wired by wireCharts()
+  const W=300, H=90; let paths='';
+  series.forEach((s,i) => {
+    const d = HIST[s.key] || [];
+    const pts = d.map((v,j) => `${(W - (d.length-1-j)*(W/(HLEN-1))).toFixed(1)},${(H - 4 - Math.min(v,max)/max*(H-8)).toFixed(1)}`);
+    if(!pts.length) return;
+    if(series.length===1) paths += `<polygon points="${pts[0].split(',')[0]},${H} ${pts.join(' ')} ${W},${H}" fill="${s.color}" opacity=".12"/>`;
+    paths += `<polyline points="${pts.join(' ')}" fill="none" stroke="${s.color}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`;
+  });
+  return `<div class="chart" data-id="${id}"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <line x1="0" y1="${H/2}" x2="${W}" y2="${H/2}" stroke="#e8e8ee" vector-effect="non-scaling-stroke"/>${paths}
+      <line class="xh" x1="0" y1="0" x2="0" y2="${H}" stroke="#888" stroke-dasharray="3 3" vector-effect="non-scaling-stroke" visibility="hidden"/></svg>
+    <div class="tip" hidden></div><div class="axis"><span>2 min ago</span><span>now</span></div></div>`;
+}
+const CHARTS = {};
+function wireCharts(root){
+  root.querySelectorAll('.chart').forEach(el => {
+    const cfg = CHARTS[el.dataset.id]; if(!cfg) return;
+    const svg = el.querySelector('svg'), tip = el.querySelector('.tip'), xh = el.querySelector('.xh');
+    svg.onmousemove = e => {
+      const r = svg.getBoundingClientRect(), x = (e.clientX - r.left) / r.width;
+      const back = Math.round((1 - x) * (HLEN - 1));
+      const rows = cfg.series.map(s => { const d = HIST[s.key]||[]; const v = d[d.length-1-back];
+        return v===undefined ? '' : `<div><i style="background:${s.color}"></i>${s.label}: <b>${cfg.fmt(v)}</b></div>`; }).join('');
+      if(!rows){ tip.hidden = true; return; }
+      tip.innerHTML = `<div class="t">${back*2}s ago</div>${rows}`; tip.hidden = false;
+      tip.style.left = Math.min(Math.max(e.clientX - r.left + 12, 0), r.width - 150) + 'px';
+      const xx = (1 - back/(HLEN-1)) * 300; xh.setAttribute('x1', xx); xh.setAttribute('x2', xx); xh.setAttribute('visibility','visible');
+    };
+    svg.onmouseleave = () => { tip.hidden = true; xh.setAttribute('visibility','hidden'); };
+  });
+}
+const rate = b => size(Math.round(b)) + '/s';
+const pctf = v => v.toFixed(0) + '%';
+function legend(items){ return `<div class="legend">${items.map(([c,l,v]) => `<span><i style="background:${c}"></i>${l} <b>${v}</b></span>`).join('')}</div>`; }
+function tempState(t){ const hot = t.high ? t.high - 5 : 85, warm = t.high ? t.high - 20 : 70;
+  return t.c >= hot ? ['hot','#d63031','▲ Hot'] : t.c >= warm ? ['warm','#c77c02','● Warm'] : ['ok','#1e8e3e','✓ OK']; }
+
+/* ---------- task manager / monitor ---------- */
+let MONTIMER = null, PSORT = store.get('psort', ['cpu', -1]);
+async function loadMonitor(){
+  let s; try { s = await call('api/system'); } catch(e){ return; }
+  if(VIEW!=='monitor') return;
+  push('cpu', s.cpu); push('mem', s.mem_used / s.mem_total * 100);
+  s.net.forEach(n => { push('rx:'+n.name, n.rx_rate); push('tx:'+n.name, n.tx_rate); });
+  s.disks.forEach(d => { push('rd:'+d.name, d.read_rate); push('wr:'+d.name, d.write_rate); });
+  const cards = [];
+  CHARTS.cpu = {series:[{key:'cpu',label:'CPU',color:C1}], fmt:pctf};
+  const cpuTemp = s.temps.find(t => /coretemp|k10temp|cpu|zenpower|soc/i.test(t.chip+t.label));
+  cards.push(`<div class="mcard"><div class="mh"><h3>CPU</h3><span class="big">${pctf(s.cpu)}</span></div>
+    <div class="ms">${esc(s.cpu_model||'')} · ${s.cores.length} core${s.cores.length!==1?'s':''}${cpuTemp?` · ${cpuTemp.c.toFixed(0)}°C`:''}</div>
+    ${chart('cpu', CHARTS.cpu.series, 100, pctf)}
+    <div class="cores">${s.cores.map((c,i) => `<div title="Core ${i}: ${pctf(c)}"><div style="height:${Math.max(2,c)}%"></div></div>`).join('')}</div>
+    <div class="ms">Per core · load ${s.load.map(x=>x.toFixed(2)).join(' · ')} · up ${dur(s.uptime)}</div></div>`);
+  CHARTS.mem = {series:[{key:'mem',label:'Used',color:C1}], fmt:pctf};
+  cards.push(`<div class="mcard"><div class="mh"><h3>Memory</h3><span class="big">${size(s.mem_used)} <small>of ${size(s.mem_total)}</small></span></div>
+    <div class="ms">${pctf(s.mem_used/s.mem_total*100)} used · ${size(s.mem_total - s.mem_used)} available · ${size(s.mem_cached)} cache</div>
+    ${chart('mem', CHARTS.mem.series, 100, pctf)}
+    ${s.swap_total ? `<div class="ms">Swap ${size(s.swap_used)} of ${size(s.swap_total)}</div><div class="meter lt"><div style="width:${s.swap_used/s.swap_total*100}%;background:${C1}"></div></div>` : '<div class="ms">No swap</div>'}</div>`);
+  s.net.filter(n => n.up || n.rx).forEach(n => {
+    const id = 'net:'+n.name, max = Math.max(1024, ...(HIST['rx:'+n.name]||[]), ...(HIST['tx:'+n.name]||[])) * 1.15;
+    CHARTS[id] = {series:[{key:'rx:'+n.name,label:'Download',color:C1},{key:'tx:'+n.name,label:'Upload',color:C2}], fmt:rate};
+    cards.push(`<div class="mcard"><div class="mh"><h3>Network · ${esc(n.name)}</h3><span class="ms">${n.up?'connected':'down'}${n.speed>0?` · ${n.speed>=1000?n.speed/1000+' Gb/s':n.speed+' Mb/s'}`:''}</span></div>
+      ${legend([[C1,'↓ Download',rate(n.rx_rate)],[C2,'↑ Upload',rate(n.tx_rate)]])}
+      ${chart(id, CHARTS[id].series, max, rate)}
+      <div class="ms">Total since boot: ↓ ${size(n.rx)} · ↑ ${size(n.tx)}</div></div>`);
+  });
+  s.disks.forEach(d => {
+    const id = 'disk:'+d.name, max = Math.max(1024*1024, ...(HIST['rd:'+d.name]||[]), ...(HIST['wr:'+d.name]||[])) * 1.15;
+    CHARTS[id] = {series:[{key:'rd:'+d.name,label:'Read',color:C1},{key:'wr:'+d.name,label:'Write',color:C2}], fmt:rate};
+    const dt = s.temps.find(t => /nvme|drivetemp/i.test(t.chip));
+    cards.push(`<div class="mcard"><div class="mh"><h3>Disk · ${esc(d.name)}</h3><span class="ms">${d.busy.toFixed(0)}% busy</span></div>
+      <div class="ms">${esc(d.model)} · ${size(d.size)} · ${d.ssd?'SSD':'HDD'}${dt && d.name.startsWith('nvme')?` · ${dt.c.toFixed(0)}°C`:''}</div>
+      ${legend([[C1,'Read',rate(d.read_rate)],[C2,'Write',rate(d.write_rate)]])}
+      ${chart(id, CHARTS[id].series, max, rate)}</div>`);
+  });
+  cards.push(`<div class="mcard"><div class="mh"><h3>Storage</h3></div>${s.mounts.map(m => { const p = m.used/m.total*100;
+    const c = p>90?'#d63031':p>75?'#c77c02':C1;
+    return `<div class="mount"><div class="mrow"><b>${esc(m.mount)}</b><span>${size(m.total-m.used)} free of ${size(m.total)}</span></div>
+      <div class="meter lt"><div style="width:${p}%;background:${c}"></div></div><div class="ms">${esc(m.dev)} · ${esc(m.fs)} · ${pctf(p)} used${p>90?' · ▲ almost full':''}</div></div>`; }).join('')}</div>`);
+  cards.push(`<div class="mcard"><div class="mh"><h3>Temperatures</h3></div>${s.temps.length ? `<table class="temps">${s.temps.map(t => { const [,c,l] = tempState(t);
+    return `<tr><td>${esc(t.chip)} <span class="ms">${esc(t.label!==t.chip?t.label:'')}</span></td><td><b>${t.c.toFixed(0)}°C</b></td><td style="color:${c}">${l}</td></tr>`; }).join('')}</table>`
+    : '<div class="ms" style="padding:8px 0">No temperature sensors found. On a physical machine, <code>sudo apt install lm-sensors && sudo sensors-detect</code> can enable more.</div>'}</div>`);
+  $('#monCards').innerHTML = cards.join('');
+  wireCharts($('#monCards'));
+  drawProcs(s);
+}
+function drawProcs(s){
+  const q = ($('#pFind')?.value || '').toLowerCase();
+  const [k, dir] = PSORT;
+  const list = s.procs.filter(p => !q || (p.name+' '+p.cmd+' '+p.user+' '+p.pid).toLowerCase().includes(q))
+    .sort((a,b) => (typeof a[k]==='string' ? a[k].localeCompare(b[k]) : a[k]-b[k]) * dir);
+  const th = (key, label) => `<th data-k="${key}" class="${k===key?'on':''}">${label}${k===key?(dir<0?' ▾':' ▴'):''}</th>`;
+  $('#procCount').textContent = `${s.proc_count} processes`;
+  $('#procs').innerHTML = `<table class="ptable"><tr>${th('name','Name')}${th('pid','PID')}${th('user','User')}${th('cpu','CPU')}${th('mem','Memory')}<th></th></tr>
+    ${list.slice(0,100).map(p => `<tr title="${esc(p.cmd)}"><td class="pn">${esc(p.name)}</td><td>${p.pid}</td><td>${esc(p.user)}</td>
+      <td>${p.cpu.toFixed(1)}%</td><td>${size(p.mem)}</td>
+      <td class="pa"><button class="btn sm" data-kill="${p.pid}" data-n="${esc(p.name)}">End task</button></td></tr>`).join('')}</table>`;
+  $('#procs').querySelectorAll('th[data-k]').forEach(h => h.onclick = () => {
+    PSORT = [h.dataset.k, PSORT[0]===h.dataset.k ? -PSORT[1] : (h.dataset.k==='name'||h.dataset.k==='user' ? 1 : -1)];
+    store.set('psort', PSORT); drawProcs(s); });
+  $('#procs').querySelectorAll('[data-kill]').forEach(b => b.onclick = async ev => {
+    const force = ev.shiftKey;
+    if(!confirm(`${force?'Force kill':'End'} "${b.dataset.n}" (PID ${b.dataset.kill})?${force?'':'\n\nTip: hold Shift while clicking to force kill a stuck process.'}`)) return;
+    try { await call('api/kill', {pid:+b.dataset.kill, signal: force?'KILL':'TERM'}); toast(`Sent ${force?'kill':'end'} to ${b.dataset.n}`); }
+    catch(e){ toast(e.message, true); }
+  });
+  LASTSYS = s;
+}
+let LASTSYS = null;
+function openMonitor(){
+  $('#vMon').innerHTML = `<div id="monCards" class="mgrid"><div class="empty" style="color:#ccc">Loading…</div></div>
+    <div class="card" style="margin-top:18px"><div class="bar"><b style="flex:1">Processes <span class="ms" id="procCount"></span></b>
+      <input class="find" id="pFind" placeholder="Search processes…" style="max-width:260px"></div><div id="procs"></div></div>`;
+  $('#pFind').oninput = () => LASTSYS && drawProcs(LASTSYS);
+  loadMonitor(); clearInterval(MONTIMER); MONTIMER = setInterval(() => { if(!document.hidden && VIEW==='monitor') loadMonitor(); }, 2000);
+}
+
+/* ---------- updates ---------- */
+let UPDTIMER = null;
+async function loadUpdates(){
+  let u; try { u = await call('api/updates'); } catch(e){ return; }
+  if(VIEW!=='updates') return;
+  const n = u.packages.length, sec = u.packages.filter(p=>p.security).length;
+  const when = u.checked ? new Date(u.checked*1000).toLocaleString() : 'not yet';
+  $('#vUpd').innerHTML = `
+    ${u.reboot ? `<div class="banner warn">🔁 <b>Restart required.</b> Some installed updates need the server to reboot. (Run <code>sudo reboot</code> when it suits you.)</div>` : ''}
+    ${u.error ? `<div class="banner bad">${esc(u.error)}</div>` : ''}
+    <div class="card"><div class="bar"><div style="flex:1"><b>${u.checking ? 'Checking for updates…' : n ? `${n} update${n!==1?'s':''} available` : 'Everything is up to date ✓'}</b>
+        ${sec ? `<span class="badge">${sec} security</span>` : ''}<div class="ms">Last checked: ${when} · checks automatically every 6 hours</div></div>
+      <button class="btn" id="chk" ${u.checking||u.installing?'disabled':''}>↻ Check now</button>
+      <button class="btn blue" id="inst" ${!n||u.checking||u.installing||!u.root?'disabled':''}>${u.installing?'Installing…':'⬇ Install all updates'}</button></div>
+      ${u.installing || u.log ? `<pre id="updlog">${esc(u.log || 'Starting…')}</pre>` : ''}
+      ${n ? `<table class="ptable"><tr><th>Package</th><th>Installed</th><th>New version</th><th></th></tr>${u.packages.map(p =>
+        `<tr><td class="pn">${esc(p.name)}</td><td>${esc(p.from)}</td><td>${esc(p.to)}</td><td>${p.security?'<span class="badge">security</span>':''}</td></tr>`).join('')}</table>`
+        : '<div class="empty">No updates waiting.</div>'}</div>`;
+  const pre = $('#updlog'); if(pre) pre.scrollTop = pre.scrollHeight;
+  $('#chk').onclick = async () => { await call('api/updates/check', {}); setTimeout(loadUpdates, 500); };
+  $('#inst').onclick = async () => {
+    if(!confirm(`Install ${n} update${n!==1?'s':''} now? Apps may restart briefly while they update.`)) return;
+    try { await call('api/updates/install', {}); loadUpdates(); } catch(e){ toast(e.message, true); }
+  };
+  clearTimeout(UPDTIMER);
+  if(u.checking || u.installing) UPDTIMER = setTimeout(loadUpdates, 2000); else loadNotes();
+}
+
+/* ---------- notifications bell ---------- */
+let NOTES = [];
+async function loadNotes(){
+  try { NOTES = (await call('api/notifications')).items; } catch(e){ return; }
+  const b = $('#bellCount'); b.textContent = NOTES.length; b.hidden = !NOTES.length;
+  b.classList.toggle('bad', NOTES.some(n => n.level==='bad'));
+  if(!$('#notes').hidden) drawNotes();
+}
+function drawNotes(){
+  $('#notes').innerHTML = `<div class="nh">Notifications</div>` + (NOTES.length ? NOTES.map((n,i) =>
+    `<div class="note ${n.level}" data-i="${i}"><span class="ni">${n.icon}</span><div><b>${esc(n.title)}</b><div class="ms">${esc(n.detail)}</div></div></div>`).join('')
+    : '<div class="empty">You\'re all caught up ✓</div>');
+  $('#notes').querySelectorAll('.note').forEach(el => el.onclick = () => { const n = NOTES[el.dataset.i];
+    if(n.link){ $('#notes').hidden = true; go(n.link); } });
+}
+$('#bell').onclick = e => { e.stopPropagation(); const p = $('#notes'); p.hidden = !p.hidden; if(!p.hidden){ drawNotes(); loadNotes(); } };
+document.addEventListener('click', e => { if(!e.target.closest('#notes')) $('#notes').hidden = true; });
+
+/* ---------- settings: wallpaper, colors, font ---------- */
+const ACCENTS = ['#3b6ef5','#8854d0','#eb3b5a','#fd9644','#f7b731','#20bf6b','#0fb9b1','#2d3436'];
+async function openSettings(){
+  let a; try { a = await call('api/appearance'); } catch(e){ return toast(e.message, true); }
+  const L = a.look;
+  const sw = (k, css) => `<button class="wp ${L.wallpaper===k?'on':''}" data-wp="${k}" style="background:${css}" title="${k}"></button>`;
+  $('#vSet').innerHTML = `<div class="card settings">
+    <h3>Wallpaper</h3>
+    <div class="wps">${Object.entries(a.wallpapers).map(([k,c]) => sw(k, c)).join('')}
+      <label class="wp color ${L.wallpaper==='color'?'on':''}" title="Solid color" style="background:${L.color}"><input type="color" id="solid" value="${L.color}"></label>
+      <button class="wp pic ${L.wallpaper==='image'?'on':''}" id="pic" title="Your own picture" ${L.image?`style="background:url('wallpaper?t=${Date.now()}') center/cover"`:''}>${L.image?'':'＋<br><small>Your picture</small>'}</button>
+    </div>
+    <div class="srow"><button class="btn" id="upPic">🖼 Upload a picture…</button><input type="file" id="picFile" accept="image/*" hidden>
+      <span class="ms">PNG, JPG, GIF or WebP, up to 25 MB</span></div>
+    <div class="srow" ${L.wallpaper==='image'?'':'hidden'} id="dimRow"><span>Darken picture</span><input type="range" id="dim" min="0" max="85" value="${L.dim}"><span id="dimV">${L.dim}%</span></div>
+    <h3>Accent color</h3>
+    <div class="srow">${ACCENTS.map(c => `<button class="dotsw ${L.accent===c?'on':''}" data-ac="${c}" style="background:${c}"></button>`).join('')}
+      <label class="dotsw custom" title="Pick any color" style="background:${ACCENTS.includes(L.accent)?'conic-gradient(red,yellow,lime,cyan,blue,magenta,red)':L.accent}"><input type="color" id="acc" value="${L.accent}"></label></div>
+    <h3>Font</h3>
+    <div class="srow">${Object.entries(a.fonts).map(([k,f]) => `<button class="fontsw ${L.font===k?'on':''}" data-font="${k}" style="font-family:${esc(f)}">Aa <span>${k[0].toUpperCase()+k.slice(1)}</span></button>`).join('')}</div>
+    <h3>App icons</h3>
+    <div class="srow">${[['rounded','16px'],['circle','50%'],['square','6px']].map(([k,r]) => `<button class="iconsw ${L.icons===k?'on':''}" data-icons="${k}"><div style="border-radius:${r}"></div>${k[0].toUpperCase()+k.slice(1)}</button>`).join('')}</div>
+    <div class="srow" style="margin-top:22px"><button class="btn" id="resetLook">Reset to default</button></div>
+  </div>`;
+  const save = async (chg, quiet) => {
+    try { const r = await call('api/appearance', chg); $('#theme').textContent = r.css; if(!quiet) openSettings(); }
+    catch(e){ toast(e.message, true); }
+  };
+  $('#vSet').querySelectorAll('[data-wp]').forEach(b => b.onclick = () => save({wallpaper:b.dataset.wp}));
+  $('#solid').oninput = e => { e.target.parentElement.style.background = e.target.value; save({wallpaper:'color', color:e.target.value}, true); };
+  $('#solid').onchange = e => save({wallpaper:'color', color:e.target.value});
+  $('#pic').onclick = () => L.image ? save({wallpaper:'image'}) : $('#picFile').click();
+  $('#upPic').onclick = () => $('#picFile').click();
+  $('#picFile').onchange = async e => {
+    const f = e.target.files[0]; if(!f) return;
+    toast('Uploading picture…');
+    const r = await fetch('api/wallpaper', {method:'POST', headers:{'X-Token':TOKEN}, body:f});
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok) return toast(j.error || 'Upload failed', true);
+    $('#theme').textContent = (await call('api/appearance', {})).css; toast('Wallpaper set ✓'); openSettings();
+  };
+  $('#dim').oninput = e => { $('#dimV').textContent = e.target.value+'%'; save({dim:+e.target.value}, true); };
+  $('#vSet').querySelectorAll('[data-ac]').forEach(b => b.onclick = () => save({accent:b.dataset.ac}));
+  $('#acc').onchange = e => save({accent:e.target.value});
+  $('#vSet').querySelectorAll('[data-font]').forEach(b => b.onclick = () => save({font:b.dataset.font}));
+  $('#vSet').querySelectorAll('[data-icons]').forEach(b => b.onclick = () => save({icons:b.dataset.icons}));
+  $('#resetLook').onclick = () => confirm('Go back to the default look? (Your uploaded picture is kept.)') &&
+    save({wallpaper:'night', accent:'#3b6ef5', font:'system', icons:'rounded', dim:35, color:'#1e2a4a'});
+}
+
+/* ---------- keep things fresh ---------- */
+setInterval(() => { if(document.hidden) return;
+  if(VIEW==='apps'){ loadStats(); loadApps(); } }, 5000);
+setInterval(() => { if(!document.hidden && VIEW==='app' && CUR) refreshApp(); }, 10000);
+setInterval(() => { if(!document.hidden) loadNotes(); }, 60000);
+route(); loadNotes();
 </script></body></html>"""
 
 
@@ -718,7 +1687,8 @@ class Handler(BaseHTTPRequestHandler):
         name = CONFIG.get("name", "")
         page = (LOGIN_PAGE.replace("__NAME__", (", " + html_esc(name)) if name else "")
                 .replace("__HOST__", html_esc(os.uname().nodename))
-                .replace("__ERR__", f'<div class="err">{html_esc(err)}</div>' if err else ""))
+                .replace("__ERR__", f'<div class="err">{html_esc(err)}</div>' if err else "")
+                .replace("/*__THEME__*/", theme_css(get_look(), allow_image=False)))
         self.send(401 if err else 200, page, "text/html; charset=utf-8")
 
     def do_login(self):
@@ -772,7 +1742,26 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         if url.path == "/":
-            self.send(200, PAGE.replace("__TOKEN__", TOKEN), "text/html; charset=utf-8")
+            page = (PAGE.replace("__TOKEN__", TOKEN).replace("__TRASH__", TRASH_DIR)
+                    .replace("__VERSION__", VERSION).replace("/*__THEME__*/", theme_css(get_look())))
+            self.send(200, page, "text/html; charset=utf-8")
+        elif url.path == "/api/stats":
+            self.send_json(system_info())
+        elif url.path == "/api/system":
+            self.send_json(system_info(with_procs=True))
+        elif url.path == "/api/notifications":
+            self.send_json(notifications())
+        elif url.path == "/api/updates":
+            self.send_json({k: UPD[k] for k in ("packages", "checked", "checking", "installing", "log", "error")}
+                           | {"reboot": os.path.exists("/var/run/reboot-required"), "root": os.geteuid() == 0})
+        elif url.path == "/api/appearance":
+            self.send_json({"look": get_look(), "wallpapers": WALLPAPERS, "fonts": FONTS})
+        elif url.path == "/wallpaper":
+            f = wallpaper_file()
+            if not f:
+                raise ApiError(404, "no wallpaper")
+            with open(f, "rb") as fh:
+                self.send(200, fh.read(), mimetypes.guess_type(f)[0] or "image/jpeg")
         elif url.path == "/api/apps":
             self.send_json({"host": os.uname().nodename, "apps": list_apps()})
         elif url.path == "/api/app":
@@ -802,12 +1791,37 @@ class Handler(BaseHTTPRequestHandler):
     def _post(self):
         if not secrets.compare_digest(self.headers.get("X-Token", ""), TOKEN):
             raise ApiError(403, "bad token - reload the page")
+        url = urlparse(self.path)
+        path = url.path
+        length = int(self.headers.get("Content-Length") or 0)
+        if path == "/api/upload":
+            q = {k: v[0] for k, v in parse_qs(url.query).items()}
+            return self.send_json(self.receive_upload(q.get("path", ""), q.get("overwrite") == "1", length))
+        if path == "/api/wallpaper":
+            if length > 25 * 1024 * 1024:
+                raise ApiError(413, "picture is too big (25 MB max)")
+            return self.send_json(save_wallpaper(self.rfile.read(length)))
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            body = json.loads(self.rfile.read(min(length, 10 * 1024 * 1024)) or b"{}")
         except ValueError:
             raise ApiError(400, "bad request")
-        path = urlparse(self.path).path
-        if path == "/api/action":
+        if path == "/api/kill":
+            self.send_json(kill_process(body.get("pid"), body.get("signal")))
+        elif path == "/api/updates/check":
+            threading.Thread(target=check_updates, daemon=True).start()
+            self.send_json({"ok": True})
+        elif path == "/api/updates/install":
+            self.send_json(install_updates())
+        elif path == "/api/delete":
+            self.send_json(delete_path(body.get("path", "")))
+        elif path == "/api/rename":
+            self.send_json(rename_path(body.get("path", ""), body.get("name", "")))
+        elif path == "/api/mkdir":
+            self.send_json(make_dir(body.get("path", "")))
+        elif path == "/api/appearance":
+            look = save_look(body)
+            self.send_json({"look": look, "css": theme_css(look)})
+        elif path == "/api/action":
             self.send_json(app_action(body.get("kind"), body.get("name"), body.get("action")))
         elif path == "/api/write":
             text = body.get("text")
@@ -816,6 +1830,36 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(write_text(body.get("path", ""), text, bool(body.get("create"))))
         else:
             raise ApiError(404, "not found")
+
+    def receive_upload(self, p, overwrite, length):
+        full = safe_path(p)
+        check_name_only(os.path.basename(full))
+        if not os.path.isdir(os.path.dirname(full)):
+            raise ApiError(404, "folder not found")
+        if os.path.isdir(full):
+            raise ApiError(409, "a folder with that name already exists")
+        if os.path.exists(full) and not overwrite:
+            self.rfile.read(length)                  # drain the body before answering
+            raise ApiError(409, "a file with that name already exists")
+        tmp = full + ".uploading"
+        try:
+            with open(tmp, "wb") as f:
+                left = length
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 1024 * 1024))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left:
+                os.remove(tmp)
+                raise ApiError(400, "upload was cut off")
+            if os.path.exists(full):
+                to_trash(full)
+            os.rename(tmp, full)
+        except PermissionError:
+            raise ApiError(403, "permission denied (try running with sudo)")
+        return {"ok": True}
 
     def log_message(self, fmt, *args):
         pass
@@ -826,6 +1870,7 @@ def main():
     ap = argparse.ArgumentParser(description="Bare-bones server dashboard")
     ap.add_argument("--install", action="store_true", help="set up login and run in the background at every boot")
     ap.add_argument("--uninstall", action="store_true", help="remove the background service")
+    ap.add_argument("--update", action="store_true", help="download the newest version from GitHub and restart")
     ap.add_argument("--setup", action="store_true", help="set or change your name, username and password")
     ap.add_argument("--host", default=None,
                     help="address to listen on (default: whole network if a login is set up, else localhost only)")
@@ -839,6 +1884,8 @@ def main():
         return install(a.port)
     if a.uninstall:
         return uninstall()
+    if a.update:
+        return self_update()
 
     ROOT = a.root
     has_login = bool(CONFIG.get("hash"))
@@ -855,6 +1902,7 @@ def main():
     print(f"Server GUI running at http://{shown}:{a.port}  (Ctrl+C to stop)")
     if not has_login:
         print("No login set up yet, so it only works on this machine. Run:  sudo python3 app.py --setup")
+    threading.Thread(target=update_loop, daemon=True).start()
     ThreadingHTTPServer((host, a.port), Handler).serve_forever()
 
 
