@@ -18,8 +18,7 @@ curl -L -o app.py https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/ma
 sudo python3 app.py --install
 ```
 
-It asks for your name, a username and a password, then prints the address to open,
-e.g. `http://192.168.1.50:8080`. It runs in the background and starts at every boot.
+It asks for your name, a username and a password, then prints the address to open.
 
 If the page won't load: `sudo ufw allow 8080/tcp`
 
