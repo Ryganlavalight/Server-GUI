@@ -16,7 +16,15 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   Every button shows the real Linux command it runs, so you learn them as you go.
 - **Monitor:** a Task Manager: CPU (per core), memory, network, disks, storage, temperatures
   with live graphs, plus a process list where you can end tasks (hold Shift to force kill)
-- **Updates:** see available system updates (security ones flagged) and install them with one click
+- **🛍️ App Store:** 25 popular self-hosted apps (Jellyfin, Plex, Pi-hole, Nextcloud, Immich, Syncthing,
+  Duplicati, Vaultwarden, Home Assistant, code-server, Minecraft…) installed with Docker in one click.
+  You pick the port and folders, see the compose file before it runs, and get warned about port clashes
+- **🐳 My Docker apps:** edit any compose file, deploy, update (pull newest), start/stop, remove;
+  or make a new container from a simple form (image, ports, folders, settings)
+- **Live info:** Pi-hole / AdGuard ads blocked, Jellyfin / Plex who's watching, on the home screen
+- **Updates:** see available system updates (security ones flagged) and install them with one click,
+  or schedule automatic OS + Docker app updates on the days and time you choose
+- **Remote access:** Tailscale status and one-click HTTPS (`tailscale serve`), so it installs as a phone app
 - **🔔 Notifications:** updates waiting, restart required, failed apps, disk almost full, running hot
 - **Files:** browse, edit, upload (button or drag & drop), new file/folder, rename, delete to trash
 - **⚙ Settings:** wallpapers, your own picture, accent color, font and icon shape
@@ -55,3 +63,7 @@ physical machine: `sudo apt install lm-sensors && sudo sensors-detect`.
 Use it on your home network only. The connection isn't encrypted and the dashboard has full
 control of the server, so don't open port 8080 to the internet. Your login is stored hashed in
 `/etc/server-gui/config.json` on the server, never in this repo.
+
+App Store apps live in `/srv/apps/<name>/compose.yaml` (readable by root only, since they can hold
+passwords). Live-info API keys are kept in `/etc/server-gui/widgets.json`, also root only.
+With Tailscale, you can reach the dashboard from your phone anywhere without opening any ports.

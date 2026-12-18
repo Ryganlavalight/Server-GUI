@@ -18,6 +18,7 @@ Other commands:
     sudo python3 app.py               run it by hand (Ctrl+C to stop)
 """
 import argparse
+import base64
 import getpass
 import glob
 from html import escape as html_esc
@@ -33,6 +34,7 @@ import shutil
 import signal
 import socket
 import ssl
+import string
 import struct
 import subprocess
 import sys
@@ -45,7 +47,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -994,7 +996,7 @@ def server_tools():
     t.append(act("poweroff", "Shut down server", "Turns the server off. You'll need to press its power button to turn it back on!",
                  [["systemctl", "poweroff"]], confirm="Really SHUT DOWN the server? You'll need physical access to turn it back on.",
                  danger=True, group="Power"))
-    return t
+    return setup_tools() + t
 
 
 def public(actions):
@@ -1546,6 +1548,932 @@ def uninstall():
     print(f"Removed the service. (Your login settings are still in {CONFIG_PATH})")
 
 
+# ---------------------------------------------------------------- app store & docker stacks
+
+STACKS_DIR = "/srv/apps"
+STACK_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+F_PORT, F_PATH, F_TEXT, F_PASS = "port", "path", "text", "password"
+# Each app: compose template using ${...} fields. ${name}, ${dir}, ${tz}, ${puid}, ${pgid} are always available.
+CATALOG = [
+  {"id": "filebrowser", "name": "File Browser", "logo": "filebrowser", "cat": "Files & Backups",
+   "desc": "Upload, download and share files from any folder through a simple web page.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 8085), ("files", "Folder to share", F_PATH, "/srv/files")],
+   "notes": "First login: admin / admin. Change the password right away in its Settings.",
+   "compose": """services:
+  ${name}:
+    image: filebrowser/filebrowser:s6
+    container_name: ${name}
+    ports: ["${port}:80"]
+    volumes:
+      - ${files}:/srv
+      - ${dir}/database:/database
+      - ${dir}/config:/config
+    environment: {PUID: "${puid}", PGID: "${pgid}"}
+    restart: unless-stopped
+"""},
+  {"id": "nextcloud", "name": "Nextcloud", "logo": "nextcloud", "cat": "Files & Backups",
+   "desc": "Your own Google Drive / Dropbox: files, photos, calendar and contacts, with phone apps.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 8086)],
+   "notes": "Open it and create your admin account. SQLite is fine for one person.",
+   "compose": """services:
+  ${name}:
+    image: nextcloud:latest
+    container_name: ${name}
+    ports: ["${port}:80"]
+    volumes: ["${dir}/html:/var/www/html"]
+    restart: unless-stopped
+"""},
+  {"id": "syncthing", "name": "Syncthing", "logo": "syncthing", "cat": "Files & Backups",
+   "desc": "Keeps folders in sync between this server, your PC and your phone. No cloud involved.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 8384), ("data", "Folder to sync", F_PATH, "/srv/sync")],
+   "compose": """services:
+  ${name}:
+    image: lscr.io/linuxserver/syncthing:latest
+    container_name: ${name}
+    environment: {PUID: "${puid}", PGID: "${pgid}", TZ: "${tz}"}
+    volumes:
+      - ${dir}/config:/config
+      - ${data}:/data
+    ports: ["${port}:8384", "22000:22000/tcp", "22000:22000/udp", "21027:21027/udp"]
+    restart: unless-stopped
+"""},
+  {"id": "duplicati", "name": "Duplicati", "logo": "duplicati", "cat": "Files & Backups",
+   "desc": "Scheduled, encrypted backups of your folders to another drive or the cloud (Google Drive, B2, …).",
+   "web": "http",
+   "fields": [("port", "Web port", F_PORT, 8200), ("source", "Folder to back up", F_PATH, "/srv/files"),
+              ("backups", "Where backups go (another drive is best)", F_PATH, "/srv/backups"),
+              ("password", "Web login password", F_PASS, ""), ("key", "Settings encryption key", F_PASS, "")],
+   "compose": """services:
+  ${name}:
+    image: lscr.io/linuxserver/duplicati:latest
+    container_name: ${name}
+    environment: {PUID: "0", PGID: "0", TZ: "${tz}", SETTINGS_ENCRYPTION_KEY: "${key}", CLI_ARGS: "", DUPLICATI__WEBSERVICE_PASSWORD: "${password}"}
+    volumes:
+      - ${dir}/config:/config
+      - ${backups}:/backups
+      - ${source}:/source
+    ports: ["${port}:8200"]
+    restart: unless-stopped
+"""},
+  {"id": "immich", "name": "Immich", "logo": "immich", "cat": "Files & Backups",
+   "desc": "Google Photos replacement: automatic phone photo backup, faces, search, albums.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 2283), ("photos", "Where photos are stored", F_PATH, "/srv/photos"),
+              ("dbpass", "Database password", F_PASS, "")],
+   "notes": "Needs about 4 GB of RAM. Install the Immich phone app and point it at this server.",
+   "compose": """services:
+  ${name}:
+    image: ghcr.io/immich-app/immich-server:release
+    container_name: ${name}
+    volumes: ["${photos}:/usr/src/app/upload", "/etc/localtime:/etc/localtime:ro"]
+    environment: {DB_PASSWORD: "${dbpass}", DB_USERNAME: postgres, DB_DATABASE_NAME: immich, DB_HOSTNAME: ${name}-db, REDIS_HOSTNAME: ${name}-redis}
+    ports: ["${port}:2283"]
+    depends_on: [${name}-redis, ${name}-db]
+    restart: unless-stopped
+  ${name}-ml:
+    image: ghcr.io/immich-app/immich-machine-learning:release
+    container_name: ${name}-ml
+    volumes: ["${dir}/model-cache:/cache"]
+    restart: unless-stopped
+  ${name}-redis:
+    image: docker.io/valkey/valkey:8-bookworm
+    container_name: ${name}-redis
+    restart: unless-stopped
+  ${name}-db:
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
+    container_name: ${name}-db
+    environment: {POSTGRES_PASSWORD: "${dbpass}", POSTGRES_USER: postgres, POSTGRES_DB: immich, POSTGRES_INITDB_ARGS: "--data-checksums"}
+    volumes: ["${dir}/postgres:/var/lib/postgresql/data"]
+    shm_size: 128mb
+    restart: unless-stopped
+"""},
+  {"id": "jellyfin", "name": "Jellyfin", "logo": "jellyfin", "cat": "Media",
+   "desc": "Free Netflix-style server for your movies, shows and music. Apps for TV and phone.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 8096), ("media", "Your media folder", F_PATH, "/srv/media")],
+   "compose": """services:
+  ${name}:
+    image: jellyfin/jellyfin:latest
+    container_name: ${name}
+    ports: ["${port}:8096"]
+    volumes:
+      - ${dir}/config:/config
+      - ${dir}/cache:/cache
+      - ${media}:/media:ro
+    restart: unless-stopped
+"""},
+  {"id": "plex", "name": "Plex", "logo": "plex", "cat": "Media",
+   "desc": "Popular media server for movies and TV with polished apps everywhere.", "web": "http",
+   "fields": [("media", "Your media folder", F_PATH, "/srv/media"),
+              ("claim", "Claim code from plex.tv/claim (optional)", F_TEXT, "")],
+   "notes": "Opens at port 32400/web. Uses the host network.",
+   "compose": """services:
+  ${name}:
+    image: lscr.io/linuxserver/plex:latest
+    container_name: ${name}
+    network_mode: host
+    environment: {PUID: "${puid}", PGID: "${pgid}", TZ: "${tz}", VERSION: docker, PLEX_CLAIM: "${claim}"}
+    volumes:
+      - ${dir}/config:/config
+      - ${media}:/media
+    restart: unless-stopped
+""", "url": "http://{host}:32400/web"},
+  {"id": "navidrome", "name": "Navidrome", "logo": "navidrome", "cat": "Media",
+   "desc": "Your own Spotify for your music collection. Works with many phone apps.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 4533), ("music", "Music folder", F_PATH, "/srv/music")],
+   "compose": """services:
+  ${name}:
+    image: deluan/navidrome:latest
+    container_name: ${name}
+    user: "${puid}:${pgid}"
+    ports: ["${port}:4533"]
+    volumes: ["${dir}/data:/data", "${music}:/music:ro"]
+    restart: unless-stopped
+"""},
+  {"id": "audiobookshelf", "name": "Audiobookshelf", "logo": "audiobookshelf", "cat": "Media",
+   "desc": "Audiobook and podcast server that remembers where you left off.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 13378), ("books", "Audiobooks folder", F_PATH, "/srv/audiobooks")],
+   "compose": """services:
+  ${name}:
+    image: ghcr.io/advplyr/audiobookshelf:latest
+    container_name: ${name}
+    ports: ["${port}:80"]
+    volumes:
+      - ${books}:/audiobooks
+      - ${dir}/config:/config
+      - ${dir}/metadata:/metadata
+    restart: unless-stopped
+"""},
+  {"id": "pihole", "name": "Pi-hole", "logo": "pi-hole", "cat": "Network",
+   "desc": "Blocks ads and trackers for every device in your home, at the DNS level.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 8081), ("password", "Admin password", F_PASS, "")],
+   "notes": "Uses port 53. On Ubuntu, free it first: Tools page → or run  sudo sed -i 's/#DNSStubListener=yes/DNSStubListener=no/' /etc/systemd/resolved.conf && sudo systemctl restart systemd-resolved",
+   "compose": """services:
+  ${name}:
+    image: pihole/pihole:latest
+    container_name: ${name}
+    ports: ["53:53/tcp", "53:53/udp", "${port}:80"]
+    environment: {TZ: "${tz}", FTLCONF_webserver_api_password: "${password}", FTLCONF_dns_listeningMode: all}
+    volumes: ["${dir}/etc-pihole:/etc/pihole"]
+    restart: unless-stopped
+""", "url": "http://{host}:{port}/admin", "widget": "pihole"},
+  {"id": "adguard", "name": "AdGuard Home", "logo": "adguard-home", "cat": "Network",
+   "desc": "Network-wide ad blocker like Pi-hole, with a modern setup wizard.", "web": "http",
+   "fields": [("port", "Setup/web port", F_PORT, 3000)],
+   "notes": "Uses port 53 (see the Pi-hole note). Finish setup in its web page.",
+   "compose": """services:
+  ${name}:
+    image: adguard/adguardhome:latest
+    container_name: ${name}
+    ports: ["53:53/tcp", "53:53/udp", "${port}:3000"]
+    volumes: ["${dir}/work:/opt/adguardhome/work", "${dir}/conf:/opt/adguardhome/conf"]
+    restart: unless-stopped
+""", "widget": "adguard"},
+  {"id": "nginx-proxy-manager", "name": "Nginx Proxy Manager", "logo": "nginx-proxy-manager", "cat": "Network",
+   "desc": "Give your apps nice addresses and free HTTPS certificates, with a simple web page.", "web": "http",
+   "fields": [("port", "Admin port", F_PORT, 81)],
+   "notes": "Uses ports 80 and 443. First login: admin@example.com / changeme",
+   "compose": """services:
+  ${name}:
+    image: jc21/nginx-proxy-manager:latest
+    container_name: ${name}
+    ports: ["80:80", "443:443", "${port}:81"]
+    volumes: ["${dir}/data:/data", "${dir}/letsencrypt:/etc/letsencrypt"]
+    restart: unless-stopped
+"""},
+  {"id": "openspeedtest", "name": "Speed Test", "logo": "openspeedtest", "cat": "Network",
+   "desc": "Test the speed between your phone/PC and the server over Wi-Fi or Tailscale.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 3005)],
+   "compose": """services:
+  ${name}:
+    image: openspeedtest/latest
+    container_name: ${name}
+    ports: ["${port}:3000"]
+    restart: unless-stopped
+"""},
+  {"id": "vaultwarden", "name": "Vaultwarden", "logo": "vaultwarden", "cat": "Security",
+   "desc": "Password manager that works with the Bitwarden apps and browser extensions.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 8222)],
+   "notes": "Browsers require HTTPS for it: turn on HTTPS in Tools → Tailscale, then use that address.",
+   "compose": """services:
+  ${name}:
+    image: vaultwarden/server:latest
+    container_name: ${name}
+    ports: ["${port}:80"]
+    volumes: ["${dir}/data:/data"]
+    restart: unless-stopped
+"""},
+  {"id": "uptime-kuma", "name": "Uptime Kuma", "logo": "uptime-kuma", "cat": "Monitoring",
+   "desc": "Checks your sites and apps every minute and alerts you when one goes down.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 3001)],
+   "compose": """services:
+  ${name}:
+    image: louislam/uptime-kuma:1
+    container_name: ${name}
+    ports: ["${port}:3001"]
+    volumes: ["${dir}/data:/app/data"]
+    restart: unless-stopped
+"""},
+  {"id": "dozzle", "name": "Dozzle", "logo": "dozzle", "cat": "Monitoring",
+   "desc": "Live logs of all your Docker containers in one page, with search.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 8888)],
+   "compose": """services:
+  ${name}:
+    image: amir20/dozzle:latest
+    container_name: ${name}
+    ports: ["${port}:8080"]
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
+    restart: unless-stopped
+"""},
+  {"id": "code-server", "name": "VS Code (code-server)", "logo": "vscode", "cat": "Learning & Dev",
+   "desc": "Full VS Code editor and terminal in your browser. Great for learning Linux and coding.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 8443), ("password", "Login password", F_PASS, ""),
+              ("projects", "Projects folder", F_PATH, "/srv/code")],
+   "compose": """services:
+  ${name}:
+    image: lscr.io/linuxserver/code-server:latest
+    container_name: ${name}
+    environment: {PUID: "${puid}", PGID: "${pgid}", TZ: "${tz}", PASSWORD: "${password}", DEFAULT_WORKSPACE: /projects}
+    volumes: ["${dir}/config:/config", "${projects}:/projects"]
+    ports: ["${port}:8443"]
+    restart: unless-stopped
+"""},
+  {"id": "it-tools", "name": "IT Tools", "logo": "it-tools", "cat": "Learning & Dev",
+   "desc": "80+ handy tools: chmod calculator, cron helper, IP subnet math, JSON/YAML converters…", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 8087)],
+   "compose": """services:
+  ${name}:
+    image: corentinth/it-tools:latest
+    container_name: ${name}
+    ports: ["${port}:80"]
+    restart: unless-stopped
+"""},
+  {"id": "gitea", "name": "Gitea", "logo": "gitea", "cat": "Learning & Dev",
+   "desc": "Your own GitHub: host Git repositories for your projects and scripts.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 3002), ("ssh", "Git SSH port", F_PORT, 2222)],
+   "compose": """services:
+  ${name}:
+    image: gitea/gitea:latest
+    container_name: ${name}
+    environment: {USER_UID: "${puid}", USER_GID: "${pgid}"}
+    volumes: ["${dir}/data:/data", "/etc/localtime:/etc/localtime:ro"]
+    ports: ["${port}:3000", "${ssh}:22"]
+    restart: unless-stopped
+"""},
+  {"id": "portainer", "name": "Portainer", "logo": "portainer", "cat": "Learning & Dev",
+   "desc": "Advanced Docker manager: networks, volumes, images, and more detail than this dashboard.",
+   "web": "https", "fields": [("port", "Web port (HTTPS)", F_PORT, 9443)],
+   "compose": """services:
+  ${name}:
+    image: portainer/portainer-ce:latest
+    container_name: ${name}
+    ports: ["${port}:9443"]
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock", "${dir}/data:/data"]
+    restart: unless-stopped
+"""},
+  {"id": "homeassistant", "name": "Home Assistant", "logo": "home-assistant", "cat": "Home",
+   "desc": "Control lights, plugs, cameras and thousands of smart devices from one place.", "web": "http",
+   "fields": [], "notes": "Opens at port 8123. Uses the host network so it can find your devices.",
+   "compose": """services:
+  ${name}:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    container_name: ${name}
+    network_mode: host
+    volumes: ["${dir}/config:/config", "/etc/localtime:/etc/localtime:ro"]
+    restart: unless-stopped
+""", "url": "http://{host}:8123"},
+  {"id": "freshrss", "name": "FreshRSS", "logo": "freshrss", "cat": "Home",
+   "desc": "Follow news sites and blogs in one place (RSS reader).", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 8088)],
+   "compose": """services:
+  ${name}:
+    image: freshrss/freshrss:latest
+    container_name: ${name}
+    ports: ["${port}:80"]
+    environment: {TZ: "${tz}", CRON_MIN: "*/30"}
+    volumes: ["${dir}/data:/var/www/FreshRSS/data", "${dir}/extensions:/var/www/FreshRSS/extensions"]
+    restart: unless-stopped
+"""},
+  {"id": "calibre-web", "name": "Calibre-Web", "logo": "calibre-web", "cat": "Home",
+   "desc": "E-book library you can read and download from any device.", "web": "http",
+   "fields": [("port", "Web port", F_PORT, 8083), ("books", "Calibre library folder", F_PATH, "/srv/books")],
+   "notes": "First login: admin / admin123",
+   "compose": """services:
+  ${name}:
+    image: lscr.io/linuxserver/calibre-web:latest
+    container_name: ${name}
+    environment: {PUID: "${puid}", PGID: "${pgid}", TZ: "${tz}"}
+    volumes: ["${dir}/config:/config", "${books}:/books"]
+    ports: ["${port}:8083"]
+    restart: unless-stopped
+"""},
+  {"id": "minecraft", "name": "Minecraft Server", "logo": "minecraft", "cat": "Games",
+   "desc": "Java Edition server for you and your friends.", "web": None,
+   "fields": [("port", "Game port", F_PORT, 25565), ("memory", "Memory (e.g. 2G)", F_TEXT, "2G")],
+   "notes": "By installing you accept the Minecraft EULA. Connect to SERVER:port in Minecraft.",
+   "compose": """services:
+  ${name}:
+    image: itzg/minecraft-server:latest
+    container_name: ${name}
+    ports: ["${port}:25565"]
+    environment: {EULA: "TRUE", MEMORY: "${memory}", TZ: "${tz}"}
+    volumes: ["${dir}/data:/data"]
+    restart: unless-stopped
+"""},
+  {"id": "ollama", "name": "Open WebUI + Ollama", "logo": "ollama", "cat": "Learning & Dev",
+   "desc": "Run AI chat models on your own server, with a ChatGPT-style web page. Needs lots of RAM.",
+   "web": "http", "fields": [("port", "Web port", F_PORT, 3080)],
+   "compose": """services:
+  ${name}:
+    image: ollama/ollama:latest
+    container_name: ${name}
+    volumes: ["${dir}/ollama:/root/.ollama"]
+    restart: unless-stopped
+  ${name}-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: ${name}-webui
+    ports: ["${port}:8080"]
+    environment: {OLLAMA_BASE_URL: "http://${name}:11434"}
+    volumes: ["${dir}/webui:/app/backend/data"]
+    depends_on: [${name}]
+    restart: unless-stopped
+"""},
+]
+CATALOG_BY_ID = {a["id"]: a for a in CATALOG}
+
+
+def docker_ok():
+    return bool(shutil.which("docker")) and run_full(["docker", "info", "--format", "{{.ServerVersion}}"])[0] == 0
+
+
+def compose_cmd():
+    if shutil.which("docker") and run_full(["docker", "compose", "version"])[0] == 0:
+        return ["docker", "compose"]
+    if shutil.which("docker-compose"):
+        return ["docker-compose"]
+    return None
+
+
+def used_ports():
+    ports = set()
+    for f in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in read(f).splitlines()[1:]:
+            v = line.split()
+            if len(v) > 3 and v[3] == "0A":
+                ports.add(int(v[1].rsplit(":", 1)[1], 16))
+    for f in ("/proc/net/udp", "/proc/net/udp6"):
+        for line in read(f).splitlines()[1:]:
+            v = line.split()
+            if len(v) > 3:
+                ports.add(int(v[1].rsplit(":", 1)[1], 16))
+    if shutil.which("docker"):
+        for line in run(["docker", "ps", "--format", "{{.Ports}}"]).splitlines():
+            ports.update(int(p) for p in re.findall(r":(\d+)->", line))
+    return ports
+
+
+def local_tz():
+    tz = read("/etc/timezone").strip()
+    if not tz and os.path.islink("/etc/localtime"):
+        tz = os.path.realpath("/etc/localtime").split("zoneinfo/")[-1]
+    return tz or "UTC"
+
+
+def owner_ids():
+    """UID/GID of the main person on this server (first normal user), so app files are theirs."""
+    for line in read("/etc/passwd").splitlines():
+        p = line.split(":")
+        if len(p) > 6 and p[2].isdigit() and 1000 <= int(p[2]) < 60000 and not p[6].endswith(("nologin", "false")):
+            return p[2], p[3]
+    return "1000", "1000"
+
+
+def store_list():
+    installed = {s["name"] for s in list_stacks()}
+    return {"apps": [{k: a.get(k) for k in ("id", "name", "logo", "cat", "desc", "notes", "web")}
+                     | {"fields": [{"key": f[0], "label": f[1], "type": f[2],
+                                    "default": f[3] if f[2] != F_PASS else ""} for f in a["fields"]],
+                        "installed": a["id"] in installed} for a in CATALOG],
+            "docker": docker_ok(), "compose": bool(compose_cmd()), "root": os.geteuid() == 0}
+
+
+def store_render(app_id, values, check=True):
+    a = CATALOG_BY_ID.get(app_id)
+    if not a:
+        raise ApiError(404, "unknown app")
+    values = values if isinstance(values, dict) else {}
+    name = str(values.get("name") or app_id).lower()
+    if not STACK_RE.fullmatch(name):
+        raise ApiError(400, "name: use lowercase letters, numbers and dashes")
+    puid, pgid = owner_ids()
+    v = {"name": name, "dir": os.path.join(STACKS_DIR, name), "tz": local_tz(), "puid": puid, "pgid": pgid}
+    warnings = []
+    taken = used_ports() if check else set()
+    for key, label, typ, default in a["fields"]:
+        val = str(values.get(key, "") or "").strip() or str(default)
+        if typ == F_PORT:
+            if not val.isdigit() or not 1 <= int(val) <= 65535:
+                raise ApiError(400, f"{label}: enter a number from 1 to 65535")
+            if int(val) in taken:
+                warnings.append(f"Port {val} is already in use on this server. Pick another {label.lower()}.")
+        elif typ == F_PATH:
+            if not val.startswith("/") or ".." in val or not re.fullmatch(r"[\w./ -]+", val):
+                raise ApiError(400, f"{label}: enter a full folder path like /srv/media")
+            if val.rstrip("/") in PROTECTED:
+                raise ApiError(400, f"{label}: choose a folder inside, not {val} itself")
+        elif typ == F_PASS:
+            if not val:
+                val = secrets.token_urlsafe(12)
+            if not re.fullmatch(r"[A-Za-z0-9_\-.!@#%^*+=]{4,100}", val):
+                raise ApiError(400, f"{label}: letters, numbers and _-.!@#%^*+= only")
+        else:
+            if not re.fullmatch(r"[\w .:/@+-]{0,200}", val):
+                raise ApiError(400, f"{label}: contains characters that aren't allowed")
+        v[key] = val
+    if os.path.exists(v["dir"]) and check:
+        warnings.append(f"{v['dir']} already exists; installing will reuse it.")
+    if check and shutil.which("docker") and run(["docker", "ps", "-a", "--format", "{{.Names}}"]).split().count(name):
+        raise ApiError(409, f"a container called {name} already exists. Choose another name.")
+    if a["id"] in ("pihole", "adguard") and 53 in taken:
+        warnings.append("Port 53 is in use (usually Ubuntu's systemd-resolved). See the note below to free it first.")
+    text = string.Template(a["compose"]).substitute(v)
+    return {"compose": f"# {a['name']} — installed from the Server GUI app store\n" + text,
+            "warnings": warnings, "values": v}
+
+
+def store_install(app_id, values, compose=None):
+    if os.geteuid() != 0:
+        raise ApiError(403, "Run the dashboard with sudo to install apps.")
+    if not compose_cmd():
+        raise ApiError(400, "Docker (with compose) isn't installed yet. Use the Install Docker button first.")
+    r = store_render(app_id, values)
+    v, a = r["values"], CATALOG_BY_ID[app_id]
+    text = r["compose"]
+    if isinstance(compose, str) and compose.strip():      # the person edited the file before installing
+        if "services:" not in compose or len(compose) > 200_000:
+            raise ApiError(400, "the compose file needs a 'services:' section")
+        text = compose
+    os.makedirs(v["dir"], exist_ok=True)
+    write_private(os.path.join(v["dir"], "compose.yaml"), text)
+    for key, label, typ, default in a["fields"]:
+        if typ == F_PATH and not os.path.exists(v[key]):     # only new folders are handed to you; existing ones are left alone
+            os.makedirs(v[key])
+            try:
+                os.chown(v[key], int(v["puid"]), int(v["pgid"]))
+            except OSError:
+                pass
+    # remember the logo and web address; {host} becomes whatever address you opened the dashboard with
+    pref = {"icon": a["logo"]}
+    if a.get("url"):
+        pref["url"] = a["url"].replace("{port}", v.get("port", ""))
+    elif a.get("web") and v.get("port"):
+        pref["url"] = f"{a['web']}://{{host}}:{v['port']}"
+    home = get_home()
+    home["apps"].setdefault("docker:" + v["name"], {}).update(pref)
+    os.makedirs(os.path.dirname(home_path()), exist_ok=True)
+    with open(home_path(), "w") as f:
+        json.dump(home, f)
+    if a.get("widget"):
+        port = v.get("port", "80")
+        set_widget("docker:" + v["name"], {"type": a["widget"], "url": f"http://127.0.0.1:{port}",
+                                            "secret": v.get("password", "")})
+    cmd = compose_cmd() + ["-f", os.path.join(v["dir"], "compose.yaml"), "-p", v["name"]]
+    job = start_job([act("install", f"Install {a['name']}", "", [cmd + ["pull"], cmd + ["up", "-d"]])],
+                    "install", None)
+    return job | {"key": "docker:" + v["name"]}
+
+
+def write_private(path, text):
+    """Compose files can hold passwords, so only root may read them."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def list_stacks():
+    """Compose projects: ours in /srv/apps plus any others Docker knows about."""
+    stacks = {}
+    if os.path.isdir(STACKS_DIR):
+        for n in sorted(os.listdir(STACKS_DIR)):
+            for fn in ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"):
+                f = os.path.join(STACKS_DIR, n, fn)
+                if STACK_RE.fullmatch(n) and os.path.isfile(f):
+                    stacks[n] = {"name": n, "file": f, "dir": os.path.dirname(f), "ours": True, "containers": []}
+                    break
+    if shutil.which("docker"):
+        fmt = '{{.Names}}\t{{.State}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.config_files"}}\t{{.Label "com.docker.compose.project.working_dir"}}'
+        for line in run(["docker", "ps", "-a", "--format", fmt]).splitlines():
+            n, state, proj, files, wd = (line.split("\t") + [""] * 5)[:5]
+            if not proj:
+                continue
+            s = stacks.setdefault(proj, {"name": proj, "file": files.split(",")[0], "dir": wd, "ours": False,
+                                         "containers": []})
+            s["containers"].append({"name": n, "state": state})
+    for s in stacks.values():
+        s["running"] = sum(c["state"] == "running" for c in s["containers"])
+        s["editable"] = bool(s["file"]) and os.path.isfile(s["file"])
+    return sorted(stacks.values(), key=lambda s: s["name"])
+
+
+def find_stack(name):
+    s = next((x for x in list_stacks() if x["name"] == name), None)
+    if not s:
+        raise ApiError(404, "stack not found")
+    return s
+
+
+def save_stack(name, text, create):
+    if not STACK_RE.fullmatch(name or ""):
+        raise ApiError(400, "name: lowercase letters, numbers, - and _ (start with a letter or number)")
+    if not isinstance(text, str) or "services:" not in text:
+        raise ApiError(400, "the file needs a 'services:' section")
+    if create:
+        d = os.path.join(STACKS_DIR, name)
+        if os.path.exists(d) or any(s["name"] == name for s in list_stacks()):
+            raise ApiError(409, "a stack with that name already exists")
+        os.makedirs(d)
+        write_private(os.path.join(d, "compose.yaml"), text)
+        return {"ok": True}
+    s = find_stack(name)
+    if not s["editable"]:
+        raise ApiError(400, "this stack's compose file can't be found on disk")
+    return write_text(s["file"], text, False)
+
+
+def stack_job(name, action):
+    s = find_stack(name)
+    cc = compose_cmd()
+    if not cc:
+        raise ApiError(400, "Docker compose isn't installed")
+    if not s["editable"]:
+        raise ApiError(400, "this stack's compose file can't be found on disk")
+    base = cc + ["-f", s["file"], "-p", name]
+    if s["dir"]:
+        base[len(cc):len(cc)] = ["--project-directory", s["dir"]]
+    steps = {"deploy": [base + ["config", "-q"], base + ["up", "-d", "--remove-orphans"]],
+             "update": [base + ["pull"], base + ["up", "-d", "--remove-orphans"]],
+             "stop": [base + ["stop"]], "start": [base + ["up", "-d"]], "restart": [base + ["restart"]],
+             "remove": [base + ["down"]], "check": [base + ["config"]]}.get(action)
+    if not steps:
+        raise ApiError(400, "unknown action")
+    titles = {"deploy": "Deploy", "update": "Update (pull newest images)", "stop": "Stop", "start": "Start",
+              "restart": "Restart", "remove": "Remove containers", "check": "Check file"}
+    return start_job([act(action, f"{titles[action]}: {name}", "", steps)], action, None)
+
+
+def remove_stack_files(name):
+    s = find_stack(name)
+    if not s["ours"]:
+        raise ApiError(400, "only stacks made from this dashboard can have their folder deleted here")
+    to_trash(s["dir"])
+    return {"ok": True}
+
+
+IMAGE_RE = re.compile(r"[a-z0-9][a-z0-9._/:@-]{0,200}")
+
+
+def new_container(v):
+    """Turn the simple 'New container' form into a compose file."""
+    name = str(v.get("name", "")).strip().lower()
+    image = str(v.get("image", "")).strip()
+    if not STACK_RE.fullmatch(name):
+        raise ApiError(400, "name: lowercase letters, numbers, - and _")
+    if not IMAGE_RE.fullmatch(image):
+        raise ApiError(400, "image: like nginx:latest or ghcr.io/owner/app:tag")
+
+    def lines(key):
+        return [x.strip() for x in str(v.get(key, "")).splitlines() if x.strip()][:50]
+    ports, vols, envs = [], [], []
+    for p in lines("ports"):
+        if not re.fullmatch(r"(\d{1,5}:)?\d{1,5}(/(tcp|udp))?", p):
+            raise ApiError(400, f"port '{p}': use HOST:CONTAINER like 8080:80")
+        ports.append(p)
+    for p in lines("volumes"):
+        if not re.fullmatch(r"[\w./ -]+:/[\w./ -]*(:ro)?", p) or ".." in p:
+            raise ApiError(400, f"folder '{p}': use /server/folder:/container/folder")
+        vols.append(p)
+    for e in lines("env"):
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[^\n]*", e):
+            raise ApiError(400, f"setting '{e}': use NAME=value")
+        envs.append(e)
+    restart = v.get("restart") if v.get("restart") in ("no", "always", "unless-stopped", "on-failure") else "unless-stopped"
+    q = lambda s: json.dumps(s)     # JSON strings are valid YAML strings
+    y = [f"services:", f"  {name}:", f"    image: {q(image)}", f"    container_name: {name}"]
+    if ports:
+        y += ["    ports:"] + [f"      - {q(p)}" for p in ports]
+    if vols:
+        y += ["    volumes:"] + [f"      - {q(p)}" for p in vols]
+    if envs:
+        y += ["    environment:"] + [f"      {e.split('=', 1)[0]}: {q(e.split('=', 1)[1])}" for e in envs]
+    y.append(f"    restart: {restart}")
+    return "\n".join(y) + "\n"
+
+
+# ---------------------------------------------------------------- live info (Pi-hole, AdGuard, Jellyfin, Plex)
+
+WIDGET_TYPES = {"pihole": "Pi-hole", "adguard": "AdGuard Home", "jellyfin": "Jellyfin", "plex": "Plex"}
+LIVE_CACHE = {}
+PIHOLE_SID = {}
+
+
+def widgets_path():
+    return os.path.join(os.path.dirname(CONFIG_PATH), "widgets.json")
+
+
+def get_widgets():
+    try:
+        with open(widgets_path()) as f:
+            w = json.load(f)
+        return w if isinstance(w, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def set_widget(key, cfg):
+    w = get_widgets()
+    if not cfg:
+        w.pop(key, None)
+    else:
+        if cfg.get("type") not in WIDGET_TYPES:
+            raise ApiError(400, "unknown live-info type")
+        url = str(cfg.get("url", "")).rstrip("/")
+        if not re.fullmatch(r"https?://[A-Za-z0-9.\-:\[\]]+(/[\w./-]*)?", url):
+            raise ApiError(400, "address: like http://127.0.0.1:8081")
+        old = w.get(key, {})
+        secret = cfg.get("secret")
+        w[key] = {"type": cfg["type"], "url": url, "user": str(cfg.get("user", ""))[:100],
+                  "secret": old.get("secret", "") if secret is None else str(secret)[:300]}
+    os.makedirs(os.path.dirname(widgets_path()), exist_ok=True)
+    fd = os.open(widgets_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # holds API keys: owner only
+    with os.fdopen(fd, "w") as f:
+        json.dump(w, f)
+    LIVE_CACHE.pop(key, None)
+    PIHOLE_SID.clear()
+    return {"ok": True}
+
+
+def widgets_public():
+    return {k: {"type": v["type"], "url": v["url"], "user": v.get("user", ""), "has_secret": bool(v.get("secret"))}
+            for k, v in get_widgets().items()}
+
+
+def http_json(url, headers=None, data=None, method=None, timeout=6):
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    ctx = ssl._create_unverified_context() if url.startswith("https") else None   # local apps use self-signed certs
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+        return json.loads(r.read(2_000_000) or b"{}")
+
+
+def fetch_live(cfg):
+    t, url, secret = cfg["type"], cfg["url"], cfg.get("secret", "")
+    if t == "pihole":
+        try:     # Pi-hole v6
+            sid = PIHOLE_SID.get(url)
+            for attempt in (0, 1):
+                if not sid:
+                    auth = http_json(url + "/api/auth", {"Content-Type": "application/json"},
+                                     json.dumps({"password": secret}).encode())
+                    sid = PIHOLE_SID[url] = (auth.get("session") or {}).get("sid") or ""
+                try:
+                    s = http_json(url + "/api/stats/summary", {"X-FTL-SID": sid} if sid else {})
+                    break
+                except urllib.error.HTTPError as e:
+                    if e.code != 401 or attempt:
+                        raise
+                    sid = PIHOLE_SID[url] = ""
+            q = s.get("queries", {})
+            return [("Blocked today", f"{q.get('blocked', 0):,}"), ("Blocked", f"{q.get('percent_blocked', 0):.1f}%"),
+                    ("Queries", f"{q.get('total', 0):,}")], f"{q.get('percent_blocked', 0):.0f}%"
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+        s = http_json(f"{url}/admin/api.php?summaryRaw&auth={urllib.parse.quote(secret)}")   # Pi-hole v5
+        return [("Blocked today", f"{int(s.get('ads_blocked_today', 0)):,}"),
+                ("Blocked", f"{float(s.get('ads_percentage_today', 0)):.1f}%"),
+                ("Queries", f"{int(s.get('dns_queries_today', 0)):,}")], f"{float(s.get('ads_percentage_today', 0)):.0f}%"
+    if t == "adguard":
+        h = {"Authorization": "Basic " + base64.b64encode(f"{cfg.get('user', '')}:{secret}".encode()).decode()}
+        s = http_json(url + "/control/stats", h)
+        total, blocked = s.get("num_dns_queries", 0), s.get("num_blocked_filtering", 0)
+        pct = blocked / total * 100 if total else 0
+        return [("Blocked", f"{blocked:,}"), ("Blocked", f"{pct:.1f}%"), ("Queries", f"{total:,}")], f"{pct:.0f}%"
+    if t == "jellyfin":
+        s = http_json(url + "/Sessions?activeWithinSeconds=600", {"X-Emby-Token": secret})
+        playing = [x for x in s if x.get("NowPlayingItem")]
+        names = ", ".join(x["NowPlayingItem"].get("Name", "?") for x in playing[:3])
+        return [("Watching now", str(len(playing))), ("Devices", str(len(s)))] + \
+               ([("Playing", names)] if names else []), (str(len(playing)) if playing else "")
+    if t == "plex":
+        s = http_json(url + "/status/sessions", {"X-Plex-Token": secret, "Accept": "application/json"})
+        mc = s.get("MediaContainer", {})
+        names = ", ".join(m.get("title", "?") for m in mc.get("Metadata", [])[:3])
+        n = int(mc.get("size", 0))
+        return [("Watching now", str(n))] + ([("Playing", names)] if names else []), (str(n) if n else "")
+    raise ApiError(400, "unknown type")
+
+
+def live_info():
+    out = {}
+    for key, cfg in get_widgets().items():
+        c = LIVE_CACHE.get(key)
+        if not c or time.time() - c["t"] > 30:
+            try:
+                rows, badge = fetch_live(cfg)
+                c = {"rows": rows, "badge": badge, "error": ""}
+            except urllib.error.HTTPError as e:
+                c = {"rows": [], "badge": "", "error": "wrong password or API key" if e.code in (401, 403)
+                     else f"the app answered with error {e.code}"}
+            except Exception as e:
+                c = {"rows": [], "badge": "", "error": "can't reach it: " + str(getattr(e, "reason", e))[:120]}
+            c["t"] = time.time()
+            LIVE_CACHE[key] = c
+        out[key] = {"type": cfg["type"], "label": WIDGET_TYPES[cfg["type"]], "rows": c["rows"],
+                    "badge": c["badge"], "error": c["error"]}
+    return out
+
+
+# ---------------------------------------------------------------- scheduled updates
+
+DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+SCHED_DEFAULT = {"enabled": False, "days": [6], "time": "04:00", "os": True, "docker": True, "reboot": False,
+                 "last": None}
+SCHED_STATE = {"running": False, "log": ""}
+
+
+def sched_path():
+    return os.path.join(os.path.dirname(CONFIG_PATH), "schedule.json")
+
+
+def get_schedule():
+    s = dict(SCHED_DEFAULT)
+    try:
+        with open(sched_path()) as f:
+            d = json.load(f)
+        s.update({k: d[k] for k in SCHED_DEFAULT if k in d})
+    except (OSError, ValueError):
+        pass
+    return s
+
+
+def write_schedule(s):
+    os.makedirs(os.path.dirname(sched_path()), exist_ok=True)
+    with open(sched_path(), "w") as f:
+        json.dump(s, f)
+
+
+def save_schedule(new):
+    s = get_schedule()
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(new.get("time", s["time"]))):
+        raise ApiError(400, "time: like 04:00")
+    days = new.get("days", s["days"])
+    if not isinstance(days, list) or not all(isinstance(d, int) and 0 <= d <= 6 for d in days):
+        raise ApiError(400, "bad days")
+    s.update(time=new.get("time", s["time"]), days=sorted(set(days)))
+    for k in ("enabled", "os", "docker", "reboot"):
+        if k in new:
+            s[k] = bool(new[k])
+    if s["enabled"] and os.geteuid() != 0:
+        raise ApiError(403, "Run the dashboard with sudo so it can install updates on its own.")
+    write_schedule(s)
+    return schedule_public()
+
+
+def schedule_public():
+    s = get_schedule()
+    return s | {"running": SCHED_STATE["running"], "log": SCHED_STATE["log"][-20_000:], "next": next_run(s)}
+
+
+def next_run(s):
+    if not s["enabled"] or not s["days"]:
+        return None
+    h, m = map(int, s["time"].split(":"))
+    now = time.localtime()
+    base = time.mktime((now.tm_year, now.tm_mon, now.tm_mday, h, m, 0, 0, 0, -1))
+    for add in range(8):
+        t = base + add * 86400
+        if time.localtime(t).tm_wday in s["days"] and t > time.time():
+            return t
+    return None
+
+
+def docker_update_steps():
+    cc = compose_cmd()
+    steps = []
+    for s in list_stacks():
+        if cc and s["editable"]:
+            base = cc + ["-f", s["file"], "-p", s["name"]]
+            steps += [base + ["pull"], base + ["up", "-d", "--remove-orphans"]]
+    return steps
+
+
+def run_scheduled(manual=False):
+    s = get_schedule()
+    if SCHED_STATE["running"]:
+        raise ApiError(409, "updates are already running")
+    if os.geteuid() != 0:
+        raise ApiError(403, "Run the dashboard with sudo to install updates.")
+    SCHED_STATE.update(running=True, log=time.strftime("%Y-%m-%d %H:%M ") + ("Started by you\n" if manual else "Scheduled run\n"))
+
+    def say(line):
+        SCHED_STATE["log"] = (SCHED_STATE["log"] + line)[-100_000:]
+
+    def work():
+        ok = True
+        try:
+            steps = []
+            if s["os"]:
+                steps += [["apt-get", "update", "-q"],
+                          ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef", "-o",
+                           "Dpkg::Options::=--force-confold", "upgrade"]]
+            if s["docker"]:
+                steps += docker_update_steps() + ([["docker", "image", "prune", "-f"]] if shutil.which("docker") else [])
+            env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+            for st in steps:
+                say("\n$ " + " ".join(shlex.quote(x) for x in st) + "\n")
+                try:
+                    p = subprocess.Popen(st, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+                    for line in p.stdout:
+                        say(line)
+                    if p.wait() != 0:
+                        ok = False
+                        say(f"(this step failed with code {p.returncode}; carrying on)\n")
+                except FileNotFoundError:
+                    ok = False
+                    say(f"{st[0]}: not installed\n")
+            say("\nAll done." if ok else "\nFinished, but some steps failed (see above).")
+            if s["reboot"] and os.path.exists("/var/run/reboot-required"):
+                say("\nA restart is needed and auto-restart is on: restarting in 1 minute.")
+                run_full(["shutdown", "-r", "+1", "Server GUI: restarting after updates"])
+        finally:
+            cur = get_schedule()
+            cur["last"] = {"t": time.time(), "ok": ok, "manual": manual}
+            write_schedule(cur)
+            SCHED_STATE["running"] = False
+            check_updates(refresh=False)
+    threading.Thread(target=work, daemon=True).start()
+    return {"ok": True}
+
+
+def schedule_loop():
+    done = None
+    while True:
+        try:
+            s = get_schedule()
+            now = time.localtime()
+            slot = time.strftime("%Y-%m-%d %H:%M", now)
+            if (s["enabled"] and now.tm_wday in s["days"] and time.strftime("%H:%M", now) == s["time"]
+                    and slot != done and os.geteuid() == 0):
+                done = slot
+                run_scheduled()
+        except Exception:
+            pass
+        time.sleep(20)
+
+
+# ---------------------------------------------------------------- tailscale & docker setup tools
+
+def tailscale_info():
+    if not shutil.which("tailscale"):
+        return {"installed": False}
+    code, out, _ = run_full(["tailscale", "status", "--json"])
+    if code != 0:
+        return {"installed": True, "running": False}
+    try:
+        st = json.loads(out)
+    except ValueError:
+        return {"installed": True, "running": False}
+    me = st.get("Self", {})
+    dns = (me.get("DNSName") or "").rstrip(".")
+    serve = run(["tailscale", "serve", "status"])
+    return {"installed": True, "running": st.get("BackendState") == "Running", "name": dns,
+            "ips": me.get("TailscaleIPs", []), "https": f"https://{dns}" if dns and dns in serve else "",
+            "port": LISTEN_PORT}
+
+
+def setup_tools():
+    t = []
+    if not shutil.which("docker"):
+        t.append(act("installdocker", "Install Docker", "Installs Docker and Docker Compose with Docker's official "
+                     "install script (get.docker.com). Needed for the App Store.",
+                     [["sh", "-c", "curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh"]],
+                     confirm="Install Docker now? This takes a few minutes.", group="Docker"))
+    else:
+        t.append(act("dockerupdateall", "Update all Docker apps", "Downloads the newest version of every Docker "
+                     "app that has a compose file and restarts the ones that changed.",
+                     docker_update_steps() or [["docker", "compose", "version"]],
+                     confirm="Update every Docker app now?", group="Docker"))
+    if shutil.which("tailscale"):
+        t.append(act("tsstatus", "Tailscale status", "Your devices on Tailscale and this server's Tailscale address.",
+                     [["tailscale", "status"], ["tailscale", "ip"]], group="Remote access"))
+        t.append(act("tshttps", "Turn on HTTPS (Tailscale)", "Gives the dashboard a secure https:// address on your "
+                     "Tailscale network, so you can install it as a phone app. Only your Tailscale devices can reach it. "
+                     "HTTPS must be turned on once in the Tailscale admin page (DNS → HTTPS Certificates).",
+                     [["tailscale", "serve", "--bg", str(LISTEN_PORT)], ["tailscale", "serve", "status"]],
+                     confirm="Serve the dashboard over HTTPS on your Tailscale network?", group="Remote access"))
+        t.append(act("tshttpsoff", "Turn off HTTPS (Tailscale)", "Stops the https:// address. Plain http:// keeps working.",
+                     [["tailscale", "serve", "reset"]], confirm="Turn off the Tailscale HTTPS address?",
+                     group="Remote access"))
+    return t
+
+
 LOGIN_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -1640,7 +2568,7 @@ PAGE = r"""<!DOCTYPE html>
   .chips{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 14px}
   .chip{background:rgba(255,255,255,.15);border:0;color:#fff;padding:7px 12px;border-radius:10px;font-size:13px;cursor:pointer}
   .chip.on{background:#fff;color:#222}
-  .modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:20px;z-index:5}
+  .modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:20px;z-index:40}
   .modal .card{width:100%;max-width:1000px;height:90vh;display:flex;flex-direction:column}
   .modal .path{flex:1;font-family:ui-monospace,Menlo,monospace;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   textarea{flex:1;border:0;padding:14px 16px;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;resize:none;outline:none;tab-size:4}
@@ -1742,7 +2670,7 @@ PAGE = r"""<!DOCTYPE html>
   .console pre{flex:1;max-height:none}
   .jst{font-size:13px;color:#888}.jst.ok{color:#1e8e3e;font-weight:600}.jst.bad{color:#d63031;font-weight:600}
   #toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#222;color:#fff;padding:10px 18px;
-      border-radius:10px;font-size:14px;white-space:pre-wrap;max-width:90vw;z-index:9;display:none}
+      border-radius:10px;font-size:14px;white-space:pre-wrap;max-width:90vw;z-index:45;display:none}
   #toast.err{background:#c0392b}
   /* ---- header & navigation ---- */
   header{display:flex;align-items:center;gap:12px;padding:14px 24px;position:sticky;top:0;z-index:15;
@@ -1757,6 +2685,41 @@ PAGE = r"""<!DOCTYPE html>
   #searchBtn kbd{font:11px var(--font);background:rgba(255,255,255,.15);border-radius:5px;padding:1px 5px;color:#ddd}
   #notes{position:absolute;right:0;top:44px}
   /* ---- clock & weather ---- */
+
+  /* app store, docker apps, forms */
+  .sgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+  .scard{display:flex;gap:14px;align-items:center;background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px;cursor:pointer}
+  .scard:hover{box-shadow:0 0 0 2px var(--accent)}
+  .scard .icon{margin:0;width:56px;height:56px}
+  .scard .sinfo{flex:1;min-width:0}.scard p{margin:4px 0 0;font-size:13px;color:#555;line-height:1.35}
+  .scard .btn{border-radius:999px;font-weight:600;padding:6px 16px;white-space:nowrap}
+  .card.form{height:auto;max-height:92vh}
+  .modal .card.form{max-width:620px;height:auto}
+  .fbody{padding:14px 16px;overflow:auto;display:flex;flex-direction:column;gap:12px;font-size:14px}
+  .fld{display:flex;flex-direction:column;gap:4px;font-size:13px;color:#555}
+  .fld input,.fld select,.fld textarea{font:14px system-ui,sans-serif;padding:9px 11px;border:1px solid #d5d9e3;border-radius:9px;color:#222;background:#fff;flex:none}
+  .fld textarea{font-family:ui-monospace,Menlo,monospace;font-size:13px;resize:vertical}
+  .fld.inline{flex-direction:row;align-items:center;gap:8px}
+  .fbody details textarea{width:100%;min-height:260px;border:1px solid #d5d9e3;border-radius:9px;margin-top:8px;box-sizing:border-box}
+  .fbody summary{cursor:pointer;color:var(--accent);filter:brightness(.85)}
+  .fbody .banner{margin:0}
+  .banner:not(.warn):not(.bad){background:#e8f0ff;color:#1d3c78}
+  .apphead.small{margin:0;gap:14px}.apphead.small .icon{margin:0;width:56px;height:56px}.apphead.small p{color:#444}
+  .stk{display:flex;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid #f0f0f0;flex-wrap:wrap}
+  .stk .sn{flex:1;min-width:200px}.stk .ms{word-break:break-all}
+  .stk .status{color:#fff;margin-left:4px}.stk .sa{display:flex;gap:6px;flex-wrap:wrap}
+  .live .lrows{display:flex;gap:18px;flex-wrap:wrap;margin-top:4px}
+  .live .val{font-size:20px}
+  .li{width:16px;height:16px;vertical-align:-3px}
+  .lbadge{position:absolute;left:-6px;bottom:-4px;background:#fff;color:#222;font-size:10px;font-weight:700;border-radius:999px;padding:1px 6px;box-shadow:0 1px 4px rgba(0,0,0,.4)}
+  .days{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .day input{display:none}.day span{display:inline-block;padding:7px 11px;border-radius:9px;background:#eef1f7;cursor:pointer;font-size:13px}
+  .day input:checked+span{background:var(--accent);color:#fff}
+  .chk{display:flex;gap:8px;align-items:center;cursor:pointer}
+  .switch{display:flex;gap:6px;align-items:center;cursor:pointer;font-weight:600}
+  .psum{padding:10px 16px;cursor:pointer;color:var(--accent);filter:brightness(.85);font-size:14px}
+  .stk .btn{white-space:nowrap}
+  .ts{margin:0 0 18px}.ts .addr{font-family:ui-monospace,Menlo,monospace;font-size:14px}.ts a{color:var(--accent);filter:brightness(.85)}
   .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin:6px 0 22px;flex-wrap:wrap}
   #time{font-size:56px;font-weight:300;line-height:1;letter-spacing:-1px;text-shadow:0 2px 12px rgba(0,0,0,.3)}
   #date{font-size:16px;color:#dfe2f2;margin-top:6px}
@@ -1841,6 +2804,10 @@ PAGE = r"""<!DOCTYPE html>
     .tools .chips{flex-wrap:nowrap;overflow-x:auto;width:100%;padding-bottom:4px}
     .chip{white-space:nowrap}
     .grid{grid-template-columns:repeat(4,1fr);gap:20px 6px}
+    .sgrid{grid-template-columns:1fr}
+    .subtabs{display:flex;overflow-x:auto;white-space:nowrap;scrollbar-width:none}.subtabs .pill{flex:none}
+    .stk .sa{width:100%}.stk .sa .btn{flex:1}
+    .modal .card.form{height:100%;max-height:none}
     .icon{width:60px;height:60px;font-size:24px}
     .app{font-size:11px;padding:4px 0}
     .apphead{gap:12px}.apphead h2{font-size:20px}
@@ -1862,10 +2829,11 @@ PAGE = r"""<!DOCTYPE html>
 <header><h1 id="host">Server</h1>
   <nav id="nav">
     <button class="pill on" data-t="apps"><i>🏠</i><span>Apps</span></button>
+    <button class="pill" data-t="store"><i>🛍️</i><span>Store</span></button>
     <button class="pill" data-t="monitor"><i>📊</i><span>Monitor</span></button>
     <button class="pill" data-t="files"><i>📁</i><span>Files</span></button>
-    <button class="pill" data-t="tools"><i>🧰</i><span>Tools</span></button>
     <div id="navMore">
+      <button class="pill" data-t="tools"><i>🧰</i><span>Tools</span></button>
       <button class="pill" data-t="updates"><i>⬆️</i><span>Updates</span></button>
       <button class="pill" data-t="settings"><i>⚙️</i><span>Settings</span></button>
       <a class="pill" href="logout"><i>🚪</i><span>Log out</span></a>
@@ -1882,6 +2850,7 @@ PAGE = r"""<!DOCTYPE html>
   <section id="vApps">
     <div class="hero"><div class="clock"><div id="time"></div><div id="date"></div></div><div class="wx" id="wx"></div></div>
     <div class="stats" id="stats"></div>
+    <div class="stats live" id="live" hidden></div>
     <div class="tools"><input class="search" id="search" placeholder="Search apps…"><div class="chips" id="filters"></div></div>
     <div class="grid" id="grid"></div>
   </section>
@@ -1891,6 +2860,7 @@ PAGE = r"""<!DOCTYPE html>
   <section id="vUpd" hidden></section>
   <section id="vSet" hidden></section>
   <section id="vTools" hidden></section>
+  <section id="vStore" hidden></section>
 </main>
 <footer>Server GUI v__VERSION__</footer>
 <div id="toast"></div>
@@ -1925,28 +2895,29 @@ function go(hash){ if(location.hash === hash) route(); else location.hash = hash
 function route(){
   $('#folderView')?.remove(); $('#palette')?.remove();
   if(EDIT && !location.hash.match(/^#?\/?(apps)?($|\?)/)) EDIT = false;
-  clearInterval(LOGTIMER); clearInterval(MONTIMER); clearTimeout(UPDTIMER);
+  clearInterval(LOGTIMER); clearInterval(MONTIMER); clearTimeout(UPDTIMER); clearTimeout(SCHEDTIMER);
   const h = location.hash.slice(1) || '/apps';
   const [path, query] = h.split('?');
   const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
   if(parts[0]==='monitor'){ show('monitor'); openMonitor(); }
-  else if(parts[0]==='updates'){ show('updates'); loadUpdates(); }
+  else if(parts[0]==='updates'){ show('updates'); $('#vUpd').innerHTML = '<div id="updMain"></div><div id="sched" style="margin-top:16px"></div>'; loadUpdates(); drawSchedule($('#sched')); }
   else if(parts[0]==='settings'){ show('settings'); openSettings(); }
   else if(parts[0]==='tools'){ show('tools'); openTools(); }
+  else if(parts[0]==='store'){ show('store'); openStore(parts[1]); }
   else if(parts[0]==='files'){
     show('files'); browse($('#mainBrowser'), new URLSearchParams(query||'').get('p') || '/', true);
   } else if(parts[0]==='app' && parts.length>=3){
     const tab = parts[3] || 'overview';
     if(VIEW==='app' && CUR && CUR.kind===parts[1] && CUR.name===parts[2]) subTab(tab);
     else { show('app'); openApp(parts[1], parts[2], tab); }
-  } else { if(query==='failed') store.set('filter','failed'); show('apps'); loadApps(); loadStats(); loadWeather(); tick(); }
+  } else { if(query==='failed') store.set('filter','failed'); show('apps'); loadApps().then(loadLive); loadStats(); loadWeather(); tick(); }
 }
 function show(view){
   VIEW = view;
-  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', tools:'#vTools'};
+  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', tools:'#vTools', store:'#vStore'};
   Object.entries(V).forEach(([k,sel]) => $(sel).hidden = k!==view);
   $('#nav').querySelectorAll('button[data-t]').forEach(b => b.classList.toggle('on', b.dataset.t===view));
-  $('#moreBtn').classList.toggle('on', ['updates','settings'].includes(view));
+  $('#moreBtn').classList.toggle('on', ['updates','settings','tools'].includes(view));
   window.scrollTo(0, 0);
 }
 $('#nav').querySelectorAll('button[data-t]').forEach(b => b.onclick = () => { $('#nav').classList.remove('open'); go('#/'+b.dataset.t); });
@@ -2195,7 +3166,7 @@ function score(q, text){
 function paletteItems(q){
   const items = [];
   const pages = [['🏠','Home / Apps','#/apps'],['📊','Monitor (Task Manager)','#/monitor'],['📁','Files','#/files'],
-    ['🧰','Tools','#/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
+    ['🛍️','App Store','#/store'],['🐳','My Docker apps','#/store/stacks'],['＋','New container','#/store/new'],['🧰','Tools','#/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
   pages.forEach(([i,l,h]) => items.push({icon:i, label:l, hint:'Page', run:() => go(h)}));
   Object.entries(HOME.folders).forEach(([id,f]) => items.push({icon:'🗂️', label:f.name, hint:'Folder', run:() => { go('#/apps'); setTimeout(() => openFolder(id), 100); }}));
   APPS.forEach(a => {
@@ -2293,7 +3264,7 @@ async function refreshApp(){
   if(o){ o.hidden = !url; if(url) o.href = url; }
 }
 function appUrl(a, d){
-  const custom = (HOME.apps[keyOf(a)]||{}).url; if(custom) return custom;
+  const custom = (HOME.apps[keyOf(a)]||{}).url; if(custom) return custom.replace('{host}', location.hostname);
   const w = (d && d.web || [])[0];
   return w ? `${w.scheme}://${location.hostname}:${w.port}` : '';
 }
@@ -2348,7 +3319,14 @@ function subTab(s){
         <button class="btn sm" id="setUrl">✎ Change</button>${pref.url ? '<button class="btn sm" id="autoUrl">Auto</button>' : ''}</td></tr>
       <tr><td>Logo</td><td><code>${esc(logoName(CUR))}</code> <button class="btn sm" id="setIcon">✎ Change</button>
         <span class="ms">names from <a href="https://dashboardicons.com" target="_blank" rel="noopener">dashboardicons.com</a></span></td></tr>
+      ${CUR.kind==='docker' && CUR.project ? `<tr><td>Docker app</td><td><code>${esc(CUR.project)}</code> <button class="btn sm" id="editCompose">✎ Edit compose file</button></td></tr>` : ''}
+      <tr><td>Live info</td><td>${(() => { const w = LIVE[keyOf(CUR)];
+          return w ? (w.error ? `⚠ ${esc(w.error)}` : w.rows.map(([l,v]) => `<b>${esc(v)}</b> <span class="ms">${esc(l)}</span>`).join(' · '))
+                   : `<span class="ms">${guessWidget(CUR) ? 'Show stats like ads blocked or who\'s watching on the home screen.' : 'For Pi-hole, AdGuard, Jellyfin and Plex.'}</span>`; })()}
+        <button class="btn sm" id="setLive">${LIVE[keyOf(CUR)] ? '✎ Change' : '＋ Set up'}</button></td></tr>
       </table></div>`;
+    if($('#editCompose')) $('#editCompose').onclick = () => editStack(CUR.project);
+    $('#setLive').onclick = liveSetup;
     $('#setUrl').onclick = () => { const v = prompt('Web address for this app (e.g. http://192.168.1.10:8096). Leave empty to find it automatically:', url); if(v!==null) setAppPref('url', v.trim()); };
     if($('#autoUrl')) $('#autoUrl').onclick = () => setAppPref('url', '');
     $('#setIcon').onclick = () => { const v = prompt('Logo name from dashboardicons.com (e.g. jellyfin, pi-hole, nextcloud). Leave empty for automatic:', pref.icon||''); if(v!==null) setAppPref('icon', v.trim().toLowerCase()); };
@@ -2580,10 +3558,10 @@ function openMonitor(){
 let UPDTIMER = null;
 async function loadUpdates(){
   let u; try { u = await call('api/updates'); } catch(e){ return; }
-  if(VIEW!=='updates') return;
+  if(VIEW!=='updates' || !$('#updMain')) return;
   const n = u.packages.length, sec = u.packages.filter(p=>p.security).length;
   const when = u.checked ? new Date(u.checked*1000).toLocaleString() : 'not yet';
-  $('#vUpd').innerHTML = `
+  $('#updMain').innerHTML = `
     ${u.reboot ? `<div class="banner warn">🔁 <b>Restart required.</b> Some installed updates need the server to reboot. (Run <code>sudo reboot</code> when it suits you.)</div>` : ''}
     ${u.error ? `<div class="banner bad">${esc(u.error)}</div>` : ''}
     <div class="card"><div class="bar"><div style="flex:1"><b>${u.checking ? 'Checking for updates…' : n ? `${n} update${n!==1?'s':''} available` : 'Everything is up to date ✓'}</b>
@@ -2591,8 +3569,8 @@ async function loadUpdates(){
       <button class="btn" id="chk" ${u.checking||u.installing?'disabled':''}>↻ Check now</button>
       <button class="btn blue" id="inst" ${!n||u.checking||u.installing||!u.root?'disabled':''}>${u.installing?'Installing…':'⬇ Install all updates'}</button></div>
       ${u.installing || u.log ? `<pre id="updlog">${esc(u.log || 'Starting…')}</pre>` : ''}
-      ${n ? `<table class="ptable"><tr><th>Package</th><th>Installed</th><th>New version</th><th></th></tr>${u.packages.map(p =>
-        `<tr><td class="pn">${esc(p.name)}</td><td>${esc(p.from)}</td><td>${esc(p.to)}</td><td>${p.security?'<span class="badge">security</span>':''}</td></tr>`).join('')}</table>`
+      ${n ? `<details ${n<=12?'open':''}><summary class="psum">${n<=12?'Packages':`Show all ${n} packages`}</summary><table class="ptable"><tr><th>Package</th><th>Installed</th><th>New version</th><th></th></tr>${u.packages.map(p =>
+        `<tr><td class="pn">${esc(p.name)}</td><td>${esc(p.from)}</td><td>${esc(p.to)}</td><td>${p.security?'<span class="badge">security</span>':''}</td></tr>`).join('')}</table></details>`
         : '<div class="empty">No updates waiting.</div>'}</div>`;
   const pre = $('#updlog'); if(pre) pre.scrollTop = pre.scrollHeight;
   $('#chk').onclick = async () => { await call('api/updates/check', {}); setTimeout(loadUpdates, 500); };
@@ -2717,7 +3695,7 @@ function drawActions(el, actions, runBody){
     } catch(e){ toast(e.message, true); }
   });
 }
-function showJob(id, title){
+function showJob(id, title, onDone){
   const m = document.createElement('div'); m.className = 'modal';
   m.innerHTML = `<div class="card console"><div class="bar"><b style="flex:1">${esc(title)}</b><span id="jst" class="jst">⏳ Running…</span>
     <button class="btn" data-copy>Copy</button><button class="btn" data-close>Close</button></div><pre>Starting…</pre></div>`;
@@ -2733,7 +3711,7 @@ function showJob(id, title){
     pre.textContent = j.output || '…'; if(atBottom) pre.scrollTop = pre.scrollHeight;
     const st = m.querySelector('#jst');
     if(j.done){ st.textContent = j.code===0 ? '✓ Done' : `✗ Finished with a problem (code ${j.code})`; st.className = 'jst ' + (j.code===0?'ok':'bad');
-      if(VIEW==='app' && CUR) refreshApp(); }
+      if(VIEW==='app' && CUR) refreshApp(); onDone && onDone(j.code===0); }
     else setTimeout(poll, 800);
   };
   poll();
@@ -2747,14 +3725,283 @@ async function loadAppActions(){
 async function openTools(){
   $('#vTools').innerHTML = '<div class="empty" style="color:#ccc">Loading…</div>';
   try { const r = await call('api/tools');
-        $('#vTools').innerHTML = (r.root ? '' : '<div class="banner warn">The dashboard isn\'t running with sudo, so many of these will say "permission denied".</div>') + '<div class="actions"></div>';
+        $('#vTools').innerHTML = (r.root ? '' : '<div class="banner warn">The dashboard isn\'t running with sudo, so many of these will say "permission denied".</div>') + '<div id="tsCard"></div><div class="actions"></div>';
+        drawTailscale($('#tsCard'));
         drawActions($('#vTools .actions'), r.actions, {tool:true}); }
   catch(e){ toast(e.message, true); }
 }
 
+/* ---------- app store & docker apps ---------- */
+let STORE = null;
+async function openStore(tab){
+  tab = tab || 'store';
+  $('#vStore').innerHTML = `<div class="subtabs">
+      <button class="pill" data-st="store">🛍️ App Store</button><button class="pill" data-st="stacks">🐳 My Docker apps</button>
+      <button class="pill" data-st="new">＋ New container</button></div><div id="stBody"><div class="empty" style="color:#ccc">Loading…</div></div>`;
+  $('#vStore').querySelectorAll('[data-st]').forEach(b => { b.classList.toggle('on', b.dataset.st===tab); b.onclick = () => go('#/store/'+b.dataset.st); });
+  if(tab==='stacks') return drawStacks();
+  if(tab==='new') return drawNewContainer();
+  try { STORE = await call('api/store'); } catch(e){ return toast(e.message, true); }
+  drawStore();
+}
+function dockerBanner(s){
+  if(!s.root) return '<div class="banner warn">The dashboard isn\'t running with sudo, so it can\'t install apps.</div>';
+  if(!s.docker || !s.compose) return `<div class="banner warn">🐳 Docker isn't installed yet. The App Store uses it to install apps in one click.
+      <button class="btn blue" id="instDocker" style="margin-left:8px">Install Docker</button></div>`;
+  return '';
+}
+function wireDockerBanner(){
+  const b = $('#instDocker'); if(!b) return;
+  b.onclick = async () => { if(!confirm('Install Docker now with Docker\'s official script? This takes a few minutes.')) return;
+    try { const r = await call('api/run', {tool:true, id:'installdocker'}); showJob(r.job, 'Install Docker', () => route()); } catch(e){ toast(e.message, true); } };
+}
+function drawStore(){
+  const cats = ['All', ...new Set(STORE.apps.map(a => a.cat))];
+  const cat = store.get('storecat', 'All');
+  $('#stBody').innerHTML = dockerBanner(STORE) + `
+    <div class="tools"><input class="search" id="stSearch" placeholder="Search ${STORE.apps.length} apps…"><div class="chips">${cats.map(c =>
+      `<button class="chip ${c===cat?'on':''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div></div><div class="sgrid" id="sgrid"></div>`;
+  wireDockerBanner();
+  const draw = () => {
+    const q = $('#stSearch').value.toLowerCase(), c = store.get('storecat', 'All');
+    const list = STORE.apps.filter(a => (c==='All' || a.cat===c) && (!q || (a.name+' '+a.desc+' '+a.cat).toLowerCase().includes(q)));
+    $('#sgrid').innerHTML = list.map(a => `<div class="scard" data-id="${a.id}">
+        ${iconHTML({name:a.name, kind:'store'}).replace(/icon\?name=[^"]*/, 'icon?name='+enc(a.logo))}
+        <div class="sinfo"><b>${esc(a.name)}</b><div class="ms">${esc(a.cat)}</div><p>${esc(a.desc)}</p></div>
+        <button class="btn ${a.installed?'':'blue'}" data-id="${a.id}">${a.installed?'✓ Installed':'Get'}</button></div>`).join('')
+      || '<div class="empty" style="color:#ccc">No apps match.</div>';
+    $('#sgrid').querySelectorAll('.scard').forEach(el => el.onclick = () => installDialog(STORE.apps.find(a => a.id===el.dataset.id)));
+  };
+  $('#stSearch').oninput = draw;
+  $('#stBody').querySelectorAll('[data-cat]').forEach(b => b.onclick = () => { store.set('storecat', b.dataset.cat); drawStore(); });
+  draw(); $('#stSearch').focus({preventScroll:true});
+}
+function installDialog(a){
+  const m = document.createElement('div'); m.className = 'modal';
+  const field = f => `<label class="fld"><span>${esc(f.label)}</span><input name="${f.key}" value="${esc(f.default)}"
+      ${f.type==='password'?'type="text" placeholder="leave empty to make one up"':''}></label>`;
+  m.innerHTML = `<div class="card form"><div class="bar"><b style="flex:1">Install ${esc(a.name)}</b><button class="btn" data-close>Close</button></div>
+    <div class="fbody">
+      <div class="apphead small">${iconHTML({name:a.name}).replace(/icon\?name=[^"]*/, 'icon?name='+enc(a.logo))}<p>${esc(a.desc)}</p></div>
+      ${a.installed ? '<div class="banner warn">This app is already installed. Pick a different name to install a second copy.</div>' : ''}
+      ${a.notes ? `<div class="banner">ℹ️ ${esc(a.notes)}</div>` : ''}
+      <label class="fld"><span>Name</span><input name="name" value="${esc(a.installed ? a.id+'2' : a.id)}"></label>
+      ${a.fields.map(field).join('')}
+      <div class="ms">Files go in <code>/srv/apps/&lt;name&gt;/</code>. Passwords you leave empty are made up for you and saved in that compose file.</div>
+      <div id="warn"></div>
+      <details id="yamlBox"><summary>Show / edit the Docker compose file</summary><textarea id="yaml" spellcheck="false"></textarea></details>
+    </div>
+    <div class="bar"><span class="ms" style="flex:1">Runs: docker compose pull, then docker compose up -d</span>
+      <button class="btn" id="prev">Check</button><button class="btn blue" id="go">⬇ Install</button></div></div>`;
+  document.body.appendChild(m);
+  const close = () => m.remove();
+  m.querySelector('[data-close]').onclick = close; m.onclick = e => { if(e.target===m) close(); };
+  const values = () => Object.fromEntries([...m.querySelectorAll('input[name]')].map(i => [i.name, i.value.trim()]));
+  let edited = false; const ta = m.querySelector('#yaml'); ta.oninput = () => edited = true;
+  const preview = async () => {
+    try { const r = await call('api/store/preview', {id:a.id, values:values()});
+      if(!edited) ta.value = r.compose;
+      m.querySelector('#warn').innerHTML = r.warnings.map(w => `<div class="banner warn">⚠ ${esc(w)}</div>`).join('');
+      return r;
+    } catch(e){ m.querySelector('#warn').innerHTML = `<div class="banner bad">${esc(e.message)}</div>`; return null; }
+  };
+  m.querySelectorAll('input[name]').forEach(i => i.onchange = () => { edited = false; preview(); });
+  m.querySelector('#prev').onclick = () => { m.querySelector('#yamlBox').open = true; preview(); };
+  m.querySelector('#go').onclick = async () => {
+    const r = await preview(); if(!r) return;
+    if(r.warnings.length && !confirm('There are warnings:\n\n' + r.warnings.join('\n') + '\n\nInstall anyway?')) return;
+    try { const j = await call('api/store/install', {id:a.id, values:values(), compose: edited ? ta.value : ''});
+      close(); await loadHome();
+      showJob(j.job, 'Installing ' + a.name, ok => { if(ok){ toast(a.name + ' installed ✓ It\'s on your home screen.'); } if(VIEW==='store') openStore('store'); });
+    } catch(e){ toast(e.message, true); }
+  };
+  preview();
+}
+async function drawStacks(){
+  let r; try { r = await call('api/stacks'); } catch(e){ return toast(e.message, true); }
+  if(VIEW!=='store') return;
+  $('#stBody').innerHTML = dockerBanner({root:true, docker:r.docker, compose:r.compose}) + (r.stacks.length ? `<div class="card">${r.stacks.map(s => `
+    <div class="stk"><div class="sn"><b>${esc(s.name)}</b> <span class="status" style="background:${s.running?'#2ecc71':s.containers.length?'#95a5a6':'#c7ccd8'}">
+      ${s.containers.length ? `${s.running}/${s.containers.length} running` : 'not deployed'}</span>
+      <div class="ms">${esc(s.file || 'compose file not found')}${s.containers.length ? ' · ' + s.containers.map(c => esc(c.name)).join(', ') : ''}</div></div>
+      <div class="sa">${s.editable ? `<button class="btn" data-e="${esc(s.name)}">✎ Edit</button>
+        <button class="btn blue" data-a="update" data-n="${esc(s.name)}" title="Download newest images and restart">⬆ Update</button>
+        ${s.running ? `<button class="btn orange" data-a="restart" data-n="${esc(s.name)}">↻</button><button class="btn red" data-a="stop" data-n="${esc(s.name)}">■</button>`
+                    : `<button class="btn green" data-a="start" data-n="${esc(s.name)}">▶ Start</button>`}
+        <button class="btn" data-a="remove" data-n="${esc(s.name)}" data-ours="${s.ours?1:''}">🗑</button>` : ''}</div></div>`).join('')}</div>`
+    : `<div class="card"><div class="empty">No Docker apps yet. Get one from the App Store, or make one with “New container”.</div></div>`) +
+    `<div class="ms" style="color:#ccd;margin-top:10px">Apps from the App Store live in ${esc(r.dir)}/&lt;name&gt;/compose.yaml. Edits keep a backup of the old file.</div>`;
+  wireDockerBanner();
+  $('#stBody').querySelectorAll('[data-e]').forEach(b => b.onclick = () => editStack(b.dataset.e));
+  $('#stBody').querySelectorAll('[data-a]').forEach(b => b.onclick = async () => {
+    const n = b.dataset.n, a = b.dataset.a;
+    if(a==='stop' && !confirm(`Stop ${n}?`)) return;
+    if(a==='remove'){
+      if(!confirm(`Remove the containers of ${n}? Your data folders are kept.`)) return;
+      try { const j = await call('api/stack/run', {name:n, action:'remove'});
+        showJob(j.job, 'Remove ' + n, async ok => {
+          if(ok && b.dataset.ours && confirm(`Also move the folder /srv/apps/${n} (its settings and data) to the Trash?`)){
+            try { await call('api/stack/trash', {name:n}); toast('Moved to Trash'); } catch(e){ toast(e.message, true); } }
+          if(VIEW==='store') drawStacks(); });
+      } catch(e){ toast(e.message, true); }
+      return;
+    }
+    try { const j = await call('api/stack/run', {name:n, action:a}); showJob(j.job, `${a[0].toUpperCase()+a.slice(1)} ${n}`, () => VIEW==='store' && drawStacks()); }
+    catch(e){ toast(e.message, true); }
+  });
+}
+async function editStack(name, text, isNew){
+  let f = {text, file: isNew ? `/srv/apps/${name}/compose.yaml` : ''};
+  if(!isNew){ try { f = await call('api/stack?name='+enc(name)); } catch(e){ return toast(e.message, true); } }
+  const m = document.createElement('div'); m.className = 'modal';
+  m.innerHTML = `<div class="card"><div class="bar"><div class="path">🐳 ${esc(f.file)}</div>
+    <button class="btn" data-save>Save</button><button class="btn blue" data-deploy>🚀 Save &amp; deploy</button><button class="btn" data-close>Close</button></div>
+    <textarea spellcheck="false"></textarea>
+    <div class="bar ms">Deploy checks the file, then runs docker compose up -d. Containers restart only if something changed.</div></div>`;
+  const ta = m.querySelector('textarea'); ta.value = f.text; let original = isNew ? '' : f.text, created = !isNew;
+  const close = () => { if(ta.value!==original && !confirm('Close without saving your changes?')) return; m.remove();
+    if(VIEW==='store'){ if(isNew && created) go('#/store/stacks'); else if(location.hash.includes('stacks')) drawStacks(); } };
+  const save = async deploy => {
+    try { const r = await call('api/stack/save', {name, text:ta.value, create:!created, deploy});
+      created = true; original = ta.value; toast(deploy ? 'Saved, deploying…' : 'Saved ✓');
+      if(r.job) showJob(r.job, 'Deploy ' + name, () => VIEW==='store' && location.hash.includes('stacks') && drawStacks());
+    } catch(e){ toast(e.message, true); }
+  };
+  m.querySelector('[data-save]').onclick = () => save(false); m.querySelector('[data-deploy]').onclick = () => save(true);
+  m.querySelector('[data-close]').onclick = close; m.onclick = e => { if(e.target===m) close(); };
+  ta.onkeydown = e => {
+    if((e.ctrlKey||e.metaKey) && e.key==='s'){ e.preventDefault(); save(false); }
+    if(e.key==='Tab'){ e.preventDefault(); ta.setRangeText('  ', ta.selectionStart, ta.selectionEnd, 'end'); }
+  };
+  document.body.appendChild(m); ta.focus();
+}
+function drawNewContainer(){
+  $('#stBody').innerHTML = `<div class="card form"><div class="fbody">
+    <p class="ms">Make a Docker app from any image on Docker Hub or GitHub. You'll see the compose file before anything runs.</p>
+    <label class="fld"><span>Name</span><input id="nc_name" placeholder="myapp"></label>
+    <label class="fld"><span>Image</span><input id="nc_image" placeholder="nginx:latest"></label>
+    <label class="fld"><span>Ports <i class="ms">one per line, server:container</i></span><textarea id="nc_ports" rows="2" placeholder="8080:80"></textarea></label>
+    <label class="fld"><span>Folders <i class="ms">one per line, /server/folder:/container/folder</i></span><textarea id="nc_volumes" rows="2" placeholder="/srv/apps/myapp/data:/data"></textarea></label>
+    <label class="fld"><span>Settings <i class="ms">one per line, NAME=value</i></span><textarea id="nc_env" rows="2" placeholder="TZ=America/New_York"></textarea></label>
+    <label class="fld"><span>Restart</span><select id="nc_restart"><option value="unless-stopped">Unless I stop it (recommended)</option>
+      <option value="always">Always</option><option value="on-failure">Only if it crashes</option><option value="no">Never</option></select></label>
+    </div><div class="bar"><span style="flex:1"></span><button class="btn blue" id="nc_go">Next: review the compose file ›</button></div></div>
+    <p class="ms" style="color:#ccd">Already have a compose file? <a href="#" id="nc_paste" style="color:#fff">Paste it instead</a>.</p>`;
+  const v = id => $('#nc_'+id).value;
+  $('#nc_go').onclick = async () => {
+    try { const r = await call('api/stack/new', {name:v('name').trim().toLowerCase(), image:v('image').trim(), ports:v('ports'),
+                                                 volumes:v('volumes'), env:v('env'), restart:v('restart')});
+          editStack(v('name').trim().toLowerCase(), r.compose, true); }
+    catch(e){ toast(e.message, true); }
+  };
+  $('#nc_paste').onclick = e => { e.preventDefault(); const n = prompt('Name for the new app (lowercase letters, numbers, dashes):'); if(n) editStack(n.trim().toLowerCase(), 'services:\n  ' + n.trim().toLowerCase() + ':\n    image: \n', true); };
+}
+
+/* ---------- live info from apps (Pi-hole, AdGuard, Jellyfin, Plex) ---------- */
+let LIVE = {};
+const LIVE_ICON = {pihole:'pi-hole', adguard:'adguard-home', jellyfin:'jellyfin', plex:'plex'};
+async function loadLive(){
+  try { LIVE = await call('api/live'); } catch(e){ return; }
+  const el = $('#live'); if(!el) return;
+  el.innerHTML = Object.entries(LIVE).map(([k, w]) => `<div class="stat link" data-k="${esc(k)}">
+      <div class="lbl"><img class="li" src="icon?name=${LIVE_ICON[w.type]}" alt="" onerror="this.remove()"> ${esc(w.label)} <span class="ms" style="color:#ccd">· ${esc(k.split(':')[1])}</span></div>
+      ${w.error ? `<div class="sub">⚠ ${esc(w.error)}</div>` : `<div class="lrows">${w.rows.map(([l,v]) => `<div><div class="val">${esc(v)}</div><div class="sub">${esc(l)}</div></div>`).join('')}</div>`}
+    </div>`).join('');
+  el.hidden = !Object.keys(LIVE).length;
+  el.querySelectorAll('[data-k]').forEach(c => c.onclick = () => { const [kind, ...n] = c.dataset.k.split(':'); go(`#/app/${kind}/${enc(n.join(':'))}`); });
+  document.querySelectorAll('#grid .tile[data-k]').forEach(t => { const w = LIVE[t.dataset.k];
+    t.querySelector('.lbadge')?.remove();
+    if(w && w.badge) t.querySelector('.icon').insertAdjacentHTML('beforeend', `<div class="lbadge">${esc(w.badge)}</div>`); });
+}
+function guessWidget(a){
+  const s = (a.name + ' ' + (a.image||'') + ' ' + logoName(a)).toLowerCase();
+  return s.includes('pihole') || s.includes('pi-hole') ? 'pihole' : s.includes('adguard') ? 'adguard' :
+         s.includes('jellyfin') ? 'jellyfin' : s.includes('plex') ? 'plex' : '';
+}
+async function liveSetup(){
+  const k = keyOf(CUR); let r; try { r = await call('api/widgets'); } catch(e){ return toast(e.message, true); }
+  const cur = r.widgets[k] || {}, type = cur.type || guessWidget(CUR) || 'pihole';
+  const w = (DETAIL.web||[])[0];
+  const m = document.createElement('div'); m.className = 'modal';
+  m.innerHTML = `<div class="card form"><div class="bar"><b style="flex:1">Live info for ${esc(CUR.name)}</b><button class="btn" data-close>Close</button></div>
+    <div class="fbody">
+      <label class="fld"><span>Type</span><select id="lw_type">${Object.entries(r.types).map(([t,l]) => `<option value="${t}" ${t===type?'selected':''}>${esc(l)}</option>`).join('')}</select></label>
+      <label class="fld"><span>Address (from the server's point of view)</span><input id="lw_url" value="${esc(cur.url || (w ? `${w.scheme}://127.0.0.1:${w.port}` : 'http://127.0.0.1'))}"></label>
+      <label class="fld" id="lw_userf"><span>Username</span><input id="lw_user" value="${esc(cur.user||'')}"></label>
+      <label class="fld"><span id="lw_sl"></span><input id="lw_secret" type="password" placeholder="${cur.has_secret ? '(saved — leave empty to keep)' : ''}"></label>
+      <div class="ms" id="lw_help"></div>
+      <div class="ms">Saved on the server in a file only root can read.</div>
+    </div><div class="bar">${cur.type ? '<button class="btn red" id="lw_del">Remove</button>' : ''}<span style="flex:1"></span><button class="btn blue" id="lw_save">Save</button></div></div>`;
+  document.body.appendChild(m);
+  const help = {pihole:['Admin password','Your Pi-hole web login password (or an app password from Settings → Web interface/API).'],
+    adguard:['Password','The username and password you log in to AdGuard Home with.'],
+    jellyfin:['API key','Jellyfin: Dashboard → API Keys → +, then paste it here.'],
+    plex:['Plex token','Find it: open any item in Plex → ⋯ → Get Info → View XML; the address ends with X-Plex-Token=…']};
+  const upd = () => { const t = m.querySelector('#lw_type').value;
+    m.querySelector('#lw_sl').textContent = help[t][0]; m.querySelector('#lw_help').textContent = help[t][1];
+    m.querySelector('#lw_userf').hidden = t!=='adguard'; };
+  m.querySelector('#lw_type').onchange = upd; upd();
+  m.querySelector('[data-close]').onclick = () => m.remove();
+  const save = async cfg => { try { await call('api/widget', {key:k, cfg}); m.remove(); toast('Saved ✓'); await loadLive(); subTab('overview'); } catch(e){ toast(e.message, true); } };
+  m.querySelector('#lw_save').onclick = () => { const s = m.querySelector('#lw_secret').value;
+    save({type:m.querySelector('#lw_type').value, url:m.querySelector('#lw_url').value.trim(), user:m.querySelector('#lw_user').value.trim(), secret: s || (cur.has_secret ? null : '')}); };
+  if(m.querySelector('#lw_del')) m.querySelector('#lw_del').onclick = () => save(null);
+}
+
+/* ---------- scheduled updates ---------- */
+const DAYS = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+async function drawSchedule(el){
+  let s; try { s = await call('api/schedule'); } catch(e){ return; }
+  const last = s.last ? `${new Date(s.last.t*1000).toLocaleString()} — ${s.last.ok ? '✓ worked' : '⚠ some steps failed'}${s.last.manual?' (started by you)':''}` : 'never';
+  el.innerHTML = `<div class="card form"><div class="bar"><b style="flex:1">🗓️ Automatic updates</b>
+      <label class="switch"><input type="checkbox" id="sc_on" ${s.enabled?'checked':''}> On</label></div>
+    <div class="fbody">
+      <div class="days">${DAYS.map((d,i) => `<label class="day"><input type="checkbox" value="${i}" ${s.days.includes(i)?'checked':''}><span>${d}</span></label>`).join('')}
+        <label class="fld inline"><span>at</span><input type="time" id="sc_time" value="${esc(s.time)}"></label></div>
+      <label class="chk"><input type="checkbox" id="sc_os" ${s.os?'checked':''}> Update the operating system (apt upgrade)</label>
+      <label class="chk"><input type="checkbox" id="sc_docker" ${s.docker?'checked':''}> Update Docker apps (pull newest images, restart changed ones)</label>
+      <label class="chk"><input type="checkbox" id="sc_reboot" ${s.reboot?'checked':''}> Restart the server afterwards if an update needs it</label>
+      <div class="ms">Next run: ${s.next ? new Date(s.next*1000).toLocaleString() : '—'} · Last run: ${esc(last)}</div>
+    </div>
+    <div class="bar"><button class="btn" id="sc_log" ${s.log?'':'hidden'}>Show last log</button><span style="flex:1"></span>
+      <button class="btn" id="sc_run" ${s.running?'disabled':''}>${s.running?'Running…':'▶ Run now'}</button><button class="btn blue" id="sc_save">Save</button></div>
+    ${s.running ? `<pre id="sclog">${esc(s.log)}</pre>` : ''}</div>`;
+  const pre = el.querySelector('#sclog'); if(pre) pre.scrollTop = pre.scrollHeight;
+  const val = () => ({enabled:el.querySelector('#sc_on').checked, time:el.querySelector('#sc_time').value,
+    days:[...el.querySelectorAll('.day input:checked')].map(i => +i.value), os:el.querySelector('#sc_os').checked,
+    docker:el.querySelector('#sc_docker').checked, reboot:el.querySelector('#sc_reboot').checked});
+  el.querySelector('#sc_save').onclick = async () => { try { await call('api/schedule', val()); toast('Schedule saved ✓'); drawSchedule(el); } catch(e){ toast(e.message, true); } };
+  el.querySelector('#sc_on').onchange = () => el.querySelector('#sc_save').click();
+  el.querySelector('#sc_run').onclick = async () => {
+    if(!confirm('Run the updates now (with the boxes ticked above)?')) return;
+    try { await call('api/schedule', val()); await call('api/schedule/run', {}); drawSchedule(el); } catch(e){ toast(e.message, true); } };
+  el.querySelector('#sc_log').onclick = () => { const m = document.createElement('div'); m.className = 'modal';
+    m.innerHTML = `<div class="card console"><div class="bar"><b style="flex:1">Last automatic update</b><button class="btn" data-close>Close</button></div><pre></pre></div>`;
+    m.querySelector('pre').textContent = s.log; document.body.appendChild(m);
+    m.querySelector('[data-close]').onclick = () => m.remove(); m.onclick = e => { if(e.target===m) m.remove(); }; };
+  clearTimeout(SCHEDTIMER);
+  if(s.running) SCHEDTIMER = setTimeout(() => VIEW==='updates' && drawSchedule(el), 2000);
+}
+let SCHEDTIMER;
+
+/* ---------- tailscale card on the Tools page ---------- */
+async function drawTailscale(el){
+  let t; try { t = await call('api/tailscale'); } catch(e){ return; }
+  if(!t.installed){ el.innerHTML = ''; return; }
+  el.innerHTML = `<div class="card ts"><div class="bar"><b style="flex:1">🔒 Remote access with Tailscale</b>
+      <span class="status" style="background:${t.running?'#2ecc71':'#95a5a6'};color:#fff">${t.running?'connected':'not connected'}</span></div>
+    <div class="fbody">${t.running ? `
+      <div>On any of your Tailscale devices (like your phone), open:</div>
+      ${t.https ? `<div class="addr"><a href="${esc(t.https)}" target="_blank" rel="noopener">${esc(t.https)}</a> <span class="ms">secure — can be installed as a phone app</span></div>` : ''}
+      ${t.name ? `<div class="addr"><a href="http://${esc(t.name)}:${t.port}" target="_blank" rel="noopener">http://${esc(t.name)}:${t.port}</a></div>` : ''}
+      ${(t.ips||[]).filter(i => !i.includes(':')).map(i => `<div class="addr"><a href="http://${esc(i)}:${t.port}" target="_blank" rel="noopener">http://${esc(i)}:${t.port}</a></div>`).join('')}
+      ${t.https ? '' : '<div class="ms">Tip: use “Turn on HTTPS” below to get a secure address, so you can add the dashboard to your phone\'s home screen as an app.</div>'}`
+      : '<div>Tailscale is installed but not connected. Run <code>sudo tailscale up</code> once on the server.</div>'}</div></div>`;
+}
+
 /* ---------- keep things fresh ---------- */
 setInterval(() => { if(document.hidden) return;
-  if(VIEW==='apps'){ loadStats(); loadApps(); } }, 5000);
+  if(VIEW==='apps'){ loadStats(); loadApps().then(loadLive); } }, 5000);
 setInterval(() => { if(!document.hidden && VIEW==='app' && CUR) refreshApp(); }, 10000);
 setInterval(() => { if(!document.hidden) loadNotes(); }, 60000);
 loadHome().then(route); loadNotes();
@@ -2897,6 +4144,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"actions": public(app_actions(q.get("kind"), q.get("name")))})
         elif url.path == "/api/tools":
             self.send_json({"actions": public(server_tools()), "root": os.geteuid() == 0})
+        elif url.path == "/api/store":
+            self.send_json(store_list())
+        elif url.path == "/api/stacks":
+            self.send_json({"stacks": list_stacks(), "compose": bool(compose_cmd()), "docker": bool(shutil.which("docker")),
+                            "dir": STACKS_DIR})
+        elif url.path == "/api/stack":
+            st = find_stack(q.get("name", ""))
+            if not st["editable"]:
+                raise ApiError(400, "this stack's compose file can't be found on disk")
+            self.send_json(read_text(st["file"]) | {"file": st["file"]})
+        elif url.path == "/api/live":
+            self.send_json(live_info())
+        elif url.path == "/api/widgets":
+            self.send_json({"widgets": widgets_public(), "types": WIDGET_TYPES})
+        elif url.path == "/api/schedule":
+            self.send_json(schedule_public())
+        elif url.path == "/api/tailscale":
+            self.send_json(tailscale_info())
         elif url.path == "/api/job":
             self.send_json(get_job(q.get("id")))
         elif url.path == "/api/home":
@@ -2973,6 +4238,32 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/updates/check":
             threading.Thread(target=check_updates, daemon=True).start()
             self.send_json({"ok": True})
+        elif path == "/api/store/preview":
+            r = store_render(body.get("id"), body.get("values"))
+            self.send_json({"compose": r["compose"], "warnings": r["warnings"]})
+        elif path == "/api/store/install":
+            self.send_json(store_install(body.get("id"), body.get("values"), body.get("compose")))
+        elif path == "/api/stack/new":
+            self.send_json({"compose": new_container(body)})
+        elif path == "/api/stack/save":
+            name = body.get("name", "")
+            res = save_stack(name, body.get("text"), bool(body.get("create")))
+            if body.get("deploy"):
+                res = res | stack_job(name, "deploy")
+            self.send_json(res)
+        elif path == "/api/stack/run":
+            self.send_json(stack_job(body.get("name", ""), body.get("action")))
+        elif path == "/api/stack/trash":
+            self.send_json(remove_stack_files(body.get("name", "")))
+        elif path == "/api/widget":
+            key = str(body.get("key", ""))
+            if not re.fullmatch(r"(service|docker):[A-Za-z0-9@._:\-]{1,200}", key):
+                raise ApiError(400, "bad app")
+            self.send_json(set_widget(key, body.get("cfg")))
+        elif path == "/api/schedule":
+            self.send_json(save_schedule(body))
+        elif path == "/api/schedule/run":
+            self.send_json(run_scheduled(manual=True))
         elif path == "/api/updates/install":
             self.send_json(install_updates())
         elif path == "/api/delete":
@@ -3067,6 +4358,7 @@ def main():
     if not has_login:
         print("No login set up yet, so it only works on this machine. Run:  sudo python3 app.py --setup")
     threading.Thread(target=update_loop, daemon=True).start()
+    threading.Thread(target=schedule_loop, daemon=True).start()
     ThreadingHTTPServer((host, a.port), Handler).serve_forever()
 
 
