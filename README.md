@@ -4,6 +4,9 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 
 - **Home screen:** iPhone-style grid of your services and Docker containers (green = running),
   live CPU / memory / disk / temperature, search, filters (Running / Stopped / Failed) and ★ favorites
+- **🗂 Categories:** apps sorted into sections (Media, Files & backups, Network & security, Websites,
+  Smart home, Health & logs, Games…); system services are tucked away in a collapsed section.
+  **All** shows every app in your own order. Change any app's category on its Overview tab
 - **App screen:** overview, live logs with search, config files you can edit, Start / Restart / Stop
 - **Home screen like a phone:** clock & weather, real app logos, drag to rearrange, drop one app on
   another to make a folder (on a phone: press and hold), ↗ Open button to each app's own web page
@@ -11,6 +14,9 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **Phone layout:** bottom tab bar; add it to your home screen to use it like an app
 - **⚡ Actions (on each app):** one-click Check for update / Update, Test config, Reload, Start at
   boot, Full status, Recent errors, Network ports, Disk space used
+- **🎛️ Control Panel:** Users (add, password, admin, lock, delete), File sharing (Samba shares),
+  Devices & drives, Hardware & power, Network (server name, addresses, Tailscale), Security
+  (firewall rules, SSH, failed sign-ins), Logs, Date & time, plus shortcuts to Terminal, Updates, Docker and Tools
 - **Tools:** everyday server commands: health check, failed services, kernel warnings, disk health,
   biggest folders, cleanup, IP addresses, open ports, ping, firewall, who's logged in, restart/shut down.
   Every button shows the real Linux command it runs, so you learn them as you go.
@@ -32,6 +38,9 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **⚙ Settings:** choose what the home screen shows (clock, date, weather, CPU, memory, disk, temperature,
   up time, live info, search), clock style and size, 12/24-hour, seconds, icon size, which apps appear,
   plus wallpapers, your own picture, accent color, font and icon shape
+- **👤 Profile:** your name, a dashboard name (e.g. "Reigen's Server"), a tagline, a profile picture
+  (top bar and sign-in page) and a "Good evening, Reigen 👋" greeting. Effects: glass see-through cards,
+  an animated glowing wallpaper and smooth animations (skipped if your device is set to reduce motion)
 - **Login page** with a welcome screen
 
 One file, plain Python 3. Nothing to install.
@@ -69,6 +78,8 @@ control of the server, so don't open port 8080 to the internet. Your login is st
 `/etc/server-gui/config.json` on the server, never in this repo.
 
 App Store apps live in `/srv/apps/<name>/compose.yaml` (readable by root only, since they can hold
-passwords). Live-info API keys are kept in `/etc/server-gui/widgets.json`, also root only.
+passwords). Your profile picture is the one thing shown before you sign in (on the sign-in page).
+Control Panel changes use fixed commands with checked input, never a typed shell line, and it won't
+let you remove, lock or demote the last working admin account. Live-info API keys are kept in `/etc/server-gui/widgets.json`, also root only.
 With Tailscale, you can reach the dashboard from your phone anywhere without opening any ports.
 The terminal downloads xterm.js once from registry.npmjs.org and checks it against a fixed checksum before using it.
