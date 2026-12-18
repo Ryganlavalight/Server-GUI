@@ -74,8 +74,7 @@ physical machine: `sudo apt install lm-sensors && sudo sensors-detect`.
 ## Safety
 
 Use it on your home network only. The connection isn't encrypted and the dashboard has full
-control of the server, so don't open port 8080 to the internet. Your login is stored hashed in
-`/etc/server-gui/config.json` on the server, never in this repo.
+control of the server, so don't open port 8080 to the internet.
 
 App Store apps live in `/srv/apps/<name>/compose.yaml` (readable by root only, since they can hold
 passwords). Your profile picture is the one thing shown before you sign in (on the sign-in page).
