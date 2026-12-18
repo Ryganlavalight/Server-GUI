@@ -47,7 +47,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -1073,7 +1073,7 @@ ICON_ALIASES = {
     "netdata": "netdata", "ollama": "ollama", "openspeedtest": "openspeedtest", "speedtest": "openspeedtest",
 }
 NAME_CLEAN = re.compile(r"(@.*$|-server$|-daemon$|d$)")
-HOME_KEYS = ("order", "folders", "apps", "weather")
+HOME_KEYS = ("order", "folders", "apps", "weather", "prefs")
 
 
 def icon_candidates(name):
@@ -1123,7 +1123,7 @@ def home_path():
 
 
 def get_home():
-    h = {"order": [], "folders": {}, "apps": {}, "weather": {}}
+    h = {"order": [], "folders": {}, "apps": {}, "weather": {}, "prefs": {}}
     try:
         with open(home_path()) as f:
             data = json.load(f)
@@ -1133,6 +1133,23 @@ def get_home():
     except (OSError, ValueError):
         pass
     return h
+
+
+PREF_SHOW = ("clock", "date", "weather", "cpu", "mem", "disk", "temp", "uptime", "live", "search", "names", "dots")
+PREF_CHOICES = {"font": ("light", "bold", "rounded", "serif", "mono"), "size": ("s", "m", "l", "xl")}
+
+
+def clean_prefs(p, key_re):
+    """Home screen choices from Settings: what to show, the clock's style, apps to hide."""
+    show = p.get("show") if isinstance(p.get("show"), dict) else {}
+    clock = p.get("clock") if isinstance(p.get("clock"), dict) else {}
+    out = {"show": {k: bool(show[k]) for k in PREF_SHOW if k in show},
+           "clock": {k: clock[k] for k, ok in PREF_CHOICES.items() if clock.get(k) in ok},
+           "hidden": [k for k in p.get("hidden", []) if isinstance(k, str) and key_re.fullmatch(k)][:2000]
+           if isinstance(p.get("hidden"), list) else [],
+           "isize": p.get("isize") if p.get("isize") in ("s", "m", "l") else "m"}
+    out["clock"].update({k: bool(clock[k]) for k in ("h24", "secs") if k in clock})
+    return out
 
 
 def save_home(new):
@@ -1160,6 +1177,8 @@ def save_home(new):
                         cur[field] = v[field]
             if not cur:
                 h["apps"].pop(k, None)
+    if isinstance(new.get("prefs"), dict):
+        h["prefs"] = clean_prefs(new["prefs"], key_re)
     if isinstance(new.get("weather"), dict):
         w = new["weather"]
         try:
@@ -2474,6 +2493,189 @@ def setup_tools():
     return t
 
 
+# ---------------------------------------------------------------- terminal (a real shell in the browser)
+
+VENDOR_DIR = os.path.join(os.path.dirname(ICON_DIR), "vendor")
+# xterm.js (the terminal VS Code uses), fetched once from the npm registry and checked against its published hash
+VENDOR_PKGS = {
+    "xterm": ("https://registry.npmjs.org/@xterm/xterm/-/xterm-6.0.0.tgz",
+              "sha512-TQwDdQGtwwDt+2cgKDLn0IRaSxYu1tSUjgKarSDkUM0ZNiSRXFpjxEsvc/Zgc5kq5omJ+V0a8/kIM2WD3sMOYg=="),
+    "fit": ("https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-0.11.0.tgz",
+            "sha512-jYcgT6xtVYhnhgxh3QgYDnnNMYTcf8ElbxxFzX0IZo+vabQqSPAjC3c1wJrKB5E19VwQei89QCiZZP86DCPF7g=="),
+}
+VENDOR_FILES = {"xterm.js": ("xterm", "package/lib/xterm.js"), "xterm.css": ("xterm", "package/css/xterm.css"),
+                "addon-fit.js": ("fit", "package/lib/addon-fit.js")}
+VENDOR_LOCK = threading.Lock()
+TERMS = {}                 # pid -> session id that opened it
+MAX_TERMS = 10
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def vendor_file(name):
+    if name not in VENDOR_FILES:
+        raise ApiError(404, "not found")
+    path = os.path.join(VENDOR_DIR, name)
+    with VENDOR_LOCK:
+        if not os.path.isfile(path):
+            import io
+            import tarfile
+            pkg, _ = VENDOR_FILES[name]
+            url, integrity = VENDOR_PKGS[pkg]
+            try:
+                with urllib.request.urlopen(url, timeout=30) as r:
+                    data = r.read(20_000_000)
+            except Exception as e:
+                raise ApiError(502, f"couldn't download the terminal program from registry.npmjs.org: {e}")
+            algo, want = integrity.split("-", 1)
+            if base64.b64encode(hashlib.new(algo, data).digest()).decode() != want:
+                raise ApiError(502, "the downloaded terminal program didn't match its checksum, so it wasn't used")
+            os.makedirs(VENDOR_DIR, exist_ok=True)
+            with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                for fname, (p, member) in VENDOR_FILES.items():
+                    if p == pkg:
+                        with open(os.path.join(VENDOR_DIR, fname), "wb") as f:
+                            f.write(tf.extractfile(member).read())
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def login_users():
+    """Real people's accounts (and root) that the terminal can log in as."""
+    out = []
+    for line in read("/etc/passwd").splitlines():
+        p = line.split(":")
+        if len(p) > 6 and p[2].isdigit() and 1000 <= int(p[2]) < 60000 and not p[6].endswith(("nologin", "false")):
+            out.append(p[0])
+    return out + ["root"]
+
+
+def terminal_info():
+    users = login_users()
+    user = CONFIG.get("term_user") if CONFIG.get("term_user") in users else users[0]
+    return {"enabled": bool(CONFIG.get("terminal")), "user": user if os.geteuid() == 0 else getpass.getuser(),
+            "users": users if os.geteuid() == 0 else [getpass.getuser()], "root": os.geteuid() == 0,
+            "login": bool(CONFIG.get("hash")), "open": len(TERMS)}
+
+
+def save_config():
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(CONFIG, f)
+
+
+def set_terminal(body):
+    if not CONFIG.get("hash"):
+        raise ApiError(400, "Set up a dashboard login first (sudo python3 app.py --setup).")
+    if not check_login(CONFIG.get("username", ""), str(body.get("password", ""))):
+        time.sleep(1)
+        raise ApiError(403, "Wrong password.")
+    on = bool(body.get("on"))
+    if on and body.get("user"):
+        if body["user"] not in login_users():
+            raise ApiError(400, "unknown user")
+        CONFIG["term_user"] = body["user"]
+    CONFIG["terminal"] = on
+    save_config()
+    if not on:
+        close_terminals()
+    return terminal_info()
+
+
+def close_terminals(sid=None):
+    for pid, owner in list(TERMS.items()):
+        if sid is None or owner == sid:
+            kill_session(pid)
+
+
+def kill_session(sid):
+    """End everything started in one terminal (the shell and anything running in it)."""
+    def members():
+        out = []
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                st = read(f"/proc/{d}/stat")
+                try:
+                    if int(st[st.rindex(")") + 2:].split()[3]) == sid:
+                        out.append(int(d))
+                except (ValueError, IndexError):
+                    pass
+        return out
+
+    for sig in (signal.SIGHUP, signal.SIGKILL):
+        for p in members():
+            try:
+                os.kill(p, sig)
+            except OSError:
+                pass
+        if sig == signal.SIGHUP:
+            time.sleep(0.5)
+
+
+def spawn_shell(cols, rows):
+    import pty
+    info = terminal_info()
+    user = info["user"]
+    env = {"TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": os.environ.get("LANG", "C.UTF-8"),
+           "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+    if os.geteuid() == 0:
+        cmd = ["su", "-l", user]                      # a normal login, like SSH: sudo still asks for your password
+    else:
+        shell = os.environ.get("SHELL") or "/bin/bash"
+        cmd = [shell, "-l"]
+        env.update(HOME=os.path.expanduser("~"), USER=user)
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.chdir("/")
+            os.execvpe(cmd[0], cmd, env)
+        finally:
+            os._exit(1)
+    set_winsize(fd, cols, rows)
+    return pid, fd
+
+
+def set_winsize(fd, cols, rows):
+    import fcntl
+    import termios
+    cols, rows = max(10, min(int(cols), 500)), max(4, min(int(rows), 300))
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def ws_read_frame(rf):
+    """One WebSocket message from the browser: (opcode, payload). None when the connection ends."""
+    data, op0 = b"", None
+    while True:
+        h = rf.read(2)
+        if len(h) < 2:
+            return None
+        fin, op, masked, ln = h[0] & 0x80, h[0] & 0x0F, h[1] & 0x80, h[1] & 0x7F
+        if ln == 126:
+            ln = struct.unpack(">H", rf.read(2))[0]
+        elif ln == 127:
+            ln = struct.unpack(">Q", rf.read(8))[0]
+        if ln > 1_000_000 or not masked:
+            return None
+        mask = rf.read(4)
+        payload = bytearray(rf.read(ln))
+        for i in range(len(payload)):
+            payload[i] ^= mask[i % 4]
+        if op >= 8:                          # control frames can arrive in the middle of a message
+            return op, bytes(payload)
+        op0 = op0 if op == 0 else op
+        data += payload
+        if fin:
+            return op0, data
+
+
+def ws_frame(op, payload):
+    n = len(payload)
+    head = bytes([0x80 | op]) + (bytes([n]) if n < 126 else
+                                  bytes([126]) + struct.pack(">H", n) if n < 65536 else
+                                  bytes([127]) + struct.pack(">Q", n))
+    return head + payload
+
+
 LOGIN_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -2604,6 +2806,7 @@ PAGE = r"""<!DOCTYPE html>
        min-width:18px;height:18px;border-radius:9px;display:flex;align-items:center;justify-content:center;padding:0 5px}
   #bellCount.bad{background:#eb3b5a}
   #bellCount[hidden]{display:none}
+  [hidden]{display:none!important}
   #notes{position:absolute;right:0;top:44px;width:340px;max-width:90vw;background:#fff;color:#222;border-radius:14px;
        box-shadow:0 12px 40px rgba(0,0,0,.35);overflow:hidden;z-index:6}
   #notes .nh{padding:12px 16px;font-weight:600;border-bottom:1px solid #eee}
@@ -2720,6 +2923,41 @@ PAGE = r"""<!DOCTYPE html>
   .psum{padding:10px 16px;cursor:pointer;color:var(--accent);filter:brightness(.85);font-size:14px}
   .stk .btn{white-space:nowrap}
   .ts{margin:0 0 18px}.ts .addr{font-family:ui-monospace,Menlo,monospace;font-size:14px}.ts a{color:var(--accent);filter:brightness(.85)}
+
+  /* settings: switches, segmented buttons */
+  .trow{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid #f0f1f5;cursor:pointer;font-size:15px}
+  .trow>span:first-of-type{flex:1;display:flex;flex-direction:column;gap:2px;min-width:0}
+  .trow .icon{width:38px;height:38px;margin:0;font-size:16px;box-shadow:none}
+  .arow2 .ms{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .tgl{appearance:none;-webkit-appearance:none;width:50px;height:30px;border-radius:999px;background:#d5d9e3;position:relative;cursor:pointer;flex:none;transition:background .2s;margin:0}
+  .tgl::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:left .2s}
+  .tgl:checked{background:#34c759}.tgl:checked::after{left:23px}
+  .segs{display:inline-flex;flex-wrap:wrap;background:#eef1f7;border-radius:10px;padding:3px;gap:2px}
+  .sg{border:0;background:none;padding:7px 14px;border-radius:8px;cursor:pointer;font-size:14px;color:#333}
+  .sg.on{background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.15);color:#000}
+  .sl{min-width:56px;color:#666}
+  .clockprev{background:linear-gradient(135deg,#1e2a4a,#3a2a5a);color:#fff;border-radius:14px;padding:18px 20px;margin:0 0 6px}
+  .clockprev .clocktxt{font-size:var(--clk,56px);line-height:1.05}.clockprev .ms{color:#ccd}
+  .tips{margin:12px 0 0;padding-left:18px;line-height:1.6}
+  #time{font-size:var(--clk,56px)}
+  #grid.nonames .app>span{display:none}
+  #grid.nodots .dot{display:none}
+  #grid[data-isz=s]{grid-template-columns:repeat(auto-fill,minmax(80px,1fr))}
+  #grid[data-isz=s] .app>.icon{width:50px;height:50px;font-size:22px}
+  #grid[data-isz=l]{grid-template-columns:repeat(auto-fill,minmax(116px,1fr))}
+  #grid[data-isz=l] .app>.icon{width:84px;height:84px;font-size:36px}
+  /* terminal */
+  .termcard{display:flex;align-items:center;gap:14px;background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px 18px;margin:0 0 18px;text-decoration:none}
+  .termcard .ti{font-size:30px}.termcard>span:nth-child(2){flex:1;display:flex;flex-direction:column}.termcard .tgo{font-size:26px;color:#999}
+  .termwrap{display:flex;flex-direction:column;height:calc(100vh - 130px);background:#14161f;border-radius:14px;overflow:hidden}
+  .tbar{display:flex;align-items:center;gap:6px;padding:8px 10px;background:#1f2230;flex-wrap:wrap}
+  .tbar .btn{background:#2c3042;color:#dfe3f0}
+  .tst{font-size:13px;color:#aab}.tst.ok{color:#34c759}
+  #term{flex:1;min-height:0;padding:6px 0 0 8px}
+  .tkeys{display:none;gap:5px;padding:6px;background:#1f2230;overflow-x:auto}
+  .tk{flex:none;border:0;background:#2c3042;color:#fff;border-radius:7px;padding:9px 12px;font-size:14px;min-width:40px}
+  .tk.on{background:var(--accent)}
+  body.termview footer{display:none}
   .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin:6px 0 22px;flex-wrap:wrap}
   #time{font-size:56px;font-weight:300;line-height:1;letter-spacing:-1px;text-shadow:0 2px 12px rgba(0,0,0,.3)}
   #date{font-size:16px;color:#dfe2f2;margin-top:6px}
@@ -2796,7 +3034,6 @@ PAGE = r"""<!DOCTYPE html>
     main{padding:4px 14px calc(96px + env(safe-area-inset-bottom))}
     footer{padding-bottom:calc(90px + env(safe-area-inset-bottom))}
     .hero{margin:2px 0 16px}
-    #time{font-size:44px}
     .wx{padding:8px 12px;min-height:0}.wxi{font-size:30px}.wxt{font-size:20px}
     .stats{grid-template-columns:1fr 1fr;gap:8px}
     .stat{padding:10px 12px}.stat .val{font-size:14px}
@@ -2805,6 +3042,13 @@ PAGE = r"""<!DOCTYPE html>
     .chip{white-space:nowrap}
     .grid{grid-template-columns:repeat(4,1fr);gap:20px 6px}
     .sgrid{grid-template-columns:1fr}
+    #time{font-size:min(calc(var(--clk,56px) * .8), 16vw)}
+    .clockprev .clocktxt{font-size:min(var(--clk,56px), 14vw)}
+    .tbar .ms,.tbar .tl{display:none}.tbar .btn{padding:6px 10px}
+    #grid[data-isz=s]{grid-template-columns:repeat(5,1fr)}#grid[data-isz=l]{grid-template-columns:repeat(3,1fr)}
+    .termwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom));border-radius:10px}
+    .tkeys{display:flex}
+    body.termview main{padding-left:6px;padding-right:6px}
     .subtabs{display:flex;overflow-x:auto;white-space:nowrap;scrollbar-width:none}.subtabs .pill{flex:none}
     .stk .sa{width:100%}.stk .sa .btn{flex:1}
     .modal .card.form{height:100%;max-height:none}
@@ -2834,6 +3078,7 @@ PAGE = r"""<!DOCTYPE html>
     <button class="pill" data-t="files"><i>📁</i><span>Files</span></button>
     <div id="navMore">
       <button class="pill" data-t="tools"><i>🧰</i><span>Tools</span></button>
+      <button class="pill" data-t="terminal"><i>💻</i><span>Terminal</span></button>
       <button class="pill" data-t="updates"><i>⬆️</i><span>Updates</span></button>
       <button class="pill" data-t="settings"><i>⚙️</i><span>Settings</span></button>
       <a class="pill" href="logout"><i>🚪</i><span>Log out</span></a>
@@ -2848,11 +3093,12 @@ PAGE = r"""<!DOCTYPE html>
 </header>
 <main>
   <section id="vApps">
-    <div class="hero"><div class="clock"><div id="time"></div><div id="date"></div></div><div class="wx" id="wx"></div></div>
+    <div class="hero"><div class="clock"><div id="time" class="clocktxt"></div><div id="date"></div></div><div class="wx" id="wx"></div></div>
     <div class="stats" id="stats"></div>
     <div class="stats live" id="live" hidden></div>
     <div class="tools"><input class="search" id="search" placeholder="Search apps…"><div class="chips" id="filters"></div></div>
     <div class="grid" id="grid"></div>
+    <div id="dockerPanel" hidden style="margin-top:26px"></div>
   </section>
   <section id="vFiles" hidden><div class="card" id="mainBrowser"></div></section>
   <section id="vApp" hidden></section>
@@ -2861,6 +3107,7 @@ PAGE = r"""<!DOCTYPE html>
   <section id="vSet" hidden></section>
   <section id="vTools" hidden></section>
   <section id="vStore" hidden></section>
+  <section id="vTerm" hidden></section>
 </main>
 <footer>Server GUI v__VERSION__</footer>
 <div id="toast"></div>
@@ -2899,26 +3146,29 @@ function route(){
   const h = location.hash.slice(1) || '/apps';
   const [path, query] = h.split('?');
   const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
-  if(parts[0]==='monitor'){ show('monitor'); openMonitor(); }
+  if(parts[0]==='monitor'){ show('monitor'); openMonitor(parts[1]); }
   else if(parts[0]==='updates'){ show('updates'); $('#vUpd').innerHTML = '<div id="updMain"></div><div id="sched" style="margin-top:16px"></div>'; loadUpdates(); drawSchedule($('#sched')); }
-  else if(parts[0]==='settings'){ show('settings'); openSettings(); }
+  else if(parts[0]==='settings'){ show('settings'); openSettings(parts[1]); }
   else if(parts[0]==='tools'){ show('tools'); openTools(); }
-  else if(parts[0]==='store'){ show('store'); openStore(parts[1]); }
+  else if(parts[0]==='store'){ if(parts[1]){ location.replace('#/docker'); return; } show('store'); openStore(); }
+  else if(parts[0]==='docker'){ store.set('filter','docker'); location.replace('#/apps'); return; }
+  else if(parts[0]==='terminal'){ show('terminal'); openTerminal(); }
   else if(parts[0]==='files'){
     show('files'); browse($('#mainBrowser'), new URLSearchParams(query||'').get('p') || '/', true);
   } else if(parts[0]==='app' && parts.length>=3){
     const tab = parts[3] || 'overview';
     if(VIEW==='app' && CUR && CUR.kind===parts[1] && CUR.name===parts[2]) subTab(tab);
     else { show('app'); openApp(parts[1], parts[2], tab); }
-  } else { if(query==='failed') store.set('filter','failed'); show('apps'); loadApps().then(loadLive); loadStats(); loadWeather(); tick(); }
+  } else { if(query==='failed') store.set('filter','failed'); show('apps'); applyPrefs(); loadApps().then(loadLive); loadStats(); loadWeather(); tick(); drawDockerPanel(); }
 }
 function show(view){
   VIEW = view;
-  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', tools:'#vTools', store:'#vStore'};
+  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', tools:'#vTools', store:'#vStore', terminal:'#vTerm'};
   Object.entries(V).forEach(([k,sel]) => $(sel).hidden = k!==view);
   $('#nav').querySelectorAll('button[data-t]').forEach(b => b.classList.toggle('on', b.dataset.t===view));
-  $('#moreBtn').classList.toggle('on', ['updates','settings','tools'].includes(view));
+  $('#moreBtn').classList.toggle('on', ['updates','settings','tools','terminal'].includes(view));
   window.scrollTo(0, 0);
+  document.body.classList.toggle('termview', view==='terminal');
 }
 $('#nav').querySelectorAll('button[data-t]').forEach(b => b.onclick = () => { $('#nav').classList.remove('open'); go('#/'+b.dataset.t); });
 $('#moreBtn').onclick = e => { e.stopPropagation(); $('#nav').classList.toggle('open'); };
@@ -2937,13 +3187,14 @@ function dur(s){ const d=Math.floor(s/86400), h=Math.floor(s%86400/3600), m=Math
 async function loadStats(){
   try {
     const s = await call('api/stats');
-    $('#stats').innerHTML =
-      bar('CPU', s.cpu, s.cpu.toFixed(0)+'%', `${s.cores.length} cores`) +
-      bar('Memory', s.mem_used/s.mem_total*100, `${size(s.mem_used)} / ${size(s.mem_total)}`) +
-      bar('Disk', s.disk_used/s.disk_total*100, `${size(s.disk_used)} / ${size(s.disk_total)}`) +
-      (s.temps.length ? (() => { const t = s.temps.reduce((a,b) => b.c>a.c?b:a); const [,,l] = tempState(t);
-        return `<div class="stat link" onclick="go('#/monitor')"><div class="lbl">Temperature</div><div class="val">${t.c.toFixed(0)}°C</div><div class="sub">${l} · ${esc(t.chip)}</div></div>`; })() : '') +
-      `<div class="stat"><div class="lbl">Up for</div><div class="val">${dur(s.uptime)}</div><div class="sub">load ${s.load.map(x=>x.toFixed(2)).join(' · ')}</div></div>`;
+    const sh = P().show, cards = [];
+    if(sh.cpu) cards.push(bar('CPU', s.cpu, s.cpu.toFixed(0)+'%', `${s.cores.length} cores`));
+    if(sh.mem) cards.push(bar('Memory', s.mem_used/s.mem_total*100, `${size(s.mem_used)} / ${size(s.mem_total)}`));
+    if(sh.disk) cards.push(bar('Disk', s.disk_used/s.disk_total*100, `${size(s.disk_used)} / ${size(s.disk_total)}`));
+    if(sh.temp && s.temps.length){ const t = s.temps.reduce((a,b) => b.c>a.c?b:a); const [,,l] = tempState(t);
+      cards.push(`<div class="stat link" onclick="go('#/monitor')"><div class="lbl">Temperature</div><div class="val">${t.c.toFixed(0)}°C</div><div class="sub">${l} · ${esc(t.chip)}</div></div>`); }
+    if(sh.uptime) cards.push(`<div class="stat"><div class="lbl">Up for</div><div class="val">${dur(s.uptime)}</div><div class="sub">load ${s.load.map(x=>x.toFixed(2)).join(' · ')}</div></div>`);
+    $('#stats').innerHTML = cards.join(''); $('#stats').hidden = !cards.length;
   } catch(e){}
 }
 
@@ -2966,7 +3217,8 @@ async function loadApps(){
   catch(e){ toast(e.message, true); }
 }
 const FILTERS = [['all','All',()=>true],['fav','★ Favorites',isFav],['active','Running',a=>a.status==='active'],
-                 ['inactive','Stopped',a=>a.status!=='active'&&a.status!=='failed'],['failed','Failed',a=>a.status==='failed']];
+                 ['inactive','Stopped',a=>a.status!=='active'&&a.status!=='failed'],['failed','Failed',a=>a.status==='failed'],
+                 ['docker','🐳 Docker',a=>a.kind==='docker'],['hidden','🙈 Hidden',a=>isHidden(keyOf(a))]];
 function layout(){
   // the home screen as a list of keys: apps and folders, in the user's order
   const byKey = Object.fromEntries(APPS.map(a => [keyOf(a), a]));
@@ -2980,11 +3232,13 @@ function layout(){
   Object.keys(HOME.folders).forEach(id => { if(!seen.has('folder:'+id)){ out.push('folder:'+id); seen.add('folder:'+id); } });
   APPS.forEach(a => { const k = keyOf(a); if(!seen.has(k) && !inFolder.has(k)){ out.push(k); seen.add(k); } });
   HOME.order = out;
-  return {out, byKey};
+  const hid = new Set(P().hidden);      // apps you chose not to show (Settings → Apps shown)
+  const vis = out.filter(k => k.startsWith('folder:') ? HOME.folders[k.slice(7)].items.some(x => byKey[x] && !hid.has(x)) : !hid.has(k));
+  return {out:vis, byKey};
 }
 function tileHTML(k, byKey){
   if(k.startsWith('folder:')){
-    const f = HOME.folders[k.slice(7)], apps = f.items.map(x => byKey[x]).filter(Boolean);
+    const f = HOME.folders[k.slice(7)], apps = f.items.map(x => byKey[x]).filter(a => a && !isHidden(keyOf(a)));
     const bad = apps.some(a => a.status==='failed');
     return `<div class="app tile" data-k="${esc(k)}"><div class="icon folder">${apps.slice(0,4).map(a => iconHTML(a)).join('')}
       ${bad?'<div class="dot" style="background:#e74c3c"></div>':''}</div><span>${esc(f.name)}</span></div>`;
@@ -2995,18 +3249,19 @@ function tileHTML(k, byKey){
     <span>${esc(a.name)}</span></div>`;
 }
 function drawGrid(){
-  const cur = store.get('filter', 'all');
-  $('#filters').innerHTML = FILTERS.map(([k,l,f]) => { const n = APPS.filter(f).length;
-    if(k!=='all' && k!==cur && !n) return '';
+  const cur = P().show.search ? store.get('filter', 'all') : 'all';
+  const shown = (k, a) => k==='hidden' || !isHidden(keyOf(a));
+  $('#filters').innerHTML = FILTERS.map(([k,l,f]) => { const n = APPS.filter(a => f(a) && shown(k, a)).length;
+    if(k!=='all' && k!==cur && !n && !(k==='docker' && APPS.some(a => isDockerSvc(a)))) return '';
     return `<button class="chip ${k===cur?'on':''} ${k==='failed'&&n?'bad':''}" data-f="${k}">${l} <b>${n}</b></button>`; }).join('') +
     `<button class="chip ${EDIT?'on':''}" id="editBtn">${EDIT?'✓ Done':'✎ Arrange'}</button>`;
-  $('#filters').querySelectorAll('[data-f]').forEach(c => c.onclick = () => { store.set('filter', c.dataset.f); drawGrid(); });
+  $('#filters').querySelectorAll('[data-f]').forEach(c => c.onclick = () => { store.set('filter', c.dataset.f); drawGrid(); drawDockerPanel(); });
   $('#editBtn').onclick = () => setEdit(!EDIT);
   const q = $('#search').value.toLowerCase();
   const {out, byKey} = layout();
   const flat = q || cur!=='all';
   const fn = (FILTERS.find(f=>f[0]===cur) || FILTERS[0])[2];
-  const keys = flat ? APPS.filter(a => fn(a) && (a.name+' '+a.desc).toLowerCase().includes(q))
+  const keys = flat ? APPS.filter(a => fn(a) && (q || shown(cur, a)) && (a.name+' '+a.desc).toLowerCase().includes(q))
                           .sort((a,b) => isFav(b) - isFav(a)).map(keyOf) : out;
   const g = $('#grid');
   g.classList.toggle('editing', EDIT && !flat);
@@ -3019,6 +3274,10 @@ function drawGrid(){
     toast('Folder made. Drag apps onto it.'); saveHome(); drawGrid(); };
 }
 $('#search').oninput = drawGrid;
+function drawDockerPanel(){
+  const el = $('#dockerPanel'), on = P().show.search && store.get('filter','all')==='docker';
+  el.hidden = !on; if(on) drawStacks(el);
+}
 function setEdit(on){ EDIT = on; drawGrid(); const fo = $('#folderView'); if(fo) openFolder(fo.dataset.id); }
 function openTile(k){
   if(k.startsWith('folder:')) return openFolder(k.slice(7));
@@ -3034,7 +3293,7 @@ function openFolder(id){
           m.onclick = e => { if(e.target===m){ m.remove(); } }; }
   m.dataset.id = id;
   m.innerHTML = `<div class="fpanel"><input class="ftitle" value="${esc(f.name)}" ${EDIT?'':'readonly'}>
-    <div class="grid fgrid ${EDIT?'editing':''}">${f.items.filter(k => byKey[k]).map(k => tileHTML(k, byKey)).join('')}</div>
+    <div class="grid fgrid ${EDIT?'editing':''}">${f.items.filter(k => byKey[k] && !isHidden(k)).map(k => tileHTML(k, byKey)).join('')}</div>
     <div class="fbar">${EDIT ? '<span class="ms" style="color:#ddd">Drag to reorder · tap ⊖ to take an app out</span>' : ''}
       <button class="btn" data-ed>${EDIT?'✓ Done':'✎ Edit'}</button></div></div>`;
   const t = m.querySelector('.ftitle');
@@ -3136,7 +3395,7 @@ const WX = {0:['☀️','Clear'],1:['🌤️','Mostly clear'],2:['⛅','Partly c
   95:['⛈️','Thunderstorm'],96:['⛈️','Thunderstorm, hail'],99:['⛈️','Thunderstorm, hail']};
 function tick(){
   const n = new Date(), t = $('#time'); if(!t) return;
-  t.textContent = n.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
+  t.textContent = clockText(n);
   $('#date').textContent = n.toLocaleDateString([], {weekday:'long', month:'long', day:'numeric'});
 }
 setInterval(tick, 1000);
@@ -3166,8 +3425,9 @@ function score(q, text){
 function paletteItems(q){
   const items = [];
   const pages = [['🏠','Home / Apps','#/apps'],['📊','Monitor (Task Manager)','#/monitor'],['📁','Files','#/files'],
-    ['🛍️','App Store','#/store'],['🐳','My Docker apps','#/store/stacks'],['＋','New container','#/store/new'],['🧰','Tools','#/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
+    ['🛍️','App Store','#/store'],['🐳','Docker apps','#/docker'],['💻','Terminal','#/terminal'],['📋','Processes','#/monitor/processes'],['🧰','Tools','#/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
   pages.forEach(([i,l,h]) => items.push({icon:i, label:l, hint:'Page', run:() => go(h)}));
+  items.push({icon:'＋', label:'New container', hint:'Docker', run:() => newContainerDialog()});
   Object.entries(HOME.folders).forEach(([id,f]) => items.push({icon:'🗂️', label:f.name, hint:'Folder', run:() => { go('#/apps'); setTimeout(() => openFolder(id), 100); }}));
   APPS.forEach(a => {
     const k = keyOf(a), base = `#/app/${a.kind}/${enc(a.name)}`, url = (HOME.apps[k]||{}).url;
@@ -3229,6 +3489,7 @@ document.addEventListener('keydown', e => {
 
 /* ---------- app screen ---------- */
 let CUR = null, DETAIL = null;
+const isDockerSvc = a => a.kind==='service' && /^(docker|containerd)$/.test(a.name);
 async function openApp(kind, name, tab){
   const a = APPS.find(x => x.kind===kind && x.name===name) || {kind, name, desc:'', status:''};
   CUR = a;
@@ -3245,7 +3506,7 @@ async function openApp(kind, name, tab){
         <button class="btn red" data-act="stop">■ Stop</button>
       </div>
     </div>
-    <div class="subtabs"><button class="pill" data-s="overview">Overview</button><button class="pill" data-s="logs">Logs</button><button class="pill" data-s="actions">⚡ Actions</button><button class="pill" data-s="files">Files</button></div>
+    <div class="subtabs"><button class="pill" data-s="overview">Overview</button><button class="pill" data-s="logs">Logs</button><button class="pill" data-s="actions">⚡ Actions</button><button class="pill" data-s="files">Files</button>${isDockerSvc(a) ? '<button class="pill" data-s="containers">🐳 Containers</button>' : ''}</div>
     <div id="sub"></div>`;
   $('#back').onclick = () => go('#/apps');
   const star = () => { $('#star').textContent = isFav(a) ? '★' : '☆'; $('#star').classList.toggle('on', isFav(a)); };
@@ -3303,6 +3564,8 @@ function subTab(s){
     load(); live();
   } else if(s==='actions'){
     loadAppActions();
+  } else if(s==='containers'){
+    sub.innerHTML = '<div id="svcStacks"></div>'; drawStacks($('#svcStacks'));
   } else if(s==='files'){
     if(!DETAIL.paths.length){ sub.innerHTML = `<div class="card"><div class="empty">No config folders found for this app. Use the Files tab at the top to browse the whole server.</div></div>`; return; }
     sub.innerHTML = `<div class="chips">${DETAIL.paths.map((p,i)=>`<button class="chip" data-i="${i}">${p.dir?'📁':'📄'} ${esc(p.label)}</button>`).join('')}</div><div class="card" id="appBrowser"></div>`;
@@ -3519,9 +3782,8 @@ async function loadMonitor(){
   cards.push(`<div class="mcard"><div class="mh"><h3>Temperatures</h3></div>${s.temps.length ? `<table class="temps">${s.temps.map(t => { const [,c,l] = tempState(t);
     return `<tr><td>${esc(t.chip)} <span class="ms">${esc(t.label!==t.chip?t.label:'')}</span></td><td><b>${t.c.toFixed(0)}°C</b></td><td style="color:${c}">${l}</td></tr>`; }).join('')}</table>`
     : '<div class="ms" style="padding:8px 0">No temperature sensors found. On a physical machine, <code>sudo apt install lm-sensors && sudo sensors-detect</code> can enable more.</div>'}</div>`);
-  $('#monCards').innerHTML = cards.join('');
-  wireCharts($('#monCards'));
-  drawProcs(s);
+  if($('#monCards')){ $('#monCards').innerHTML = cards.join(''); wireCharts($('#monCards')); }
+  if($('#procs')) drawProcs(s); else LASTSYS = s;
 }
 function drawProcs(s){
   const q = ($('#pFind')?.value || '').toLowerCase();
@@ -3546,11 +3808,15 @@ function drawProcs(s){
   LASTSYS = s;
 }
 let LASTSYS = null;
-function openMonitor(){
-  $('#vMon').innerHTML = `<div id="monCards" class="mgrid"><div class="empty" style="color:#ccc">Loading…</div></div>
-    <div class="card" style="margin-top:18px"><div class="bar"><b style="flex:1">Processes <span class="ms" id="procCount"></span></b>
-      <input class="find" id="pFind" placeholder="Search processes…" style="max-width:260px"></div><div id="procs"></div></div>`;
-  $('#pFind').oninput = () => LASTSYS && drawProcs(LASTSYS);
+function openMonitor(tab){
+  tab = tab==='processes' ? 'processes' : 'performance';
+  $('#vMon').innerHTML = `<div class="subtabs"><button class="pill ${tab==='performance'?'on':''}" data-mt="performance">📈 Performance</button>
+      <button class="pill ${tab==='processes'?'on':''}" data-mt="processes">📋 Processes</button></div>` + (tab==='performance'
+    ? `<div id="monCards" class="mgrid"><div class="empty" style="color:#ccc">Loading…</div></div>`
+    : `<div class="card"><div class="bar"><b style="flex:1">Processes <span class="ms" id="procCount"></span></b>
+      <input class="find" id="pFind" placeholder="Search processes…" style="max-width:260px"></div><div id="procs"><div class="empty">Loading…</div></div></div>`);
+  $('#vMon').querySelectorAll('[data-mt]').forEach(b => b.onclick = () => go('#/monitor' + (b.dataset.mt==='processes' ? '/processes' : '')));
+  if($('#pFind')) $('#pFind').oninput = () => LASTSYS && drawProcs(LASTSYS);
   loadMonitor(); clearInterval(MONTIMER); MONTIMER = setInterval(() => { if(!document.hidden && VIEW==='monitor') loadMonitor(); }, 2000);
 }
 
@@ -3600,13 +3866,127 @@ function drawNotes(){
 $('#bell').onclick = e => { e.stopPropagation(); const p = $('#notes'); p.hidden = !p.hidden; if(!p.hidden){ drawNotes(); loadNotes(); } };
 document.addEventListener('click', e => { if(!e.target.closest('#notes')) $('#notes').hidden = true; });
 
-/* ---------- settings: wallpaper, colors, font ---------- */
+/* ---------- home screen preferences (what shows, clock style, hidden apps) ---------- */
+const PREF_DEFAULT = {show:{clock:true, date:true, weather:true, cpu:true, mem:true, disk:true, temp:true, uptime:true,
+                            live:true, search:true, names:true, dots:true},
+                      clock:{font:'light', size:'m', h24:false, secs:false}, hidden:[], isize:'m'};
+const CLOCK_FONTS = {light:['Light','system-ui,-apple-system,"Segoe UI",Roboto,sans-serif',200],
+  bold:['Bold','system-ui,-apple-system,"Segoe UI",Roboto,sans-serif',700],
+  rounded:['Rounded','ui-rounded,"SF Pro Rounded","Nunito","Varela Round","Arial Rounded MT Bold",system-ui,sans-serif',500],
+  serif:['Classic','ui-serif,"New York",Georgia,"Times New Roman",serif',400],
+  mono:['Digital','ui-monospace,"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace',300]};
+const CLOCK_SIZES = {s:'40px', m:'56px', l:'80px', xl:'112px'};
+function P(){ const p = HOME.prefs || {};
+  return {show:{...PREF_DEFAULT.show, ...(p.show||{})}, clock:{...PREF_DEFAULT.clock, ...(p.clock||{})},
+          hidden:Array.isArray(p.hidden) ? p.hidden : [], isize:p.isize || 'm'}; }
+const isHidden = k => P().hidden.includes(k);
+let PREFSAVE;
+function savePrefs(chg){
+  const p = P();
+  HOME.prefs = {...p, ...chg, show:{...p.show, ...(chg.show||{})}, clock:{...p.clock, ...(chg.clock||{})}};
+  applyPrefs();
+  clearTimeout(PREFSAVE);        // save shortly after the last change
+  PREFSAVE = setTimeout(async () => { try { await call('api/home', {prefs:HOME.prefs}); } catch(e){ toast(e.message, true); } }, 300);
+}
+function applyPrefs(){
+  const p = P(), s = p.show, [, ff, fw] = CLOCK_FONTS[p.clock.font] || CLOCK_FONTS.light;
+  document.documentElement.style.setProperty('--clk', CLOCK_SIZES[p.clock.size] || CLOCK_SIZES.m);
+  document.querySelectorAll('.clocktxt').forEach(t => { t.style.fontFamily = ff; t.style.fontWeight = fw; });
+  $('#time').hidden = !s.clock; $('#date').hidden = !s.date; $('#wx').hidden = !s.weather;
+  $('#vApps .hero').hidden = !s.clock && !s.date && !s.weather;
+  $('#vApps .tools').hidden = !s.search;
+  const g = $('#grid'); g.classList.toggle('nonames', !s.names); g.classList.toggle('nodots', !s.dots); g.dataset.isz = p.isize;
+  if(!s.live) $('#live').hidden = true;
+  tick();
+}
+function clockText(n){ const c = P().clock;
+  return n.toLocaleTimeString([], {hour:c.h24 ? '2-digit' : 'numeric', minute:'2-digit', second:c.secs ? '2-digit' : undefined, hour12:!c.h24}); }
+
+/* ---------- settings ---------- */
 const ACCENTS = ['#3b6ef5','#8854d0','#eb3b5a','#fd9644','#f7b731','#20bf6b','#0fb9b1','#2d3436'];
-async function openSettings(){
+const SET_TABS = [['home','🏠','Home screen'],['apps','📱','Apps shown'],['look','🎨','Look'],['weather','🌤️','Weather'],['terminal','💻','Terminal']];
+const tgl = (id, on, label, sub) => `<label class="trow"><span><b>${label}</b>${sub?`<span class="ms">${sub}</span>`:''}</span>
+  <input type="checkbox" class="tgl" id="${id}" ${on?'checked':''}></label>`;
+function seg(name, opts, cur){ return `<div class="segs" data-seg="${name}">${opts.map(([v,l,style]) =>
+  `<button class="sg ${v===cur?'on':''}" data-v="${v}" ${style?`style="${style}"`:''}>${l}</button>`).join('')}</div>`; }
+async function openSettings(tab){
+  tab = SET_TABS.some(t => t[0]===tab) ? tab : 'home';
+  $('#vSet').innerHTML = `<div class="subtabs">${SET_TABS.map(([k,i,l]) => `<button class="pill ${k===tab?'on':''}" data-set="${k}">${i} ${l}</button>`).join('')}</div>
+    <div id="setBody"><div class="empty" style="color:#ccc">Loading…</div></div>`;
+  $('#vSet').querySelectorAll('[data-set]').forEach(b => b.onclick = () => go('#/settings/' + b.dataset.set));
+  ({home:setHome, apps:setApps, look:setLook, weather:setWeather, terminal:setTerminal})[tab]($('#setBody'));
+}
+function setHome(el){
+  const p = P(), s = p.show;
+  el.innerHTML = `<div class="card settings">
+    <h3>Clock</h3>
+    <div class="clockprev"><div class="clocktxt" id="cprev"></div><div class="ms">${new Date().toLocaleDateString([], {weekday:'long', month:'long', day:'numeric'})}</div></div>
+    <div class="srow"><span class="sl">Style</span>${seg('font', Object.entries(CLOCK_FONTS).map(([k,[l,ff,fw]]) => [k, l, `font-family:${ff};font-weight:${fw}`]), p.clock.font)}</div>
+    <div class="srow"><span class="sl">Size</span>${seg('size', [['s','Small'],['m','Medium'],['l','Large'],['xl','Huge']], p.clock.size)}</div>
+    ${tgl('c_h24', p.clock.h24, '24-hour time', 'Show 17:30 instead of 5:30 PM')}
+    ${tgl('c_secs', p.clock.secs, 'Show seconds')}
+    <h3>Show on the home screen</h3>
+    ${tgl('s_clock', s.clock, 'Clock')}${tgl('s_date', s.date, 'Date')}${tgl('s_weather', s.weather, 'Weather')}
+    ${tgl('s_cpu', s.cpu, 'CPU usage')}${tgl('s_mem', s.mem, 'Memory')}${tgl('s_disk', s.disk, 'Disk space')}
+    ${tgl('s_temp', s.temp, 'Temperature')}${tgl('s_uptime', s.uptime, 'Up time', 'How long since the server last restarted')}
+    ${tgl('s_live', s.live, 'Live info', 'Pi-hole, AdGuard, Jellyfin and Plex stats')}
+    ${tgl('s_search', s.search, 'Search & filters', 'The search box and Running / Stopped / Docker buttons')}
+    <h3>App icons</h3>
+    <div class="srow"><span class="sl">Size</span>${seg('isize', [['s','Small'],['m','Medium'],['l','Large']], p.isize)}</div>
+    ${tgl('s_names', s.names, 'App names under icons')}${tgl('s_dots', s.dots, 'Status dots', 'Green = running, red = failed')}
+    <div class="srow" style="margin-top:18px"><button class="btn" id="resetLayout">Reset icon order & folders</button>
+      <span class="ms">Tip: drag icons to move them; drop one on another to make a folder. On a phone, press and hold.</span></div>
+  </div>`;
+  const prev = () => { const c = $('#cprev'); if(!c) return; c.textContent = clockText(new Date()); applyPrefs(); };
+  prev(); const iv = setInterval(() => $('#cprev') ? prev() : clearInterval(iv), 1000);
+  el.querySelectorAll('[data-seg]').forEach(sg => sg.querySelectorAll('.sg').forEach(b => b.onclick = () => {
+    sg.querySelectorAll('.sg').forEach(x => x.classList.toggle('on', x===b));
+    const k = sg.dataset.seg, v = b.dataset.v;
+    savePrefs(k==='isize' ? {isize:v} : {clock:{[k]:v}}); prev(); }));
+  $('#c_h24').onchange = e => { savePrefs({clock:{h24:e.target.checked}}); prev(); };
+  $('#c_secs').onchange = e => { savePrefs({clock:{secs:e.target.checked}}); prev(); };
+  Object.keys(PREF_DEFAULT.show).forEach(k => { const i = $('#s_'+k); if(i) i.onchange = () => { savePrefs({show:{[k]:i.checked}}); if(k==='search' && !i.checked) store.set('filter','all'); }; });
+  $('#resetLayout').onclick = async () => { if(!confirm('Put all icons back in A–Z order and remove folders?')) return;
+    HOME.order = []; HOME.folders = {}; await saveHome(); toast('Home screen reset'); };
+}
+async function setApps(el){
+  if(!APPS.length) await loadApps();
+  const draw = () => {
+    const q = ($('#appq')?.value || '').toLowerCase(), hid = new Set(P().hidden);
+    const list = APPS.filter(a => !q || (a.name+' '+a.desc).toLowerCase().includes(q));
+    $('#appList').innerHTML = list.map(a => `<label class="trow arow2">${iconHTML(a)}<span><b>${esc(a.name)}</b>
+        <span class="ms">${a.kind==='docker'?'Docker · ':''}${statusText(a.status)}${a.desc && a.kind!=='docker' ? ' · '+esc(a.desc) : ''}</span></span>
+        <input type="checkbox" class="tgl" data-k="${esc(keyOf(a))}" ${hid.has(keyOf(a))?'':'checked'}></label>`).join('') || '<div class="empty">No apps match.</div>';
+    $('#appList').querySelectorAll('[data-k]').forEach(i => i.onchange = () => {
+      const h = new Set(P().hidden); i.checked ? h.delete(i.dataset.k) : h.add(i.dataset.k); savePrefs({hidden:[...h]}); count(); });
+    count();
+  };
+  const count = () => { const n = APPS.filter(a => isHidden(keyOf(a))).length;
+    $('#appCount').textContent = `${APPS.length - n} of ${APPS.length} apps shown`; };
+  el.innerHTML = `<div class="card settings">
+    <h3>Apps on the home screen</h3>
+    <p class="ms">Turn off the ones you don't want to see. Hidden apps aren't stopped or removed: you can still find them with search,
+      Ctrl+K and the 🙈 Hidden button on the home screen.</p>
+    <div class="srow"><input class="find" id="appq" placeholder="Search apps…" style="max-width:260px">
+      <button class="btn sm" data-bulk="all">Show all</button><button class="btn sm" data-bulk="none">Hide all</button>
+      <button class="btn sm" data-bulk="services">Hide system services</button><button class="btn sm" data-bulk="stopped">Hide stopped</button>
+      <span class="ms" id="appCount"></span></div>
+    <div id="appList" style="margin-top:12px"></div></div>`;
+  $('#appq').oninput = draw;
+  el.querySelectorAll('[data-bulk]').forEach(b => b.onclick = () => {
+    const h = new Set(P().hidden), m = b.dataset.bulk;
+    APPS.forEach(a => { const k = keyOf(a);
+      if(m==='all') h.delete(k); else if(m==='none') h.add(k);
+      else if(m==='services' && a.kind==='service') h.add(k);
+      else if(m==='stopped' && a.status!=='active') h.add(k); });
+    savePrefs({hidden:[...h]}); draw(); });
+  draw();
+}
+async function setLook(el){
   let a; try { a = await call('api/appearance'); } catch(e){ return toast(e.message, true); }
   const L = a.look;
   const sw = (k, css) => `<button class="wp ${L.wallpaper===k?'on':''}" data-wp="${k}" style="background:${css}" title="${k}"></button>`;
-  $('#vSet').innerHTML = `<div class="card settings">
+  el.innerHTML = `<div class="card settings">
     <h3>Wallpaper</h3>
     <div class="wps">${Object.entries(a.wallpapers).map(([k,c]) => sw(k, c)).join('')}
       <label class="wp color ${L.wallpaper==='color'?'on':''}" title="Solid color" style="background:${L.color}"><input type="color" id="solid" value="${L.color}"></label>
@@ -3620,39 +4000,15 @@ async function openSettings(){
       <label class="dotsw custom" title="Pick any color" style="background:${ACCENTS.includes(L.accent)?'conic-gradient(red,yellow,lime,cyan,blue,magenta,red)':L.accent}"><input type="color" id="acc" value="${L.accent}"></label></div>
     <h3>Font</h3>
     <div class="srow">${Object.entries(a.fonts).map(([k,f]) => `<button class="fontsw ${L.font===k?'on':''}" data-font="${k}" style="font-family:${esc(f)}">Aa <span>${k[0].toUpperCase()+k.slice(1)}</span></button>`).join('')}</div>
-    <h3>App icons</h3>
+    <h3>Icon shape</h3>
     <div class="srow">${[['rounded','16px'],['circle','50%'],['square','6px']].map(([k,r]) => `<button class="iconsw ${L.icons===k?'on':''}" data-icons="${k}"><div style="border-radius:${r}"></div>${k[0].toUpperCase()+k.slice(1)}</button>`).join('')}</div>
-    <h3>Weather on the home screen</h3>
-    <div class="srow"><input class="find" id="wxq" placeholder="Type your town or city…" style="max-width:280px" value="${esc((HOME.weather||{}).name||'')}">
-      <button class="btn" id="wxs">Search</button>
-      <span class="seg"><button class="btn sm ${(HOME.weather||{}).unit!=='c'?'blue':''}" data-unit="f">°F</button><button class="btn sm ${(HOME.weather||{}).unit==='c'?'blue':''}" data-unit="c">°C</button></span>
-      ${HOME.weather && HOME.weather.name ? '<button class="btn sm" id="wxoff">Remove</button>' : ''}</div>
-    <div class="srow" id="wxres"></div>
-    <h3>Home screen</h3>
-    <div class="srow"><button class="btn" id="resetLayout">Reset icon order & folders</button>
-      <span class="ms">Tip: drag icons to move them; drop one on another to make a folder. On a phone, press and hold.</span></div>
     <div class="srow" style="margin-top:22px"><button class="btn" id="resetLook">Reset look to default</button></div>
   </div>`;
-  const W = HOME.weather || {};
-  const setWx = async w => { try { HOME = await call('api/home', {weather:w}); toast(w.name ? 'Weather set to '+w.name : 'Weather removed'); openSettings(); } catch(e){ toast(e.message, true); } };
-  const searchWx = async () => {
-    const q = $('#wxq').value.trim(); if(!q) return;
-    $('#wxres').innerHTML = '<span class="ms">Searching…</span>';
-    try { const r = await call('api/geocode?q='+enc(q));
-      $('#wxres').innerHTML = r.results.length ? r.results.map((x,i) => `<button class="btn" data-i="${i}">📍 ${esc(x.name)}</button>`).join('') : '<span class="ms">No places found</span>';
-      $('#wxres').querySelectorAll('[data-i]').forEach(b => b.onclick = () => setWx({...r.results[b.dataset.i], unit: W.unit || 'f'}));
-    } catch(e){ $('#wxres').innerHTML = `<span class="ms">${esc(e.message)}</span>`; }
-  };
-  $('#wxs').onclick = searchWx; $('#wxq').onkeydown = e => { if(e.key==='Enter') searchWx(); };
-  $('#vSet').querySelectorAll('[data-unit]').forEach(b => b.onclick = () => W.name ? setWx({...W, unit:b.dataset.unit}) : toast('Pick your town first'));
-  if($('#wxoff')) $('#wxoff').onclick = () => setWx({});
-  $('#resetLayout').onclick = async () => { if(!confirm('Put all icons back in A–Z order and remove folders?')) return;
-    HOME.order = []; HOME.folders = {}; await saveHome(); toast('Home screen reset'); };
   const save = async (chg, quiet) => {
-    try { const r = await call('api/appearance', chg); $('#theme').textContent = r.css; if(!quiet) openSettings(); }
+    try { const r = await call('api/appearance', chg); $('#theme').textContent = r.css; if(!quiet) setLook(el); }
     catch(e){ toast(e.message, true); }
   };
-  $('#vSet').querySelectorAll('[data-wp]').forEach(b => b.onclick = () => save({wallpaper:b.dataset.wp}));
+  el.querySelectorAll('[data-wp]').forEach(b => b.onclick = () => save({wallpaper:b.dataset.wp}));
   $('#solid').oninput = e => { e.target.parentElement.style.background = e.target.value; save({wallpaper:'color', color:e.target.value}, true); };
   $('#solid').onchange = e => save({wallpaper:'color', color:e.target.value});
   $('#pic').onclick = () => L.image ? save({wallpaper:'image'}) : $('#picFile').click();
@@ -3663,15 +4019,69 @@ async function openSettings(){
     const r = await fetch('api/wallpaper', {method:'POST', headers:{'X-Token':TOKEN}, body:f});
     const j = await r.json().catch(()=>({}));
     if(!r.ok) return toast(j.error || 'Upload failed', true);
-    $('#theme').textContent = (await call('api/appearance', {})).css; toast('Wallpaper set ✓'); openSettings();
+    $('#theme').textContent = (await call('api/appearance', {})).css; toast('Wallpaper set ✓'); setLook(el);
   };
   $('#dim').oninput = e => { $('#dimV').textContent = e.target.value+'%'; save({dim:+e.target.value}, true); };
-  $('#vSet').querySelectorAll('[data-ac]').forEach(b => b.onclick = () => save({accent:b.dataset.ac}));
+  el.querySelectorAll('[data-ac]').forEach(b => b.onclick = () => save({accent:b.dataset.ac}));
   $('#acc').onchange = e => save({accent:e.target.value});
-  $('#vSet').querySelectorAll('[data-font]').forEach(b => b.onclick = () => save({font:b.dataset.font}));
-  $('#vSet').querySelectorAll('[data-icons]').forEach(b => b.onclick = () => save({icons:b.dataset.icons}));
+  el.querySelectorAll('[data-font]').forEach(b => b.onclick = () => save({font:b.dataset.font}));
+  el.querySelectorAll('[data-icons]').forEach(b => b.onclick = () => save({icons:b.dataset.icons}));
   $('#resetLook').onclick = () => confirm('Go back to the default look? (Your uploaded picture is kept.)') &&
     save({wallpaper:'night', accent:'#3b6ef5', font:'system', icons:'rounded', dim:35, color:'#1e2a4a'});
+}
+function setWeather(el){
+  const W = HOME.weather || {};
+  el.innerHTML = `<div class="card settings">
+    <h3>Weather on the home screen</h3>
+    <p class="ms">${W.name ? `Showing the weather for <b>${esc(W.name)}</b>.` : 'Type your town to show its weather next to the clock.'}</p>
+    <div class="srow"><input class="find" id="wxq" placeholder="Type your town or city…" style="max-width:280px" value="${esc(W.name||'')}">
+      <button class="btn" id="wxs">Search</button></div>
+    <div class="srow" id="wxres"></div>
+    <div class="srow"><span class="sl">Units</span>${seg('unit', [['f','°F'],['c','°C']], W.unit==='c' ? 'c' : 'f')}
+      ${W.name ? '<button class="btn sm" id="wxoff">Remove weather</button>' : ''}</div></div>`;
+  const setWx = async w => { try { HOME = await call('api/home', {weather:w}); toast(w.name ? 'Weather set to '+w.name : 'Weather removed'); setWeather(el); } catch(e){ toast(e.message, true); } };
+  const searchWx = async () => {
+    const q = $('#wxq').value.trim(); if(!q) return;
+    $('#wxres').innerHTML = '<span class="ms">Searching…</span>';
+    try { const r = await call('api/geocode?q='+enc(q));
+      $('#wxres').innerHTML = r.results.length ? r.results.map((x,i) => `<button class="btn" data-i="${i}">📍 ${esc(x.name)}</button>`).join('') : '<span class="ms">No places found</span>';
+      $('#wxres').querySelectorAll('[data-i]').forEach(b => b.onclick = () => setWx({...r.results[b.dataset.i], unit: W.unit || 'f'}));
+    } catch(e){ $('#wxres').innerHTML = `<span class="ms">${esc(e.message)}</span>`; }
+  };
+  $('#wxs').onclick = searchWx; $('#wxq').onkeydown = e => { if(e.key==='Enter') searchWx(); };
+  el.querySelectorAll('[data-seg=unit] .sg').forEach(b => b.onclick = () => W.name ? setWx({...W, unit:b.dataset.v}) : toast('Pick your town first'));
+  if($('#wxoff')) $('#wxoff').onclick = () => setWx({});
+}
+async function setTerminal(el){
+  let t; try { t = await call('api/terminal'); } catch(e){ return toast(e.message, true); }
+  el.innerHTML = `<div class="card settings">
+    <h3>💻 Terminal</h3>
+    <p>A real command line in the dashboard (Tools → Terminal), like connecting with SSH. It's off until you turn it on.</p>
+    <div class="trow"><span><b>Terminal</b><span class="ms">${t.enabled ? `On · logs in as <b>${esc(t.user)}</b>${t.open ? ` · ${t.open} open now` : ''}` : 'Off'}</span></span>
+      <span class="status" style="background:${t.enabled?'#2ecc71':'#95a5a6'};color:#fff">${t.enabled?'on':'off'}</span></div>
+    ${t.login ? `
+    ${t.enabled ? '' : `<div class="srow"><span class="sl">Log in as</span><select id="tuser" class="find" style="max-width:200px">${t.users.map(u => `<option ${u===t.user?'selected':''}>${esc(u)}</option>`).join('')}</select>
+      <span class="ms" id="rootWarn"></span></div>`}
+    <div class="srow"><input type="password" class="find" id="tpw" placeholder="Your dashboard password" style="max-width:240px" autocomplete="current-password">
+      <button class="btn ${t.enabled?'red':'blue'}" id="tgo">${t.enabled ? 'Turn off' : 'Turn on'}</button></div>
+    <ul class="ms tips">
+      <li>Your normal account is safest: <code>sudo</code> then asks for your password, just like over SSH.</li>
+      <li>Logging out of the dashboard closes any open terminals. Turning it off closes them too.</li>
+      <li>Away from home, use it through Tailscale: the connection is then encrypted.</li></ul>`
+    : '<div class="banner warn">Set up a dashboard login first: <code>sudo python3 app.py --setup</code></div>'}
+    ${t.enabled ? '<div class="srow"><a class="btn blue" href="#/terminal">Open the terminal ›</a></div>' : ''}</div>`;
+  const u = $('#tuser'), w = () => { if(u) $('#rootWarn').textContent = u.value==='root' ? '⚠ root can change anything without asking. Your own account is safer.' : ''; };
+  if(u){ u.onchange = w; w(); }
+  if(!$('#tgo')) return;
+  const go_ = async () => {
+    try { await call('api/terminal', {on:!t.enabled, password:$('#tpw').value, user:u ? u.value : undefined});
+      toast(t.enabled ? 'Terminal turned off' : 'Terminal turned on ✓');
+      if(t.enabled && TSOCK){ const s = TSOCK; TSOCK = null; s.close(); }
+      if(t.enabled){ TERMX && TERMX.dispose(); TERMX = null; }
+      setTerminal(el); }
+    catch(e){ toast(e.message, true); }
+  };
+  $('#tgo').onclick = go_; $('#tpw').onkeydown = e => { if(e.key==='Enter') go_(); };
 }
 
 
@@ -3725,22 +4135,16 @@ async function loadAppActions(){
 async function openTools(){
   $('#vTools').innerHTML = '<div class="empty" style="color:#ccc">Loading…</div>';
   try { const r = await call('api/tools');
-        $('#vTools').innerHTML = (r.root ? '' : '<div class="banner warn">The dashboard isn\'t running with sudo, so many of these will say "permission denied".</div>') + '<div id="tsCard"></div><div class="actions"></div>';
+        $('#vTools').innerHTML = (r.root ? '' : '<div class="banner warn">The dashboard isn\'t running with sudo, so many of these will say "permission denied".</div>') + '<a class="termcard" href="#/terminal"><span class="ti">💻</span><span><b>Terminal</b><span class="ms">A real command line, like SSH</span></span><span class="tgo">›</span></a><div id="tsCard"></div><div class="actions"></div>';
         drawTailscale($('#tsCard'));
         drawActions($('#vTools .actions'), r.actions, {tool:true}); }
   catch(e){ toast(e.message, true); }
 }
 
-/* ---------- app store & docker apps ---------- */
+/* ---------- app store ---------- */
 let STORE = null;
-async function openStore(tab){
-  tab = tab || 'store';
-  $('#vStore').innerHTML = `<div class="subtabs">
-      <button class="pill" data-st="store">🛍️ App Store</button><button class="pill" data-st="stacks">🐳 My Docker apps</button>
-      <button class="pill" data-st="new">＋ New container</button></div><div id="stBody"><div class="empty" style="color:#ccc">Loading…</div></div>`;
-  $('#vStore').querySelectorAll('[data-st]').forEach(b => { b.classList.toggle('on', b.dataset.st===tab); b.onclick = () => go('#/store/'+b.dataset.st); });
-  if(tab==='stacks') return drawStacks();
-  if(tab==='new') return drawNewContainer();
+async function openStore(){
+  $('#vStore').innerHTML = `<div id="stBody"><div class="empty" style="color:#ccc">Loading…</div></div>`;
   try { STORE = await call('api/store'); } catch(e){ return toast(e.message, true); }
   drawStore();
 }
@@ -3760,7 +4164,8 @@ function drawStore(){
   const cat = store.get('storecat', 'All');
   $('#stBody').innerHTML = dockerBanner(STORE) + `
     <div class="tools"><input class="search" id="stSearch" placeholder="Search ${STORE.apps.length} apps…"><div class="chips">${cats.map(c =>
-      `<button class="chip ${c===cat?'on':''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div></div><div class="sgrid" id="sgrid"></div>`;
+      `<button class="chip ${c===cat?'on':''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div>
+      <a class="chip" href="#/docker" style="margin-left:auto;text-decoration:none">🐳 Manage installed apps ›</a></div><div class="sgrid" id="sgrid"></div>`;
   wireDockerBanner();
   const draw = () => {
     const q = $('#stSearch').value.toLowerCase(), c = store.get('storecat', 'All');
@@ -3774,7 +4179,7 @@ function drawStore(){
   };
   $('#stSearch').oninput = draw;
   $('#stBody').querySelectorAll('[data-cat]').forEach(b => b.onclick = () => { store.set('storecat', b.dataset.cat); drawStore(); });
-  draw(); $('#stSearch').focus({preventScroll:true});
+  draw(); if(innerWidth > 700) $('#stSearch').focus({preventScroll:true});
 }
 function installDialog(a){
   const m = document.createElement('div'); m.className = 'modal';
@@ -3812,28 +4217,39 @@ function installDialog(a){
     if(r.warnings.length && !confirm('There are warnings:\n\n' + r.warnings.join('\n') + '\n\nInstall anyway?')) return;
     try { const j = await call('api/store/install', {id:a.id, values:values(), compose: edited ? ta.value : ''});
       close(); await loadHome();
-      showJob(j.job, 'Installing ' + a.name, ok => { if(ok){ toast(a.name + ' installed ✓ It\'s on your home screen.'); } if(VIEW==='store') openStore('store'); });
+      showJob(j.job, 'Installing ' + a.name, ok => { if(ok){ toast(a.name + ' installed ✓ It\'s on your home screen.'); } if(VIEW==='store') openStore(); loadApps(); });
     } catch(e){ toast(e.message, true); }
   };
   preview();
 }
-async function drawStacks(){
-  let r; try { r = await call('api/stacks'); } catch(e){ return toast(e.message, true); }
-  if(VIEW!=='store') return;
-  $('#stBody').innerHTML = dockerBanner({root:true, docker:r.docker, compose:r.compose}) + (r.stacks.length ? `<div class="card">${r.stacks.map(s => `
+
+/* ---------- docker apps: shown on the home screen (🐳 Docker) and on the Docker service's screen ---------- */
+let STACKS_EL = null;
+const refreshStacks = () => { if(STACKS_EL && STACKS_EL.isConnected && !STACKS_EL.hidden) drawStacks(STACKS_EL); };
+async function drawStacks(el){
+  STACKS_EL = el;
+  let r; try { r = await call('api/stacks'); } catch(e){ el.innerHTML = `<div class="card"><div class="empty">${esc(e.message)}</div></div>`; return; }
+  el.innerHTML = dockerBanner({root:true, docker:r.docker, compose:r.compose}) + `<div class="card">
+    <div class="bar"><b style="flex:1">🐳 Docker apps <span class="ms">${r.stacks.length} app${r.stacks.length!==1?'s':''}</span></b>
+      <button class="btn" id="dkNew">＋ New container</button><a class="btn" href="#/store">🛍️ App Store</a>
+      ${r.stacks.some(s => s.editable) ? '<button class="btn blue" id="dkAll">⬆ Update all</button>' : ''}</div>
+    ${r.stacks.length ? r.stacks.map(s => `
     <div class="stk"><div class="sn"><b>${esc(s.name)}</b> <span class="status" style="background:${s.running?'#2ecc71':s.containers.length?'#95a5a6':'#c7ccd8'}">
       ${s.containers.length ? `${s.running}/${s.containers.length} running` : 'not deployed'}</span>
       <div class="ms">${esc(s.file || 'compose file not found')}${s.containers.length ? ' · ' + s.containers.map(c => esc(c.name)).join(', ') : ''}</div></div>
       <div class="sa">${s.editable ? `<button class="btn" data-e="${esc(s.name)}">✎ Edit</button>
         <button class="btn blue" data-a="update" data-n="${esc(s.name)}" title="Download newest images and restart">⬆ Update</button>
-        ${s.running ? `<button class="btn orange" data-a="restart" data-n="${esc(s.name)}">↻</button><button class="btn red" data-a="stop" data-n="${esc(s.name)}">■</button>`
+        ${s.running ? `<button class="btn orange" data-a="restart" data-n="${esc(s.name)}" title="Restart">↻</button><button class="btn red" data-a="stop" data-n="${esc(s.name)}" title="Stop">■</button>`
                     : `<button class="btn green" data-a="start" data-n="${esc(s.name)}">▶ Start</button>`}
-        <button class="btn" data-a="remove" data-n="${esc(s.name)}" data-ours="${s.ours?1:''}">🗑</button>` : ''}</div></div>`).join('')}</div>`
-    : `<div class="card"><div class="empty">No Docker apps yet. Get one from the App Store, or make one with “New container”.</div></div>`) +
-    `<div class="ms" style="color:#ccd;margin-top:10px">Apps from the App Store live in ${esc(r.dir)}/&lt;name&gt;/compose.yaml. Edits keep a backup of the old file.</div>`;
+        <button class="btn" data-a="remove" data-n="${esc(s.name)}" data-ours="${s.ours?1:''}" title="Remove">🗑</button>` : ''}</div></div>`).join('')
+    : `<div class="empty">No Docker apps yet. Get one from the App Store, or make one with “New container”.</div>`}</div>
+    <div class="ms" style="color:#ccd;margin-top:8px">Apps from the App Store live in ${esc(r.dir)}/&lt;name&gt;/compose.yaml. Edits keep a backup of the old file.</div>`;
   wireDockerBanner();
-  $('#stBody').querySelectorAll('[data-e]').forEach(b => b.onclick = () => editStack(b.dataset.e));
-  $('#stBody').querySelectorAll('[data-a]').forEach(b => b.onclick = async () => {
+  $('#dkNew').onclick = newContainerDialog;
+  if($('#dkAll')) $('#dkAll').onclick = async () => { if(!confirm('Update every Docker app now?')) return;
+    try { const j = await call('api/run', {tool:true, id:'dockerupdateall'}); showJob(j.job, 'Update all Docker apps', refreshStacks); } catch(e){ toast(e.message, true); } };
+  el.querySelectorAll('[data-e]').forEach(b => b.onclick = () => editStack(b.dataset.e));
+  el.querySelectorAll('[data-a]').forEach(b => b.onclick = async () => {
     const n = b.dataset.n, a = b.dataset.a;
     if(a==='stop' && !confirm(`Stop ${n}?`)) return;
     if(a==='remove'){
@@ -3842,11 +4258,11 @@ async function drawStacks(){
         showJob(j.job, 'Remove ' + n, async ok => {
           if(ok && b.dataset.ours && confirm(`Also move the folder /srv/apps/${n} (its settings and data) to the Trash?`)){
             try { await call('api/stack/trash', {name:n}); toast('Moved to Trash'); } catch(e){ toast(e.message, true); } }
-          if(VIEW==='store') drawStacks(); });
+          refreshStacks(); });
       } catch(e){ toast(e.message, true); }
       return;
     }
-    try { const j = await call('api/stack/run', {name:n, action:a}); showJob(j.job, `${a[0].toUpperCase()+a.slice(1)} ${n}`, () => VIEW==='store' && drawStacks()); }
+    try { const j = await call('api/stack/run', {name:n, action:a}); showJob(j.job, `${a[0].toUpperCase()+a.slice(1)} ${n}`, refreshStacks); }
     catch(e){ toast(e.message, true); }
   });
 }
@@ -3859,12 +4275,11 @@ async function editStack(name, text, isNew){
     <textarea spellcheck="false"></textarea>
     <div class="bar ms">Deploy checks the file, then runs docker compose up -d. Containers restart only if something changed.</div></div>`;
   const ta = m.querySelector('textarea'); ta.value = f.text; let original = isNew ? '' : f.text, created = !isNew;
-  const close = () => { if(ta.value!==original && !confirm('Close without saving your changes?')) return; m.remove();
-    if(VIEW==='store'){ if(isNew && created) go('#/store/stacks'); else if(location.hash.includes('stacks')) drawStacks(); } };
+  const close = () => { if(ta.value!==original && !confirm('Close without saving your changes?')) return; m.remove(); refreshStacks(); };
   const save = async deploy => {
     try { const r = await call('api/stack/save', {name, text:ta.value, create:!created, deploy});
       created = true; original = ta.value; toast(deploy ? 'Saved, deploying…' : 'Saved ✓');
-      if(r.job) showJob(r.job, 'Deploy ' + name, () => VIEW==='store' && location.hash.includes('stacks') && drawStacks());
+      if(r.job) showJob(r.job, 'Deploy ' + name, () => { refreshStacks(); loadApps(); });
     } catch(e){ toast(e.message, true); }
   };
   m.querySelector('[data-save]').onclick = () => save(false); m.querySelector('[data-deploy]').onclick = () => save(true);
@@ -3875,9 +4290,10 @@ async function editStack(name, text, isNew){
   };
   document.body.appendChild(m); ta.focus();
 }
-function drawNewContainer(){
-  $('#stBody').innerHTML = `<div class="card form"><div class="fbody">
-    <p class="ms">Make a Docker app from any image on Docker Hub or GitHub. You'll see the compose file before anything runs.</p>
+function newContainerDialog(){
+  const m = document.createElement('div'); m.className = 'modal';
+  m.innerHTML = `<div class="card form"><div class="bar"><b style="flex:1">＋ New container</b><button class="btn" data-close>Close</button></div><div class="fbody">
+    <p class="ms" style="margin:0">Make a Docker app from any image on Docker Hub or GitHub. You'll see the compose file before anything runs.</p>
     <label class="fld"><span>Name</span><input id="nc_name" placeholder="myapp"></label>
     <label class="fld"><span>Image</span><input id="nc_image" placeholder="nginx:latest"></label>
     <label class="fld"><span>Ports <i class="ms">one per line, server:container</i></span><textarea id="nc_ports" rows="2" placeholder="8080:80"></textarea></label>
@@ -3885,16 +4301,19 @@ function drawNewContainer(){
     <label class="fld"><span>Settings <i class="ms">one per line, NAME=value</i></span><textarea id="nc_env" rows="2" placeholder="TZ=America/New_York"></textarea></label>
     <label class="fld"><span>Restart</span><select id="nc_restart"><option value="unless-stopped">Unless I stop it (recommended)</option>
       <option value="always">Always</option><option value="on-failure">Only if it crashes</option><option value="no">Never</option></select></label>
-    </div><div class="bar"><span style="flex:1"></span><button class="btn blue" id="nc_go">Next: review the compose file ›</button></div></div>
-    <p class="ms" style="color:#ccd">Already have a compose file? <a href="#" id="nc_paste" style="color:#fff">Paste it instead</a>.</p>`;
-  const v = id => $('#nc_'+id).value;
-  $('#nc_go').onclick = async () => {
-    try { const r = await call('api/stack/new', {name:v('name').trim().toLowerCase(), image:v('image').trim(), ports:v('ports'),
-                                                 volumes:v('volumes'), env:v('env'), restart:v('restart')});
-          editStack(v('name').trim().toLowerCase(), r.compose, true); }
+    <p class="ms" style="margin:0">Already have a compose file? <a href="#" id="nc_paste">Paste it instead</a>.</p>
+    </div><div class="bar"><span style="flex:1"></span><button class="btn blue" id="nc_go">Next: review the compose file ›</button></div></div>`;
+  document.body.appendChild(m);
+  m.querySelector('[data-close]').onclick = () => m.remove(); m.onclick = e => { if(e.target===m) m.remove(); };
+  const v = id => m.querySelector('#nc_'+id).value, nm = () => v('name').trim().toLowerCase();
+  m.querySelector('#nc_go').onclick = async () => {
+    try { const r = await call('api/stack/new', {name:nm(), image:v('image').trim(), ports:v('ports'), volumes:v('volumes'), env:v('env'), restart:v('restart')});
+          m.remove(); editStack(nm(), r.compose, true); }
     catch(e){ toast(e.message, true); }
   };
-  $('#nc_paste').onclick = e => { e.preventDefault(); const n = prompt('Name for the new app (lowercase letters, numbers, dashes):'); if(n) editStack(n.trim().toLowerCase(), 'services:\n  ' + n.trim().toLowerCase() + ':\n    image: \n', true); };
+  m.querySelector('#nc_paste').onclick = e => { e.preventDefault(); const n = nm() || (prompt('Name for the new app (lowercase letters, numbers, dashes):')||'').trim().toLowerCase();
+    if(n){ m.remove(); editStack(n, 'services:\n  ' + n + ':\n    image: \n', true); } };
+  m.querySelector('#nc_name').focus();
 }
 
 /* ---------- live info from apps (Pi-hole, AdGuard, Jellyfin, Plex) ---------- */
@@ -3907,7 +4326,7 @@ async function loadLive(){
       <div class="lbl"><img class="li" src="icon?name=${LIVE_ICON[w.type]}" alt="" onerror="this.remove()"> ${esc(w.label)} <span class="ms" style="color:#ccd">· ${esc(k.split(':')[1])}</span></div>
       ${w.error ? `<div class="sub">⚠ ${esc(w.error)}</div>` : `<div class="lrows">${w.rows.map(([l,v]) => `<div><div class="val">${esc(v)}</div><div class="sub">${esc(l)}</div></div>`).join('')}</div>`}
     </div>`).join('');
-  el.hidden = !Object.keys(LIVE).length;
+  el.hidden = !Object.keys(LIVE).length || !P().show.live;
   el.querySelectorAll('[data-k]').forEach(c => c.onclick = () => { const [kind, ...n] = c.dataset.k.split(':'); go(`#/app/${kind}/${enc(n.join(':'))}`); });
   document.querySelectorAll('#grid .tile[data-k]').forEach(t => { const w = LIVE[t.dataset.k];
     t.querySelector('.lbadge')?.remove();
@@ -3997,6 +4416,75 @@ async function drawTailscale(el){
       ${(t.ips||[]).filter(i => !i.includes(':')).map(i => `<div class="addr"><a href="http://${esc(i)}:${t.port}" target="_blank" rel="noopener">http://${esc(i)}:${t.port}</a></div>`).join('')}
       ${t.https ? '' : '<div class="ms">Tip: use “Turn on HTTPS” below to get a secure address, so you can add the dashboard to your phone\'s home screen as an app.</div>'}`
       : '<div>Tailscale is installed but not connected. Run <code>sudo tailscale up</code> once on the server.</div>'}</div></div>`;
+}
+
+/* ---------- terminal: a real shell (xterm.js over a WebSocket) ---------- */
+let TERMX = null, TSOCK = null, CTRL = false;
+function loadAsset(src, css){
+  return new Promise((ok, bad) => {
+    if(document.querySelector(`[data-asset="${src}"]`)) return ok();
+    const el = document.createElement(css ? 'link' : 'script');
+    el.dataset.asset = src;
+    if(css){ el.rel = 'stylesheet'; el.href = src; } else el.src = src;
+    el.onload = ok; el.onerror = () => bad(new Error('Couldn\'t load the terminal program. Is the server online?'));
+    document.head.appendChild(el);
+  });
+}
+async function openTerminal(){
+  if(TERMX){ requestAnimationFrame(fitTerm); TERMX.focus(); return; }   // keep the same shell while you move around
+  let t; try { t = await call('api/terminal'); } catch(e){ return toast(e.message, true); }
+  if(!t.enabled){
+    $('#vTerm').innerHTML = `<div class="card form"><div class="fbody">
+      <h3 style="margin:0">💻 Terminal</h3>
+      <p>A real command line for your server, right here, like connecting with SSH. It's turned off until you switch it on.</p>
+      <a class="btn blue" href="#/settings/terminal" style="align-self:flex-start">Turn it on in Settings</a></div></div>`;
+    return;
+  }
+  $('#vTerm').innerHTML = `<div class="termwrap">
+      <div class="tbar"><span class="tst" id="tst">Connecting…</span><span style="flex:1"></span>
+        <span class="ms" style="color:#aab">${esc(t.user)}@${esc($('#host').textContent)}</span>
+        <button class="btn sm" id="tSmaller" title="Smaller text">A−</button><button class="btn sm" id="tBigger" title="Bigger text">A+</button>
+        <button class="btn sm" id="tNew" title="Open another terminal in a new tab">＋<span class="tl"> New</span></button>
+        <button class="btn sm" id="tRe" title="Start a fresh shell">↻<span class="tl"> Restart</span></button></div>
+      <div id="term"></div>
+      <div class="tkeys">${[['Esc','\x1b'],['Tab','\t'],['Ctrl','ctrl'],['↑','\x1b[A'],['↓','\x1b[B'],['←','\x1b[D'],['→','\x1b[C'],['|','|'],['/','/'],['-','-'],['~','~'],['Ctrl+C','\x03']]
+        .map(([l,k]) => `<button class="tk" data-k="${esc(k)}">${l}</button>`).join('')}</div></div>`;
+  try { await loadAsset('vendor/xterm.css', true); await loadAsset('vendor/xterm.js'); await loadAsset('vendor/addon-fit.js'); }
+  catch(e){ $('#tst').textContent = e.message; return; }
+  TERMX = new Terminal({cursorBlink:true, fontSize:store.get('tfont', innerWidth < 700 ? 12 : 14), scrollback:5000,
+    fontFamily:'ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace',
+    theme:{background:'#14161f', foreground:'#d6deeb', cursor:'#ffcc00', selectionBackground:'#3b4a6b'}});
+  TERMX.fit = new FitAddon.FitAddon(); TERMX.loadAddon(TERMX.fit);
+  TERMX.open($('#term')); fitTerm();
+  TERMX.onData(d => {
+    if(CTRL && d.length===1){ const c = d.toUpperCase().charCodeAt(0); if(c >= 64 && c <= 95) d = String.fromCharCode(c - 64); setCtrl(false); }
+    tsend({i:d});
+  });
+  TERMX.onResize(({cols, rows}) => tsend({r:[cols, rows]}));
+  new ResizeObserver(() => fitTerm()).observe($('#term'));
+  $('#vTerm').querySelectorAll('.tk').forEach(b => {
+    b.onmousedown = e => e.preventDefault();       // keep the phone keyboard open
+    b.onclick = () => { const k = b.dataset.k; if(k==='ctrl') setCtrl(!CTRL); else { tsend({i:k}); } TERMX.focus(); };
+  });
+  const font = n => { TERMX.options.fontSize = Math.max(8, Math.min(28, TERMX.options.fontSize + n)); store.set('tfont', TERMX.options.fontSize); fitTerm(); };
+  $('#tSmaller').onclick = () => font(-1); $('#tBigger').onclick = () => font(1);
+  $('#tNew').onclick = () => window.open(location.pathname + '#/terminal', '_blank');
+  $('#tRe').onclick = () => { if(confirm('Close this shell and start a fresh one?')){ const o = TSOCK; TSOCK = null; o && o.close(); TERMX.reset(); connectTerm(); } };
+  connectTerm();
+}
+function setCtrl(on){ CTRL = on; $('#vTerm').querySelector('.tk[data-k="ctrl"]')?.classList.toggle('on', on); }
+function fitTerm(){ if(TERMX && VIEW==='terminal' && $('#term').offsetWidth){ try { TERMX.fit.fit(); } catch(e){} } }
+function tsend(m){ if(TSOCK && TSOCK.readyState===1) TSOCK.send(JSON.stringify(m)); }
+function connectTerm(){
+  const st = $('#tst');
+  const url = `${location.protocol==='https:'?'wss':'ws'}://${location.host}${location.pathname.replace(/[^/]*$/, '')}api/term/ws?token=${enc(TOKEN)}&cols=${TERMX.cols}&rows=${TERMX.rows}`;
+  const ws = TSOCK = new WebSocket(url); ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { st.textContent = '● Connected'; st.className = 'tst ok'; TERMX.focus(); };
+  ws.onmessage = e => TERMX.write(new Uint8Array(e.data));
+  ws.onclose = () => { if(TSOCK !== ws) return;
+    st.textContent = '○ Disconnected'; st.className = 'tst';
+    TERMX.write('\r\n\x1b[90m[The shell ended. Press ↻ Restart (or Enter) for a new one.]\x1b[0m\r\n');
+    const d = TERMX.onData(k => { if(k==='\r'){ d.dispose(); connectTerm(); } }); };
 }
 
 /* ---------- keep things fresh ---------- */
@@ -4098,6 +4586,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, SW_JS, "text/javascript")
                 return self.send(200, app_icon(int(url[10:13])), "image/png")
             if url == "/logout":
+                close_terminals(self.session_id())
                 SESSIONS.pop(self.session_id(), None)
                 return self.redirect("login", "sgui=; Max-Age=0; Path=/")
             if CONFIG.get("hash") and not self.logged_in():
@@ -4112,6 +4601,81 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.handle_api(self._get)
+
+    def terminal_ws(self, q):
+        if not CONFIG.get("terminal"):
+            raise ApiError(403, "The terminal is turned off. Turn it on in Settings.")
+        if not hmac.compare_digest(q.get("token", ""), TOKEN):
+            raise ApiError(403, "bad token")
+        origin = urlparse(self.headers.get("Origin", "")).netloc
+        if origin != self.headers.get("Host", ""):      # stop other websites from opening a shell through your browser
+            raise ApiError(403, "bad origin")
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if self.headers.get("Upgrade", "").lower() != "websocket" or not key:
+            raise ApiError(400, "needs a websocket")
+        if len(TERMS) >= MAX_TERMS:
+            raise ApiError(429, f"{MAX_TERMS} terminals are already open. Close one first.")
+        pid, fd = spawn_shell(q.get("cols", 80), q.get("rows", 24))
+        TERMS[pid] = self.session_id()
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        self.send_response_only(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+        self.connection.settimeout(None)
+        lock = threading.Lock()
+
+        def send(op, data):
+            with lock:
+                try:
+                    self.wfile.write(ws_frame(op, data))
+                except OSError:
+                    pass
+
+        def pump():                          # shell output -> browser
+            while True:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                send(2, data)
+            send(8, struct.pack(">H", 1000))
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        threading.Thread(target=pump, daemon=True).start()
+        try:
+            while True:                      # browser -> shell
+                fr = ws_read_frame(self.rfile)
+                if fr is None or fr[0] == 8:
+                    break
+                op, data = fr
+                if op == 9:
+                    send(10, data)
+                elif op == 1:
+                    msg = json.loads(data or b"{}")
+                    if "i" in msg:
+                        os.write(fd, str(msg["i"]).encode())
+                    if "r" in msg:
+                        set_winsize(fd, *msg["r"][:2])
+                elif op == 2:
+                    os.write(fd, data)
+        except (OSError, ValueError, TypeError):
+            pass
+        finally:
+            TERMS.pop(pid, None)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            kill_session(pid)
+            threading.Thread(target=os.waitpid, args=(pid, 0), daemon=True).start()
 
     def do_POST(self):
         self.handle_api(self._post)
@@ -4162,6 +4726,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(schedule_public())
         elif url.path == "/api/tailscale":
             self.send_json(tailscale_info())
+        elif url.path == "/api/term/ws":
+            self.terminal_ws(q)
+        elif url.path == "/api/terminal":
+            self.send_json(terminal_info())
+        elif url.path.startswith("/vendor/"):
+            name = url.path[8:]
+            data = vendor_file(name)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/css" if name.endswith(".css") else "text/javascript")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=604800")
+            self.end_headers()
+            self.wfile.write(data)
         elif url.path == "/api/job":
             self.send_json(get_job(q.get("id")))
         elif url.path == "/api/home":
@@ -4260,6 +4837,8 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"(service|docker):[A-Za-z0-9@._:\-]{1,200}", key):
                 raise ApiError(400, "bad app")
             self.send_json(set_widget(key, body.get("cfg")))
+        elif path == "/api/terminal":
+            self.send_json(set_terminal(body))
         elif path == "/api/schedule":
             self.send_json(save_schedule(body))
         elif path == "/api/schedule/run":
