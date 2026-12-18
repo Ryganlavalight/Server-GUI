@@ -5,6 +5,10 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **Home screen:** iPhone-style grid of your services and Docker containers (green = running),
   live CPU / memory / disk / temperature, search, filters (Running / Stopped / Failed) and ★ favorites
 - **App screen:** overview, live logs with search, config files you can edit, Start / Restart / Stop
+- **Home screen like a phone:** clock & weather, real app logos, drag to rearrange, drop one app on
+  another to make a folder (on a phone: press and hold), ↗ Open button to each app's own web page
+- **Quick search:** press Ctrl+K (or /) and type: "restart plex", "logs nginx", "/etc", "settings"…
+- **Phone layout:** bottom tab bar; add it to your home screen to use it like an app
 - **⚡ Actions (on each app):** one-click Check for update / Update, Test config, Reload, Start at
   boot, Full status, Recent errors, Network ports, Disk space used
 - **Tools:** everyday server commands: health check, failed services, kernel warnings, disk health,

@@ -32,17 +32,23 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
+import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
+LISTEN_PORT = 8080
 TOKEN = secrets.token_urlsafe(24)          # required on every change (POST)
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 CHECK_HOST = True
@@ -136,12 +142,12 @@ def list_apps():
                                             "status": "inactive", "desc": ""})
     if shutil.which("docker"):
         for line in run(["docker", "ps", "-a", "--format",
-                         "{{.Names}}\t{{.State}}\t{{.Image}}"]).splitlines():
-            n, state, image = (line.split("\t") + ["", ""])[:3]
+                         '{{.Names}}\t{{.State}}\t{{.Image}}\t{{.Label "com.docker.compose.project"}}']).splitlines():
+            n, state, image, project = (line.split("\t") + ["", "", ""])[:4]
             apps[("docker", n)] = {"name": n, "kind": "docker",
                                    "status": "active" if state == "running" else
                                    ("failed" if state in ("dead", "restarting") else "inactive"),
-                                   "desc": "Docker: " + image}
+                                   "desc": "Docker: " + image, "image": image, "project": project}
     return sorted(apps.values(), key=lambda a: (a["kind"] != "docker", a["name"].lower()))
 
 
@@ -161,7 +167,7 @@ def guess_folders(name):
 
 def app_details(kind, name):
     check_name(kind, name)
-    info, paths = [], []
+    info, paths, web = [], [], []
     if kind == "service":
         props = {}
         for line in run(["systemctl", "show", name + ".service", "--no-pager", "-p",
@@ -185,6 +191,12 @@ def app_details(kind, name):
         m = re.search(r"path=([^ ;]+)", props.get("ExecStart", ""))
         if m:
             info.append(["Program", m.group(1)])
+        pid = props.get("MainPID", "0")
+        pids = set(read(f"/sys/fs/cgroup/system.slice/{name}.service/cgroup.procs").split())
+        if pid not in ("", "0"):
+            pids.add(pid)
+        if pids:
+            web = web_links(listening_ports(pids))
         if props.get("FragmentPath"):
             info.append(["Service file", props["FragmentPath"]])
             paths.append({"path": props["FragmentPath"], "dir": False, "label": "Service file"})
@@ -205,13 +217,15 @@ def app_details(kind, name):
         pl = [f"{(b or [{}])[0].get('HostPort', '-')} → {k}" for k, b in ports.items() if b]
         if pl:
             info.append(["Ports", ", ".join(pl)])
+        web = web_links([int(b[0]["HostPort"]) for k, b in ports.items()
+                         if b and k.endswith("/tcp") and b[0].get("HostPort", "").isdigit()])
         for m in d.get("Mounts", []):
             src = m.get("Source", "")
             if src:
                 paths.append({"path": src, "dir": os.path.isdir(src),
                               "label": f"{src} → {m.get('Destination', '')}"})
     return {"name": name, "kind": kind, "status": status, "desc": desc,
-            "info": info, "paths": paths}
+            "info": info, "paths": paths, "web": web}
 
 
 def app_logs(kind, name, lines):
@@ -1040,6 +1054,296 @@ def get_job(job_id):
     return job
 
 
+# ---------------------------------------------------------------- home screen: layout, folders, logos, weather, links
+
+ICON_DIR = "/var/cache/server-gui/icons" if os.geteuid() == 0 else os.path.expanduser("~/.cache/server-gui/icons")
+ICON_SOURCES = ["https://raw.githubusercontent.com/homarr-labs/dashboard-icons/main/svg/{}.svg",
+                "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/{}.svg"]
+ICON_ALIASES = {
+    "pihole-ftl": "pi-hole", "pihole": "pi-hole", "apache2": "apache", "httpd": "apache", "containerd": "docker",
+    "dockerd": "docker", "code-server": "vscode", "adguardhome": "adguard-home", "adguard": "adguard-home",
+    "homeassistant": "home-assistant", "home-assistant": "home-assistant", "tailscaled": "tailscale",
+    "jellyfin-server": "jellyfin", "plexmediaserver": "plex", "plex-media-server": "plex", "mysql": "mysql",
+    "mariadb": "mariadb", "postgresql": "postgresql", "postgres": "postgresql", "redis-server": "redis",
+    "cockpit": "cockpit", "nextcloud-aio-mastercontainer": "nextcloud", "smbd": "samba", "nmbd": "samba",
+    "uptimekuma": "uptime-kuma", "npm": "nginx-proxy-manager", "qbittorrent-nox": "qbittorrent",
+    "transmission-daemon": "transmission", "minecraft-server": "minecraft", "wg-quick": "wireguard",
+    "netdata": "netdata", "ollama": "ollama", "openspeedtest": "openspeedtest", "speedtest": "openspeedtest",
+}
+NAME_CLEAN = re.compile(r"(@.*$|-server$|-daemon$|d$)")
+HOME_KEYS = ("order", "folders", "apps", "weather")
+
+
+def icon_candidates(name):
+    n = name.lower().split("@")[0]
+    out = []
+    for c in (ICON_ALIASES.get(n), n, ICON_ALIASES.get(NAME_CLEAN.sub("", n)), NAME_CLEAN.sub("", n),
+              n.replace("_", "-"), n.split("-")[0]):
+        if c and re.fullmatch(r"[a-z0-9][a-z0-9.\-]{0,60}", c) and c not in out:
+            out.append(c)
+    return out
+
+
+def get_icon(name):
+    """Return SVG bytes for an app logo (downloaded once, then cached), or None."""
+    os.makedirs(ICON_DIR, exist_ok=True)
+    for cand in icon_candidates(name):
+        path = os.path.join(ICON_DIR, cand + ".svg")
+        miss = path + ".missing"
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                return f.read()
+        if os.path.exists(miss) and time.time() - os.path.getmtime(miss) < 7 * 86400:
+            continue
+        data = None
+        for src in ICON_SOURCES:
+            try:
+                with urllib.request.urlopen(src.format(cand), timeout=8) as r:
+                    data = r.read(500_000)
+                    if b"<svg" in data[:2000]:
+                        break
+                    data = None
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    break           # not in the collection; no need to ask the mirror
+            except Exception:
+                continue
+        if data:
+            with open(path, "wb") as f:
+                f.write(data)
+            return data
+        open(miss, "w").close()
+    return None
+
+
+def home_path():
+    return os.path.join(os.path.dirname(CONFIG_PATH), "home.json")
+
+
+def get_home():
+    h = {"order": [], "folders": {}, "apps": {}, "weather": {}}
+    try:
+        with open(home_path()) as f:
+            data = json.load(f)
+        for k in HOME_KEYS:
+            if isinstance(data.get(k), type(h[k])):
+                h[k] = data[k]
+    except (OSError, ValueError):
+        pass
+    return h
+
+
+def save_home(new):
+    h = get_home()
+    key_re = re.compile(r"(service|docker|folder):[A-Za-z0-9@._:\-]{1,200}")
+    if isinstance(new.get("order"), list):
+        h["order"] = [k for k in new["order"] if isinstance(k, str) and key_re.fullmatch(k)][:2000]
+    if isinstance(new.get("folders"), dict):
+        fs = {}
+        for fid, f in list(new["folders"].items())[:200]:
+            if key_re.fullmatch("folder:" + str(fid)) and isinstance(f, dict):
+                fs[fid] = {"name": str(f.get("name", "Folder"))[:40] or "Folder",
+                           "items": [k for k in f.get("items", []) if isinstance(k, str) and key_re.fullmatch(k)][:500]}
+        h["folders"] = fs
+    if isinstance(new.get("apps"), dict):
+        for k, v in list(new["apps"].items())[:2000]:
+            if not key_re.fullmatch(k) or not isinstance(v, dict):
+                continue
+            cur = h["apps"].setdefault(k, {})
+            for field, rx in (("url", r"https?://[^\s\"'<>]{1,500}"), ("icon", r"[a-z0-9][a-z0-9.\-]{0,60}")):
+                if field in v:
+                    if v[field] in ("", None):
+                        cur.pop(field, None)
+                    elif isinstance(v[field], str) and re.fullmatch(rx, v[field]):
+                        cur[field] = v[field]
+            if not cur:
+                h["apps"].pop(k, None)
+    if isinstance(new.get("weather"), dict):
+        w = new["weather"]
+        try:
+            h["weather"] = {} if not w else {"name": str(w.get("name", ""))[:80], "lat": float(w["lat"]),
+                                             "lon": float(w["lon"]), "unit": "f" if w.get("unit") == "f" else "c"}
+        except (KeyError, TypeError, ValueError):
+            raise ApiError(400, "bad weather location")
+    os.makedirs(os.path.dirname(home_path()), exist_ok=True)
+    with open(home_path(), "w") as f:
+        json.dump(h, f)
+    return h
+
+
+WEATHER_CACHE = {"key": None, "t": 0, "data": None}
+
+
+def get_json(url, timeout=10, headers=None, data=None):
+    req = urllib.request.Request(url, headers={"User-Agent": "server-gui", **(headers or {})}, data=data)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read(2_000_000))
+
+
+def weather():
+    w = get_home()["weather"]
+    if not w:
+        return {"set": False}
+    key = (w["lat"], w["lon"], w["unit"])
+    if WEATHER_CACHE["key"] == key and time.time() - WEATHER_CACHE["t"] < 900:
+        return WEATHER_CACHE["data"]
+    unit = "fahrenheit" if w["unit"] == "f" else "celsius"
+    try:
+        d = get_json(f"https://api.open-meteo.com/v1/forecast?latitude={w['lat']}&longitude={w['lon']}"
+                     f"&current=temperature_2m,weather_code,is_day,wind_speed_10m,relative_humidity_2m"
+                     f"&daily=temperature_2m_max,temperature_2m_min,weather_code&forecast_days=1"
+                     f"&temperature_unit={unit}&timezone=auto")
+        c, dl = d["current"], d.get("daily", {})
+        out = {"set": True, "name": w["name"], "unit": w["unit"].upper(), "temp": c["temperature_2m"],
+               "code": c["weather_code"], "day": c.get("is_day", 1), "wind": c.get("wind_speed_10m"),
+               "humidity": c.get("relative_humidity_2m"),
+               "hi": (dl.get("temperature_2m_max") or [None])[0], "lo": (dl.get("temperature_2m_min") or [None])[0]}
+    except Exception as e:
+        return {"set": True, "name": w["name"], "error": f"weather unavailable ({type(e).__name__})"}
+    WEATHER_CACHE.update(key=key, t=time.time(), data=out)
+    return out
+
+
+def geocode(q):
+    q = (q or "").strip()
+    if not q or len(q) > 100:
+        return {"results": []}
+    try:
+        d = get_json("https://geocoding-api.open-meteo.com/v1/search?count=6&language=en&name=" + urllib.parse.quote(q))
+    except Exception as e:
+        raise ApiError(502, f"couldn't search places ({type(e).__name__})")
+    return {"results": [{"name": ", ".join(x for x in (r.get("name"), r.get("admin1"), r.get("country")) if x),
+                         "lat": r["latitude"], "lon": r["longitude"]} for r in d.get("results", [])]}
+
+
+def listening_ports(pids):
+    """TCP ports the given processes are listening on (read from /proc, no tools needed)."""
+    by_inode = {}
+    for f in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in read(f).splitlines()[1:]:
+            v = line.split()
+            if len(v) > 9 and v[3] == "0A":                 # 0A = LISTEN
+                by_inode[v[9]] = int(v[1].rsplit(":", 1)[1], 16)
+    ports = set()
+    for pid in list(pids)[:200]:
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if link.startswith("socket:["):
+                port = by_inode.get(link[8:-1])
+                if port:
+                    ports.add(port)
+    return sorted(ports)
+
+
+def probe_web(port):
+    """Does something answer HTTP (or HTTPS) on this local port?"""
+    for scheme in ("http", "https"):
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=0.4)
+            s.settimeout(0.6)
+            if scheme == "https":
+                ctx = ssl.create_default_context()
+                ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+                s = ctx.wrap_socket(s, server_hostname="localhost")
+            s.sendall(b"HEAD / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            ok = s.recv(5) == b"HTTP/"
+            s.close()
+            if ok:
+                return scheme
+        except (OSError, ssl.SSLError):
+            continue
+    return None
+
+
+def web_links(ports):
+    links = []
+    for p in sorted(set(ports))[:6]:
+        if p == LISTEN_PORT or p in (22, 53):
+            continue
+        scheme = probe_web(p)
+        if scheme:
+            links.append({"port": p, "scheme": scheme})
+    return links
+
+
+# ---------------------------------------------------------------- install as an app (phone home screen)
+
+ICON_PNG = {}
+SW_JS = """self.addEventListener('install', e => self.skipWaiting());
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', e => {
+  if (e.request.mode !== 'navigate') return;
+  e.respondWith(fetch(e.request).catch(() => new Response(
+    '<meta name=viewport content="width=device-width"><body style="background:#1e2a4a;color:#fff;font-family:sans-serif;'
+    + 'text-align:center;padding-top:35vh"><h2>Can\\'t reach your server</h2><p>Check that Tailscale is on, then pull to refresh.</p>',
+    {headers: {'Content-Type': 'text/html'}})));
+});
+"""
+
+
+def png_bytes(w, h, rows):
+    def chunk(t, d):
+        c = t + d
+        return struct.pack(">I", len(d)) + c + struct.pack(">I", zlib.crc32(c) & 0xffffffff)
+    raw = b"".join(b"\0" + bytes(r) for r in rows)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def app_icon(size):
+    """Dashboard logo: accent gradient with a 2x2 grid of white app tiles (full-bleed, for iOS/Android masks)."""
+    accent = get_look().get("accent", "#3b6ef5")
+    key = (size, accent)
+    if key in ICON_PNG:
+        return ICON_PNG[key]
+    r0, g0, b0 = (int(accent[i:i + 2], 16) for i in (1, 3, 5))
+    r1, g1, b1 = (max(0, int(c * .55)) for c in (r0, g0, b0))
+    tiles, pad, gap = [], .27 * size, .06 * size
+    t = (size - 2 * pad - gap) / 2
+    for ix in range(2):
+        for iy in range(2):
+            x0, y0 = pad + ix * (t + gap), pad + iy * (t + gap)
+            tiles.append((x0, y0, x0 + t, y0 + t))
+    rad = t * .28
+    rows = []
+    for y in range(size):
+        row = bytearray()
+        for x in range(size):
+            f = (x + y) / (2 * size)
+            r, g, b = r0 + (r1 - r0) * f, g0 + (g1 - g0) * f, b0 + (b1 - b0) * f
+            cov = 0.0
+            px, py = x + .5, y + .5
+            for (a0, c0, a1, c1) in tiles:
+                if a0 - 1 <= px <= a1 + 1 and c0 - 1 <= py <= c1 + 1:
+                    dx = max(a0 + rad - px, 0, px - (a1 - rad))
+                    dy = max(c0 + rad - py, 0, py - (c1 - rad))
+                    d = (dx * dx + dy * dy) ** .5 - rad
+                    cov = max(cov, min(1, max(0, .5 - d)))
+            row += bytes((round(r + (255 - r) * cov * .95), round(g + (255 - g) * cov * .95),
+                          round(b + (255 - b) * cov * .95)))
+        rows.append(row)
+    ICON_PNG[key] = png_bytes(size, size, rows)
+    return ICON_PNG[key]
+
+
+def manifest():
+    host = os.uname().nodename
+    return {"name": f"{host} · Server GUI", "short_name": host[:12] or "Server", "start_url": "./", "scope": "./",
+            "display": "standalone", "background_color": "#1e2a4a", "theme_color": "#1e2a4a",
+            "icons": [{"src": f"app-icon-{n}.png", "sizes": f"{n}x{n}", "type": "image/png", "purpose": "any maskable"}
+                      for n in (192, 512)]}
+
+
+PUBLIC_PATHS = {"/manifest.webmanifest", "/sw.js", "/app-icon-180.png", "/app-icon-192.png", "/app-icon-512.png"}
+
+
 # ---------------------------------------------------------------- appearance (wallpaper, colors, font)
 
 WALLPAPERS = {
@@ -1244,7 +1548,9 @@ def uninstall():
 
 LOGIN_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="app-icon-180.png"><title>Sign in</title>
 <style>/*__THEME__*/
   *{box-sizing:border-box}
   body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
@@ -1277,7 +1583,13 @@ LOGIN_PAGE = r"""<!DOCTYPE html>
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#1e2a4a">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Server">
+<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="app-icon-180.png">
+<link rel="icon" type="image/png" href="app-icon-192.png">
 <title>Server</title>
 <style id="theme">/*__THEME__*/</style>
 <style>
@@ -1432,12 +1744,143 @@ PAGE = r"""<!DOCTYPE html>
   #toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#222;color:#fff;padding:10px 18px;
       border-radius:10px;font-size:14px;white-space:pre-wrap;max-width:90vw;z-index:9;display:none}
   #toast.err{background:#c0392b}
+  /* ---- header & navigation ---- */
+  header{display:flex;align-items:center;gap:12px;padding:14px 24px;position:sticky;top:0;z-index:15;
+         backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);background:rgba(10,12,25,.25)}
+  header h1{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  nav{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+  nav .pill,.hbtns .pill{margin:0;text-decoration:none;display:inline-flex;align-items:center;gap:6px}
+  nav .pill i{display:none;font-style:normal}
+  #navMore{display:contents}
+  #moreBtn{display:none}
+  .hbtns{display:flex;gap:6px;position:relative}
+  #searchBtn kbd{font:11px var(--font);background:rgba(255,255,255,.15);border-radius:5px;padding:1px 5px;color:#ddd}
+  #notes{position:absolute;right:0;top:44px}
+  /* ---- clock & weather ---- */
+  .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin:6px 0 22px;flex-wrap:wrap}
+  #time{font-size:56px;font-weight:300;line-height:1;letter-spacing:-1px;text-shadow:0 2px 12px rgba(0,0,0,.3)}
+  #date{font-size:16px;color:#dfe2f2;margin-top:6px}
+  .wx{display:flex;align-items:center;gap:12px;background:rgba(255,255,255,.1);border-radius:16px;padding:10px 16px;min-height:62px}
+  .wxi{font-size:38px;line-height:1}.wxt{font-size:24px;font-weight:600}.wxd{font-size:12px;color:#dfe2f2}
+  .wxset{color:#fff;text-decoration:none;font-size:14px;text-align:center}.wxset small{color:#c8cbe0}
+  /* ---- icons, logos & folders ---- */
+  .icon b{font-weight:700}
+  .icon img{position:absolute;inset:14%;width:72%;height:72%;object-fit:contain;opacity:0}
+  .icon.logo{background:#fff!important}
+  .icon.logo b{visibility:hidden}
+  .icon.logo img{opacity:1}
+  .icon.folder{background:rgba(255,255,255,.22)!important;backdrop-filter:blur(8px);display:grid;grid-template-columns:1fr 1fr;
+       gap:5px;padding:9px;align-content:start;font-size:0}
+  .icon.folder .icon{width:100%;height:auto;aspect-ratio:1;margin:0;border-radius:calc(var(--icon-radius) / 3);font-size:9px;box-shadow:none}
+  .icon.folder .icon .dot,.icon.folder .icon .fav{display:none}
+  .icon.folder.add{display:flex;align-items:center;justify-content:center;font-size:30px;color:#fff}
+  .tile{touch-action:manipulation;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;position:relative}
+  .tile img{pointer-events:none;-webkit-user-drag:none}
+  .editing .tile{touch-action:none;animation:jiggle .3s infinite alternate ease-in-out}
+  .editing .tile:nth-child(2n){animation-delay:-.15s}
+  @keyframes jiggle{from{transform:rotate(-1.6deg)}to{transform:rotate(1.6deg)}}
+  .tile.dragging{opacity:.25}
+  .tile.ghost{position:fixed;z-index:50;pointer-events:none;transform:scale(1.12);opacity:.95;animation:none}
+  .tile.ins-before{box-shadow:-4px 0 0 0 #fff}.tile.ins-after{box-shadow:4px 0 0 0 #fff}
+  .tile.merge .icon{transform:scale(1.15);box-shadow:0 0 0 4px rgba(255,255,255,.7)}
+  body.nosel{user-select:none;-webkit-user-select:none;cursor:grabbing}
+  .fmodal{background:rgba(0,0,0,.35);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
+  .fpanel{background:rgba(255,255,255,.14);border-radius:28px;padding:22px;width:100%;max-width:560px}
+  .ftitle{width:100%;background:none;border:0;color:#fff;font-size:24px;font-weight:600;text-align:center;margin:0 0 18px;outline:none}
+  .ftitle:not([readonly]){border-bottom:1px dashed rgba(255,255,255,.4)}
+  .fgrid{min-height:100px}
+  .fbar{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:18px}
+  .unfold{position:absolute;top:-4px;left:calc(50% - 40px);width:24px;height:24px;border-radius:50%;border:0;background:#444;color:#fff;
+          font-size:15px;line-height:1;cursor:pointer;z-index:3;box-shadow:0 2px 6px rgba(0,0,0,.4)}
+  /* ---- quick search ---- */
+  .pal{align-items:flex-start;padding-top:12vh}
+  .pbox{width:100%;max-width:620px;background:#fff;color:#222;border-radius:16px;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.5)}
+  .pbox input{width:100%;border:0;border-bottom:1px solid #eee;padding:18px 20px;font-size:17px;outline:none}
+  .plist{max-height:52vh;overflow:auto}
+  .pitem{display:flex;align-items:center;gap:12px;padding:9px 16px;cursor:pointer}
+  .pitem.sel{background:#eef2ff}
+  .pitem .icon{width:32px;height:32px;font-size:14px;margin:0;border-radius:calc(var(--icon-radius) / 2);box-shadow:none;flex-shrink:0}
+  .pitem .icon .dot,.pitem .icon .fav{display:none}
+  .pic{width:32px;text-align:center;font-size:20px;flex-shrink:0}
+  .pl{flex:1;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ph{font-size:12px;color:#888;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pfoot{display:flex;gap:16px;padding:8px 16px;font-size:12px;color:#999;border-top:1px solid #eee}
+  .seg{display:inline-flex;gap:4px}
+  a.btn{text-decoration:none;display:inline-flex;align-items:center}
+  .apphead>.icon{margin:0;flex-shrink:0}
+  .card{overflow-x:auto}
+  /* ---- phone layout ---- */
+  @media (max-width:700px){
+    header{padding:10px 14px;padding-top:max(10px, env(safe-area-inset-top));backdrop-filter:none;-webkit-backdrop-filter:none;
+           background:rgba(14,16,30,.82)}
+    header h1{font-size:20px}
+    #searchBtn kbd{display:none}
+    nav{position:fixed;left:0;right:0;bottom:0;z-index:30;flex-wrap:nowrap;justify-content:space-around;gap:0;
+        padding:6px 4px calc(6px + env(safe-area-inset-bottom));background:rgba(18,20,36,.88);
+        backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border-top:1px solid rgba(255,255,255,.08)}
+    nav .pill{flex-direction:column;gap:2px;background:none;padding:4px 6px;font-size:11px;flex:1;max-width:84px;color:#c8cbe0}
+    nav .pill i{display:block;font-size:22px;line-height:1.1;transition:transform .15s}
+    nav .pill.on{background:none;color:#fff;font-weight:600}
+    nav .pill.on i{transform:scale(1.12)}
+    #moreBtn{display:inline-flex}
+    #navMore{display:none;position:fixed;right:10px;bottom:calc(72px + env(safe-area-inset-bottom));background:#fff;border-radius:16px;
+        flex-direction:column;padding:6px;box-shadow:0 12px 40px rgba(0,0,0,.45);min-width:190px}
+    nav.open #navMore{display:flex}
+    #navMore .pill{flex-direction:row;gap:12px;color:#222;font-size:16px;padding:12px 14px;max-width:none;justify-content:flex-start}
+    #navMore .pill i{font-size:20px}
+    #navMore .pill.on{color:var(--accent)}
+    #notes{position:fixed;left:8px;right:8px;top:calc(56px + env(safe-area-inset-top));width:auto}
+    main{padding:4px 14px calc(96px + env(safe-area-inset-bottom))}
+    footer{padding-bottom:calc(90px + env(safe-area-inset-bottom))}
+    .hero{margin:2px 0 16px}
+    #time{font-size:44px}
+    .wx{padding:8px 12px;min-height:0}.wxi{font-size:30px}.wxt{font-size:20px}
+    .stats{grid-template-columns:1fr 1fr;gap:8px}
+    .stat{padding:10px 12px}.stat .val{font-size:14px}
+    .tools .search{max-width:none;flex:1 1 100%}
+    .tools .chips{flex-wrap:nowrap;overflow-x:auto;width:100%;padding-bottom:4px}
+    .chip{white-space:nowrap}
+    .grid{grid-template-columns:repeat(4,1fr);gap:20px 6px}
+    .icon{width:60px;height:60px;font-size:24px}
+    .app{font-size:11px;padding:4px 0}
+    .apphead{gap:12px}.apphead h2{font-size:20px}
+    .apphead .acts{width:100%}.apphead .acts .btn{flex:1;text-align:center;padding:10px 6px}
+    .subtabs{display:flex;overflow-x:auto;gap:6px}.subtabs .pill{margin:0;white-space:nowrap}
+    .mgrid,.agrid{grid-template-columns:1fr}
+    .modal{padding:0}
+    .modal .card{height:100%;max-height:none;border-radius:0;padding-top:env(safe-area-inset-top)}
+    .fmodal{padding:16px}
+    .pal{padding:calc(10px + env(safe-area-inset-top)) 10px 0}
+    .pbox input{font-size:16px}
+    .ptable th,.ptable td{padding:7px 8px}
+    .settings{padding:4px 14px 18px}
+    .wp{width:30%;height:56px}
+    #toast{bottom:calc(84px + env(safe-area-inset-bottom))}
+    .btn,.pill,.chip{min-height:36px}
+  }
 </style></head><body>
 <header><h1 id="host">Server</h1>
-  <nav id="nav"><button class="pill on" data-t="apps">Apps</button><button class="pill" data-t="monitor">Monitor</button><button class="pill" data-t="files">Files</button><button class="pill" data-t="tools">Tools</button><button class="pill" data-t="updates">Updates</button><button class="pill" data-t="settings" title="Settings">⚙</button><button class="pill bell" id="bell" title="Notifications">🔔<span id="bellCount" hidden></span></button><a class="pill" href="logout" style="text-decoration:none">Log out</a>
-    <div id="notes" hidden></div></nav></header>
+  <nav id="nav">
+    <button class="pill on" data-t="apps"><i>🏠</i><span>Apps</span></button>
+    <button class="pill" data-t="monitor"><i>📊</i><span>Monitor</span></button>
+    <button class="pill" data-t="files"><i>📁</i><span>Files</span></button>
+    <button class="pill" data-t="tools"><i>🧰</i><span>Tools</span></button>
+    <div id="navMore">
+      <button class="pill" data-t="updates"><i>⬆️</i><span>Updates</span></button>
+      <button class="pill" data-t="settings"><i>⚙️</i><span>Settings</span></button>
+      <a class="pill" href="logout"><i>🚪</i><span>Log out</span></a>
+    </div>
+    <button class="pill" id="moreBtn" type="button"><i>☰</i><span>More</span></button>
+  </nav>
+  <div class="hbtns">
+    <button class="pill" id="searchBtn" title="Quick search (Ctrl+K)">🔍<kbd>Ctrl K</kbd></button>
+    <button class="pill bell" id="bell" title="Notifications">🔔<span id="bellCount" hidden></span></button>
+    <div id="notes" hidden></div>
+  </div>
+</header>
 <main>
   <section id="vApps">
+    <div class="hero"><div class="clock"><div id="time"></div><div id="date"></div></div><div class="wx" id="wx"></div></div>
     <div class="stats" id="stats"></div>
     <div class="tools"><input class="search" id="search" placeholder="Search apps…"><div class="chips" id="filters"></div></div>
     <div class="grid" id="grid"></div>
@@ -1480,6 +1923,8 @@ function toast(msg, err){ const t=$('#toast'); t.textContent=msg; t.className=er
 let VIEW = 'apps', LOGTIMER = null;
 function go(hash){ if(location.hash === hash) route(); else location.hash = hash; }
 function route(){
+  $('#folderView')?.remove(); $('#palette')?.remove();
+  if(EDIT && !location.hash.match(/^#?\/?(apps)?($|\?)/)) EDIT = false;
   clearInterval(LOGTIMER); clearInterval(MONTIMER); clearTimeout(UPDTIMER);
   const h = location.hash.slice(1) || '/apps';
   const [path, query] = h.split('?');
@@ -1494,15 +1939,20 @@ function route(){
     const tab = parts[3] || 'overview';
     if(VIEW==='app' && CUR && CUR.kind===parts[1] && CUR.name===parts[2]) subTab(tab);
     else { show('app'); openApp(parts[1], parts[2], tab); }
-  } else { if(query==='failed') store.set('filter','failed'); show('apps'); loadApps(); loadStats(); }
+  } else { if(query==='failed') store.set('filter','failed'); show('apps'); loadApps(); loadStats(); loadWeather(); tick(); }
 }
 function show(view){
   VIEW = view;
   const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', tools:'#vTools'};
   Object.entries(V).forEach(([k,sel]) => $(sel).hidden = k!==view);
-  $('#nav').querySelectorAll('button.pill').forEach(b => b.classList.toggle('on', b.dataset.t===view));
+  $('#nav').querySelectorAll('button[data-t]').forEach(b => b.classList.toggle('on', b.dataset.t===view));
+  $('#moreBtn').classList.toggle('on', ['updates','settings'].includes(view));
+  window.scrollTo(0, 0);
 }
-$('#nav').querySelectorAll('button.pill').forEach(b => b.onclick = () => go('#/'+b.dataset.t));
+$('#nav').querySelectorAll('button[data-t]').forEach(b => b.onclick = () => { $('#nav').classList.remove('open'); go('#/'+b.dataset.t); });
+$('#moreBtn').onclick = e => { e.stopPropagation(); $('#nav').classList.toggle('open'); };
+document.addEventListener('click', e => { if(!e.target.closest('#nav')) $('#nav').classList.remove('open'); });
+$('#searchBtn').onclick = () => openPalette();
 window.addEventListener('hashchange', route);
 
 /* ---------- system stats ---------- */
@@ -1526,36 +1976,285 @@ async function loadStats(){
   } catch(e){}
 }
 
-/* ---------- home grid ---------- */
-let APPS = [];
-const favKey = a => a.kind+':'+a.name;
+/* ---------- home grid: logos, folders, drag to rearrange ---------- */
+let APPS = [], HOME = {order:[], folders:{}, apps:{}, weather:{}}, EDIT = false;
+const keyOf = a => a.kind+':'+a.name;
+const favKey = keyOf;
 const isFav = a => store.get('favs', []).includes(favKey(a));
 function toggleFav(a){ let f = store.get('favs', []); f = f.includes(favKey(a)) ? f.filter(x=>x!==favKey(a)) : [...f, favKey(a)]; store.set('favs', f); }
+const imageBase = img => (img||'').split('@')[0].split('/').pop().split(':')[0];
+const logoName = a => (HOME.apps[keyOf(a)]||{}).icon || (a.kind==='docker' ? (a.project && a.project!==a.name ? imageBase(a.image) : imageBase(a.image) || a.name) : a.name);
+function iconHTML(a, extra=''){
+  return `<div class="icon" style="background:${color(a.name)}"><b>${esc(a.name[0].toUpperCase())}</b>
+    <img src="icon?name=${enc(logoName(a))}" alt="" loading="lazy" onload="this.parentNode.classList.add('logo')" onerror="this.remove()">${extra}</div>`;
+}
+async function loadHome(){ try { HOME = await call('api/home'); } catch(e){} }
+async function saveHome(){ try { await call('api/home', {order:HOME.order, folders:HOME.folders}); } catch(e){ toast(e.message, true); } }
 async function loadApps(){
-  try { const r = await call('api/apps'); $('#host').textContent = r.host; document.title = r.host; APPS = r.apps; drawGrid(); }
+  try { const r = await call('api/apps'); $('#host').textContent = r.host; document.title = r.host; APPS = r.apps; if(!DRAG) drawGrid(); }
   catch(e){ toast(e.message, true); }
 }
 const FILTERS = [['all','All',()=>true],['fav','★ Favorites',isFav],['active','Running',a=>a.status==='active'],
                  ['inactive','Stopped',a=>a.status!=='active'&&a.status!=='failed'],['failed','Failed',a=>a.status==='failed']];
+function layout(){
+  // the home screen as a list of keys: apps and folders, in the user's order
+  const byKey = Object.fromEntries(APPS.map(a => [keyOf(a), a]));
+  const inFolder = new Set(Object.values(HOME.folders).flatMap(f => f.items));
+  Object.entries(HOME.folders).forEach(([id,f]) => { if(!f.items.some(k => byKey[k])) delete HOME.folders[id]; });
+  const out = [], seen = new Set();
+  for(const k of HOME.order){
+    if(seen.has(k)) continue;
+    if(k.startsWith('folder:') ? HOME.folders[k.slice(7)] : (byKey[k] && !inFolder.has(k))){ out.push(k); seen.add(k); }
+  }
+  Object.keys(HOME.folders).forEach(id => { if(!seen.has('folder:'+id)){ out.push('folder:'+id); seen.add('folder:'+id); } });
+  APPS.forEach(a => { const k = keyOf(a); if(!seen.has(k) && !inFolder.has(k)){ out.push(k); seen.add(k); } });
+  HOME.order = out;
+  return {out, byKey};
+}
+function tileHTML(k, byKey){
+  if(k.startsWith('folder:')){
+    const f = HOME.folders[k.slice(7)], apps = f.items.map(x => byKey[x]).filter(Boolean);
+    const bad = apps.some(a => a.status==='failed');
+    return `<div class="app tile" data-k="${esc(k)}"><div class="icon folder">${apps.slice(0,4).map(a => iconHTML(a)).join('')}
+      ${bad?'<div class="dot" style="background:#e74c3c"></div>':''}</div><span>${esc(f.name)}</span></div>`;
+  }
+  const a = byKey[k];
+  return `<div class="app tile" data-k="${esc(k)}" title="${esc(a.name)}\n${esc(a.desc)}">
+    ${iconHTML(a, `<div class="dot" style="background:${dotColor(a.status)}"></div>${isFav(a)?'<div class="fav">★</div>':''}`)}
+    <span>${esc(a.name)}</span></div>`;
+}
 function drawGrid(){
   const cur = store.get('filter', 'all');
   $('#filters').innerHTML = FILTERS.map(([k,l,f]) => { const n = APPS.filter(f).length;
     if(k!=='all' && k!==cur && !n) return '';
-    return `<button class="chip ${k===cur?'on':''} ${k==='failed'&&n?'bad':''}" data-f="${k}">${l} <b>${n}</b></button>`; }).join('');
-  $('#filters').querySelectorAll('.chip').forEach(c => c.onclick = () => { store.set('filter', c.dataset.f); drawGrid(); });
+    return `<button class="chip ${k===cur?'on':''} ${k==='failed'&&n?'bad':''}" data-f="${k}">${l} <b>${n}</b></button>`; }).join('') +
+    `<button class="chip ${EDIT?'on':''}" id="editBtn">${EDIT?'✓ Done':'✎ Arrange'}</button>`;
+  $('#filters').querySelectorAll('[data-f]').forEach(c => c.onclick = () => { store.set('filter', c.dataset.f); drawGrid(); });
+  $('#editBtn').onclick = () => setEdit(!EDIT);
   const q = $('#search').value.toLowerCase();
+  const {out, byKey} = layout();
+  const flat = q || cur!=='all';
   const fn = (FILTERS.find(f=>f[0]===cur) || FILTERS[0])[2];
-  const list = APPS.filter(a => fn(a) && (a.name+' '+a.desc).toLowerCase().includes(q))
-                   .sort((a,b) => isFav(b) - isFav(a));
-  $('#grid').innerHTML = list.length ? list.map(a => `
-    <div class="app" data-i="${APPS.indexOf(a)}" title="${esc(a.name)}\n${esc(a.desc)}">
-      <div class="icon" style="background:${color(a.name)}">${esc(a.name[0].toUpperCase())}
-        <div class="dot" style="background:${dotColor(a.status)}"></div>${isFav(a)?'<div class="fav">★</div>':''}</div>
-      <span>${esc(a.name)}</span></div>`).join('')
-    : '<div class="empty" style="color:#ccc">No apps here</div>';
-  $('#grid').querySelectorAll('.app').forEach(el => el.onclick = () => { const a = APPS[el.dataset.i]; go(`#/app/${a.kind}/${enc(a.name)}`); });
+  const keys = flat ? APPS.filter(a => fn(a) && (a.name+' '+a.desc).toLowerCase().includes(q))
+                          .sort((a,b) => isFav(b) - isFav(a)).map(keyOf) : out;
+  const g = $('#grid');
+  g.classList.toggle('editing', EDIT && !flat);
+  g.innerHTML = keys.length ? keys.map(k => tileHTML(k, byKey)).join('') : '<div class="empty" style="color:#ccc">No apps here</div>';
+  if(EDIT && !flat) g.insertAdjacentHTML('beforeend', `<div class="app tile newfolder" id="newFolder"><div class="icon folder add">＋</div><span>New folder</span></div>`);
+  g.querySelectorAll('.tile[data-k]').forEach(el => wireTile(el, flat ? null : g));
+  const nf = $('#newFolder'); if(nf) nf.onclick = () => {
+    const name = prompt('Folder name:', 'Folder'); if(!name) return;
+    const id = 'f' + Date.now().toString(36); HOME.folders[id] = {name, items:[]}; HOME.order.push('folder:'+id);
+    toast('Folder made. Drag apps onto it.'); saveHome(); drawGrid(); };
 }
 $('#search').oninput = drawGrid;
+function setEdit(on){ EDIT = on; drawGrid(); const fo = $('#folderView'); if(fo) openFolder(fo.dataset.id); }
+function openTile(k){
+  if(k.startsWith('folder:')) return openFolder(k.slice(7));
+  const [kind, ...rest] = k.split(':'); go(`#/app/${kind}/${enc(rest.join(':'))}`);
+}
+
+/* folder pop-up */
+function openFolder(id){
+  const f = HOME.folders[id]; if(!f) { $('#folderView')?.remove(); return; }
+  const byKey = Object.fromEntries(APPS.map(a => [keyOf(a), a]));
+  let m = $('#folderView');
+  if(!m){ m = document.createElement('div'); m.className = 'modal fmodal'; m.id = 'folderView'; document.body.appendChild(m);
+          m.onclick = e => { if(e.target===m){ m.remove(); } }; }
+  m.dataset.id = id;
+  m.innerHTML = `<div class="fpanel"><input class="ftitle" value="${esc(f.name)}" ${EDIT?'':'readonly'}>
+    <div class="grid fgrid ${EDIT?'editing':''}">${f.items.filter(k => byKey[k]).map(k => tileHTML(k, byKey)).join('')}</div>
+    <div class="fbar">${EDIT ? '<span class="ms" style="color:#ddd">Drag to reorder · tap ⊖ to take an app out</span>' : ''}
+      <button class="btn" data-ed>${EDIT?'✓ Done':'✎ Edit'}</button></div></div>`;
+  const t = m.querySelector('.ftitle');
+  t.onchange = () => { f.name = t.value.trim() || 'Folder'; saveHome(); drawGrid(); };
+  m.querySelector('[data-ed]').onclick = () => setEdit(!EDIT);
+  const fg = m.querySelector('.fgrid');
+  fg.querySelectorAll('.tile').forEach(el => {
+    wireTile(el, fg, id);
+    if(EDIT){ const x = document.createElement('button'); x.className = 'unfold'; x.textContent = '⊖'; x.title = 'Take out of folder';
+      x.onpointerdown = e => e.stopPropagation();
+      x.onclick = e => { e.stopPropagation(); const k = el.dataset.k;
+        f.items = f.items.filter(i => i!==k); const at = HOME.order.indexOf('folder:'+id); HOME.order.splice(at+1, 0, k);
+        saveHome(); drawGrid(); openFolder(id); };
+      el.appendChild(x); }
+  });
+}
+
+/* drag engine: mouse drags right away, fingers press-and-hold first */
+let DRAG = null;
+function wireTile(el, container, folderId){
+  let timer = null, start = null, moved = false;
+  el.onpointerdown = e => {
+    if(e.button > 0 || !container) return;
+    start = {x:e.clientX, y:e.clientY, id:e.pointerId}; moved = false;
+    if(e.pointerType !== 'mouse' && !EDIT){
+      timer = setTimeout(() => { timer = null; navigator.vibrate && navigator.vibrate(15); EDIT = true;
+        drawGrid(); if(folderId) openFolder(folderId); toast('Arrange mode: drag icons, drop one on another to make a folder'); }, 500);
+    }
+  };
+  el.onpointermove = e => {
+    if(!start || DRAG) return;
+    const d = Math.hypot(e.clientX-start.x, e.clientY-start.y);
+    if(d > 8){ clearTimeout(timer); timer = null; moved = true;
+      if(EDIT || e.pointerType==='mouse') beginDrag(el, e, container, folderId); start = null; }
+  };
+  el.onpointerup = el.onpointercancel = () => { clearTimeout(timer); timer = null; start = null; };
+  el.onclick = e => { if(moved || DRAG) return; if(EDIT && el.dataset.k.startsWith('folder:')) return openTile(el.dataset.k);
+    if(!EDIT) openTile(el.dataset.k); };
+  el.oncontextmenu = e => { if(e.pointerType !== 'mouse') e.preventDefault(); };
+}
+function beginDrag(el, e, container, folderId){
+  const r = el.getBoundingClientRect();
+  const ghost = el.cloneNode(true); ghost.classList.add('ghost');
+  Object.assign(ghost.style, {width:r.width+'px', left:(e.clientX - r.width/2)+'px', top:(e.clientY - r.height/2)+'px'});
+  document.body.appendChild(ghost); el.classList.add('dragging');
+  DRAG = {el, ghost, container, folderId, key:el.dataset.k, target:null, mode:null};
+  document.body.classList.add('nosel');
+  const move = ev => {
+    ghost.style.left = (ev.clientX - r.width/2)+'px'; ghost.style.top = (ev.clientY - r.height/2)+'px';
+    container.querySelectorAll('.tile').forEach(t => t.classList.remove('ins-before','ins-after','merge'));
+    const under = document.elementFromPoint(ev.clientX, ev.clientY);
+    const t = under && under.closest('.tile[data-k]');
+    DRAG.target = null; DRAG.out = folderId && !under?.closest('.fpanel');
+    if(!t || t===el || !container.contains(t)) return;
+    const tr = t.getBoundingClientRect(), x = (ev.clientX - tr.left) / tr.width;
+    const canMerge = !folderId && !DRAG.key.startsWith('folder:');
+    DRAG.mode = canMerge && x > .25 && x < .75 && ev.clientY - tr.top < tr.width ? 'merge' : (x < .5 ? 'before' : 'after');
+    DRAG.target = t.dataset.k; t.classList.add(DRAG.mode==='merge' ? 'merge' : 'ins-'+DRAG.mode);
+  };
+  const up = () => {
+    document.removeEventListener('pointermove', move); document.removeEventListener('pointerup', up);
+    document.removeEventListener('pointercancel', up);
+    document.body.classList.remove('nosel'); ghost.remove();
+    const d = DRAG; setTimeout(() => DRAG = null, 50);
+    dropTile(d);
+  };
+  document.addEventListener('pointermove', move); document.addEventListener('pointerup', up); document.addEventListener('pointercancel', up);
+  move(e);
+}
+function dropTile(d){
+  if(d.folderId){
+    const f = HOME.folders[d.folderId];
+    if(d.out && !d.target){   // dragged out of the folder pop-up
+      f.items = f.items.filter(k => k!==d.key); const at = HOME.order.indexOf('folder:'+d.folderId); HOME.order.splice(at+1, 0, d.key);
+    } else if(d.target){
+      f.items = f.items.filter(k => k!==d.key); let i = f.items.indexOf(d.target); if(d.mode==='after') i++; f.items.splice(i, 0, d.key);
+    }
+    saveHome(); drawGrid(); openFolder(d.folderId); return;
+  }
+  if(!d.target){ drawGrid(); return; }
+  const o = HOME.order.filter(k => k!==d.key);
+  if(d.mode==='merge'){
+    if(d.target.startsWith('folder:')){ HOME.folders[d.target.slice(7)].items.push(d.key); HOME.order = o; toast('Added to folder'); }
+    else {
+      const id = 'f' + Date.now().toString(36), name = prompt('Name the new folder:', 'Folder') || 'Folder';
+      HOME.folders[id] = {name, items:[d.target, d.key]};
+      HOME.order = o.map(k => k===d.target ? 'folder:'+id : k);
+    }
+  } else { let i = o.indexOf(d.target); if(d.mode==='after') i++; o.splice(i, 0, d.key); HOME.order = o; }
+  saveHome(); drawGrid();
+}
+document.addEventListener('keydown', e => { if(e.key==='Escape' && EDIT && !$('#palette')) setEdit(false); });
+
+/* ---------- clock & weather ---------- */
+const WX = {0:['☀️','Clear'],1:['🌤️','Mostly clear'],2:['⛅','Partly cloudy'],3:['☁️','Cloudy'],45:['🌫️','Fog'],48:['🌫️','Fog'],
+  51:['🌦️','Light drizzle'],53:['🌦️','Drizzle'],55:['🌧️','Heavy drizzle'],61:['🌧️','Light rain'],63:['🌧️','Rain'],65:['🌧️','Heavy rain'],
+  66:['🌨️','Freezing rain'],67:['🌨️','Freezing rain'],71:['🌨️','Light snow'],73:['🌨️','Snow'],75:['❄️','Heavy snow'],77:['🌨️','Snow grains'],
+  80:['🌦️','Showers'],81:['🌧️','Showers'],82:['⛈️','Heavy showers'],85:['🌨️','Snow showers'],86:['❄️','Snow showers'],
+  95:['⛈️','Thunderstorm'],96:['⛈️','Thunderstorm, hail'],99:['⛈️','Thunderstorm, hail']};
+function tick(){
+  const n = new Date(), t = $('#time'); if(!t) return;
+  t.textContent = n.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
+  $('#date').textContent = n.toLocaleDateString([], {weekday:'long', month:'long', day:'numeric'});
+}
+setInterval(tick, 1000);
+async function loadWeather(){
+  let w; try { w = await call('api/weather'); } catch(e){ return; }
+  const el = $('#wx'); if(!el) return;
+  if(!w.set){ el.innerHTML = `<a class="wxset" href="#/settings">🌤️ Add your weather<br><small>Set your town in Settings</small></a>`; return; }
+  if(w.error){ el.innerHTML = `<div class="wxi">🌡️</div><div><div class="wxt">—</div><div class="wxd">${esc(w.name)} · ${esc(w.error)}</div></div>`; return; }
+  let [ic, tx] = WX[w.code] || ['🌡️',''];
+  if(!w.day && w.code <= 1) ic = '🌙';
+  el.innerHTML = `<div class="wxi">${ic}</div><div><div class="wxt">${Math.round(w.temp)}°${w.unit}</div>
+    <div class="wxd">${esc(tx)} · ${esc(w.name.split(',')[0])}</div>
+    <div class="wxd">H ${Math.round(w.hi)}° · L ${Math.round(w.lo)}° · 💧${w.humidity}%</div></div>`;
+}
+setInterval(() => { if(!document.hidden && VIEW==='apps') loadWeather(); }, 15*60*1000);
+
+/* ---------- Ctrl+K quick search ---------- */
+let TOOLS_CACHE = null;
+function score(q, text){
+  q = q.toLowerCase(); text = text.toLowerCase();
+  if(!q) return 1;
+  if(text.startsWith(q)) return 100 - text.length/100;
+  const i = text.indexOf(q); if(i >= 0) return 80 - i;
+  let ti = 0; for(const c of q){ ti = text.indexOf(c, ti); if(ti < 0) return 0; ti++; }
+  return 20 - ti/10;
+}
+function paletteItems(q){
+  const items = [];
+  const pages = [['🏠','Home / Apps','#/apps'],['📊','Monitor (Task Manager)','#/monitor'],['📁','Files','#/files'],
+    ['🧰','Tools','#/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
+  pages.forEach(([i,l,h]) => items.push({icon:i, label:l, hint:'Page', run:() => go(h)}));
+  Object.entries(HOME.folders).forEach(([id,f]) => items.push({icon:'🗂️', label:f.name, hint:'Folder', run:() => { go('#/apps'); setTimeout(() => openFolder(id), 100); }}));
+  APPS.forEach(a => {
+    const k = keyOf(a), base = `#/app/${a.kind}/${enc(a.name)}`, url = (HOME.apps[k]||{}).url;
+    items.push({app:a, label:a.name, hint:statusText(a.status), run:() => go(base)});
+    if(url) items.push({app:a, label:`Open ${a.name} website`, hint:url, run:() => window.open(url, '_blank')});
+    items.push({app:a, label:`Restart ${a.name}`, hint:'Action', q:true, run:() => quickAction(a, 'restart')});
+    items.push({app:a, label:`${a.status==='active'?'Stop':'Start'} ${a.name}`, hint:'Action', q:true, run:() => quickAction(a, a.status==='active'?'stop':'start')});
+    items.push({app:a, label:`Logs: ${a.name}`, hint:'Logs', q:true, run:() => go(base+'/logs')});
+    items.push({app:a, label:`Actions: ${a.name}`, hint:'Update, test config…', q:true, run:() => go(base+'/actions')});
+  });
+  (TOOLS_CACHE||[]).forEach(t => items.push({icon:t.danger?'⚠️':'🧰', label:t.title, hint:'Tool · '+t.cmds[0], q:true, run:() => runTool(t)}));
+  if(q.startsWith('/')) items.unshift({icon:'📂', label:`Browse ${q}`, hint:'Files', run:() => go('#/files?p='+enc(q))});
+  const scored = items.map(it => ({it, s: score(q, it.label + ' ' + (it.hint||''))}))
+    .filter(x => x.s > 0 && (q || !x.it.q)).sort((a,b) => b.s - a.s);
+  return scored.slice(0, 40).map(x => x.it);
+}
+async function quickAction(a, act){
+  if(act==='stop' && !confirm(`Stop ${a.name}?`)) return;
+  try { await call('api/action', {kind:a.kind, name:a.name, action:act}); toast(`${a.name}: ${act} done`); loadApps(); }
+  catch(e){ toast(e.message, true); }
+}
+async function runTool(t){
+  if(t.confirm && !confirm(t.confirm)) return;
+  try { const r = await call('api/run', {tool:true, id:t.id, param: t.param ? t.param.default : undefined}); showJob(r.job, t.title); }
+  catch(e){ toast(e.message, true); }
+}
+function openPalette(){
+  if($('#palette')) return;
+  if(!TOOLS_CACHE) call('api/tools').then(r => { TOOLS_CACHE = r.actions; if($('#palette')) draw(); }).catch(()=>{});
+  const m = document.createElement('div'); m.className = 'modal pal'; m.id = 'palette';
+  m.innerHTML = `<div class="pbox"><input placeholder="Search apps, pages, actions… (type / for a folder path)" autocomplete="off" spellcheck="false">
+    <div class="plist"></div><div class="pfoot"><span>↑↓ move</span><span>↵ open</span><span>esc close</span></div></div>`;
+  document.body.appendChild(m);
+  const inp = m.querySelector('input'), list = m.querySelector('.plist'); let sel = 0, cur = [];
+  const close = () => m.remove();
+  const draw = () => {
+    cur = paletteItems(inp.value.trim()); sel = Math.min(sel, Math.max(0, cur.length-1));
+    list.innerHTML = cur.length ? cur.map((it,i) => `<div class="pitem ${i===sel?'sel':''}" data-i="${i}">
+      ${it.app ? iconHTML(it.app) : `<div class="pic">${it.icon}</div>`}
+      <div class="pl">${esc(it.label)}</div><div class="ph">${esc(it.hint||'')}</div></div>`).join('') : '<div class="empty">Nothing found</div>';
+    list.querySelectorAll('.pitem').forEach(el => { el.onclick = () => { close(); cur[+el.dataset.i].run(); };
+      el.onmousemove = () => { if(sel !== +el.dataset.i){ sel = +el.dataset.i; list.querySelectorAll('.pitem').forEach((x,i) => x.classList.toggle('sel', i===sel)); } }; });
+    list.querySelector('.sel')?.scrollIntoView({block:'nearest'});
+  };
+  inp.oninput = () => { sel = 0; draw(); };
+  inp.onkeydown = e => {
+    if(e.key==='ArrowDown'){ e.preventDefault(); sel = Math.min(sel+1, cur.length-1); draw(); }
+    else if(e.key==='ArrowUp'){ e.preventDefault(); sel = Math.max(sel-1, 0); draw(); }
+    else if(e.key==='Enter' && cur[sel]){ e.preventDefault(); close(); cur[sel].run(); }
+    else if(e.key==='Escape'){ close(); }
+  };
+  m.onclick = e => { if(e.target===m) close(); };
+  draw(); inp.focus();
+}
+document.addEventListener('keydown', e => {
+  if((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==='k'){ e.preventDefault(); $('#palette') ? $('#palette').remove() : openPalette(); }
+  else if(e.key==='/' && !e.target.closest('input,textarea,select') && !$('.modal')){ e.preventDefault(); openPalette(); }
+});
 
 /* ---------- app screen ---------- */
 let CUR = null, DETAIL = null;
@@ -1565,10 +2264,11 @@ async function openApp(kind, name, tab){
   $('#vApp').innerHTML = `
     <button class="pill" id="back" style="margin:0 0 18px">‹ All apps</button>
     <div class="apphead">
-      <div class="icon" style="background:${color(a.name)};margin:0">${esc(a.name[0].toUpperCase())}</div>
+      ${iconHTML(a)}
       <div><h2>${esc(a.name)} <span class="status" id="stPill"></span>
         <button class="star" id="star" title="Favorite"></button></h2><p id="desc">${esc(a.desc)}</p></div>
       <div class="acts">
+        <a class="btn blue" id="openWeb" target="_blank" rel="noopener" hidden>↗ Open</a>
         <button class="btn green" data-act="start">▶ Start</button>
         <button class="btn orange" data-act="restart">↻ Restart</button>
         <button class="btn red" data-act="stop">■ Stop</button>
@@ -1589,6 +2289,18 @@ async function refreshApp(){
   const p = $('#stPill'); if(!p) return;
   p.textContent = statusText(DETAIL.status); p.style.background = dotColor(DETAIL.status);
   if(DETAIL.desc) $('#desc').textContent = DETAIL.desc;
+  const url = appUrl(CUR, DETAIL), o = $('#openWeb');
+  if(o){ o.hidden = !url; if(url) o.href = url; }
+}
+function appUrl(a, d){
+  const custom = (HOME.apps[keyOf(a)]||{}).url; if(custom) return custom;
+  const w = (d && d.web || [])[0];
+  return w ? `${w.scheme}://${location.hostname}:${w.port}` : '';
+}
+async function setAppPref(field, value){
+  const k = keyOf(CUR);
+  try { HOME = await call('api/home', {apps:{[k]:{[field]:value}}}); } catch(e){ return toast(e.message, true); }
+  if(field==='icon') openApp(CUR.kind, CUR.name, 'overview'); else { refreshApp(); subTab('overview'); }
 }
 function subTab(s){
   clearInterval(LOGTIMER);
@@ -1629,7 +2341,17 @@ function subTab(s){
     const firstDir = [...chips].find(c => DETAIL.paths[c.dataset.i].dir);
     if(firstDir) firstDir.click(); else $('#appBrowser').innerHTML = '<div class="empty">Click the file above to open it.</div>';
   } else {
-    sub.innerHTML = `<div class="card"><table>${DETAIL.info.map(([k,v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table></div>`;
+    const pref = HOME.apps[keyOf(CUR)] || {}, url = appUrl(CUR, DETAIL);
+    sub.innerHTML = `<div class="card"><table>${DETAIL.info.map(([k,v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}
+      <tr><td>Website</td><td>${url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>` : '<span class="ms">none found</span>'}
+        ${pref.url ? '<span class="ms">(your link)</span>' : url ? '<span class="ms">(found automatically)</span>' : ''}
+        <button class="btn sm" id="setUrl">✎ Change</button>${pref.url ? '<button class="btn sm" id="autoUrl">Auto</button>' : ''}</td></tr>
+      <tr><td>Logo</td><td><code>${esc(logoName(CUR))}</code> <button class="btn sm" id="setIcon">✎ Change</button>
+        <span class="ms">names from <a href="https://dashboardicons.com" target="_blank" rel="noopener">dashboardicons.com</a></span></td></tr>
+      </table></div>`;
+    $('#setUrl').onclick = () => { const v = prompt('Web address for this app (e.g. http://192.168.1.10:8096). Leave empty to find it automatically:', url); if(v!==null) setAppPref('url', v.trim()); };
+    if($('#autoUrl')) $('#autoUrl').onclick = () => setAppPref('url', '');
+    $('#setIcon').onclick = () => { const v = prompt('Logo name from dashboardicons.com (e.g. jellyfin, pi-hole, nextcloud). Leave empty for automatic:', pref.icon||''); if(v!==null) setAppPref('icon', v.trim().toLowerCase()); };
   }
 }
 async function doAction(act){
@@ -1922,8 +2644,32 @@ async function openSettings(){
     <div class="srow">${Object.entries(a.fonts).map(([k,f]) => `<button class="fontsw ${L.font===k?'on':''}" data-font="${k}" style="font-family:${esc(f)}">Aa <span>${k[0].toUpperCase()+k.slice(1)}</span></button>`).join('')}</div>
     <h3>App icons</h3>
     <div class="srow">${[['rounded','16px'],['circle','50%'],['square','6px']].map(([k,r]) => `<button class="iconsw ${L.icons===k?'on':''}" data-icons="${k}"><div style="border-radius:${r}"></div>${k[0].toUpperCase()+k.slice(1)}</button>`).join('')}</div>
-    <div class="srow" style="margin-top:22px"><button class="btn" id="resetLook">Reset to default</button></div>
+    <h3>Weather on the home screen</h3>
+    <div class="srow"><input class="find" id="wxq" placeholder="Type your town or city…" style="max-width:280px" value="${esc((HOME.weather||{}).name||'')}">
+      <button class="btn" id="wxs">Search</button>
+      <span class="seg"><button class="btn sm ${(HOME.weather||{}).unit!=='c'?'blue':''}" data-unit="f">°F</button><button class="btn sm ${(HOME.weather||{}).unit==='c'?'blue':''}" data-unit="c">°C</button></span>
+      ${HOME.weather && HOME.weather.name ? '<button class="btn sm" id="wxoff">Remove</button>' : ''}</div>
+    <div class="srow" id="wxres"></div>
+    <h3>Home screen</h3>
+    <div class="srow"><button class="btn" id="resetLayout">Reset icon order & folders</button>
+      <span class="ms">Tip: drag icons to move them; drop one on another to make a folder. On a phone, press and hold.</span></div>
+    <div class="srow" style="margin-top:22px"><button class="btn" id="resetLook">Reset look to default</button></div>
   </div>`;
+  const W = HOME.weather || {};
+  const setWx = async w => { try { HOME = await call('api/home', {weather:w}); toast(w.name ? 'Weather set to '+w.name : 'Weather removed'); openSettings(); } catch(e){ toast(e.message, true); } };
+  const searchWx = async () => {
+    const q = $('#wxq').value.trim(); if(!q) return;
+    $('#wxres').innerHTML = '<span class="ms">Searching…</span>';
+    try { const r = await call('api/geocode?q='+enc(q));
+      $('#wxres').innerHTML = r.results.length ? r.results.map((x,i) => `<button class="btn" data-i="${i}">📍 ${esc(x.name)}</button>`).join('') : '<span class="ms">No places found</span>';
+      $('#wxres').querySelectorAll('[data-i]').forEach(b => b.onclick = () => setWx({...r.results[b.dataset.i], unit: W.unit || 'f'}));
+    } catch(e){ $('#wxres').innerHTML = `<span class="ms">${esc(e.message)}</span>`; }
+  };
+  $('#wxs').onclick = searchWx; $('#wxq').onkeydown = e => { if(e.key==='Enter') searchWx(); };
+  $('#vSet').querySelectorAll('[data-unit]').forEach(b => b.onclick = () => W.name ? setWx({...W, unit:b.dataset.unit}) : toast('Pick your town first'));
+  if($('#wxoff')) $('#wxoff').onclick = () => setWx({});
+  $('#resetLayout').onclick = async () => { if(!confirm('Put all icons back in A–Z order and remove folders?')) return;
+    HOME.order = []; HOME.folders = {}; await saveHome(); toast('Home screen reset'); };
   const save = async (chg, quiet) => {
     try { const r = await call('api/appearance', chg); $('#theme').textContent = r.css; if(!quiet) openSettings(); }
     catch(e){ toast(e.message, true); }
@@ -2011,7 +2757,8 @@ setInterval(() => { if(document.hidden) return;
   if(VIEW==='apps'){ loadStats(); loadApps(); } }, 5000);
 setInterval(() => { if(!document.hidden && VIEW==='app' && CUR) refreshApp(); }, 10000);
 setInterval(() => { if(!document.hidden) loadNotes(); }, 60000);
-route(); loadNotes();
+loadHome().then(route); loadNotes();
+if('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('sw.js').catch(()=>{});
 </script></body></html>"""
 
 
@@ -2097,6 +2844,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(500, "No login set up yet. On the server run:  sudo python3 app.py --setup",
                                      "text/plain; charset=utf-8")
                 return self.do_login() if self.command == "POST" else self.login_page()
+            if url in PUBLIC_PATHS:      # needed by phones to install the app; nothing private in them
+                if url == "/manifest.webmanifest":
+                    return self.send(200, json.dumps(manifest()), "application/manifest+json")
+                if url == "/sw.js":
+                    return self.send(200, SW_JS, "text/javascript")
+                return self.send(200, app_icon(int(url[10:13])), "image/png")
             if url == "/logout":
                 SESSIONS.pop(self.session_id(), None)
                 return self.redirect("login", "sgui=; Max-Age=0; Path=/")
@@ -2146,6 +2899,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"actions": public(server_tools()), "root": os.geteuid() == 0})
         elif url.path == "/api/job":
             self.send_json(get_job(q.get("id")))
+        elif url.path == "/api/home":
+            self.send_json(get_home())
+        elif url.path == "/api/weather":
+            self.send_json(weather())
+        elif url.path == "/api/geocode":
+            self.send_json(geocode(q.get("q")))
+        elif url.path == "/icon":
+            data = get_icon(q.get("name", ""))
+            if not data:
+                raise ApiError(404, "no logo")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "max-age=604800")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
         elif url.path == "/api/apps":
             self.send_json({"host": os.uname().nodename, "apps": list_apps()})
         elif url.path == "/api/app":
@@ -2189,7 +2960,9 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(min(length, 10 * 1024 * 1024)) or b"{}")
         except ValueError:
             raise ApiError(400, "bad request")
-        if path == "/api/run":
+        if path == "/api/home":
+            self.send_json(save_home(body))
+        elif path == "/api/run":
             if body.get("tool"):
                 acts = server_tools()
             else:
@@ -2256,7 +3029,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global ROOT, CHECK_HOST
+    global ROOT, CHECK_HOST, LISTEN_PORT
     ap = argparse.ArgumentParser(description="Bare-bones server dashboard")
     ap.add_argument("--install", action="store_true", help="set up login and run in the background at every boot")
     ap.add_argument("--uninstall", action="store_true", help="remove the background service")
@@ -2278,6 +3051,7 @@ def main():
         return self_update()
 
     ROOT = a.root
+    LISTEN_PORT = a.port
     has_login = bool(CONFIG.get("hash"))
     host = a.host or ("0.0.0.0" if has_login else "127.0.0.1")
     if host not in ("127.0.0.1", "localhost", "::1") and not has_login:
