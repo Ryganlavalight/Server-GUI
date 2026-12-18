@@ -47,7 +47,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -3521,6 +3521,8 @@ PAGE = r"""<!DOCTYPE html>
   .drv+.drv{border-top:6px solid #f3f4f8}
   .cpcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
   .ifc table{width:100%}
+  #cpMain>*+*{margin-top:14px}
+  #cpBack:not([hidden])~#vTerm .termwrap{height:calc(100vh - 182px)}
   @media (max-width:600px){
     .cpgrid{grid-template-columns:1fr 1fr;gap:10px}.cptile{padding:13px;min-height:116px;border-radius:16px}
     .cptile .cpi{font-size:26px}.cpcards{grid-template-columns:1fr}
@@ -3610,6 +3612,7 @@ PAGE = r"""<!DOCTYPE html>
     .tbar .ms,.tbar .tl{display:none}.tbar .btn{padding:6px 10px}
     #grid[data-isz=s],#cats[data-isz=s] .grid{grid-template-columns:repeat(5,1fr)}#grid[data-isz=l],#cats[data-isz=l] .grid{grid-template-columns:repeat(3,1fr)}
     .termwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom));border-radius:10px}
+    #cpBack:not([hidden])~#vTerm .termwrap{height:calc(100dvh - 202px - env(safe-area-inset-bottom))}
     .tkeys{display:flex}
     body.termview main{padding-left:6px;padding-right:6px}
     .subtabs{display:flex;overflow-x:auto;white-space:nowrap;scrollbar-width:none}.subtabs .pill{flex:none}
@@ -3655,6 +3658,7 @@ PAGE = r"""<!DOCTYPE html>
   </div>
 </header>
 <main>
+  <button class="pill" id="cpBack" hidden style="margin:0 0 16px" onclick="go('#/control')">‹ Control Panel</button>
   <section id="vApps">
     <div class="hero"><div class="clock"><div class="greet" id="greet" hidden></div><div id="time" class="clocktxt"></div><div id="date"></div></div><div class="wx" id="wx"></div></div>
     <div class="stats" id="stats"></div>
@@ -3730,8 +3734,11 @@ function route(){
 }
 let INTRO_T;
 function intro(){ document.body.classList.add('intro'); clearTimeout(INTRO_T); INTRO_T = setTimeout(() => document.body.classList.remove('intro'), 900); }
+let CPBACK = null;   // the page a Control Panel tile opened, which gets a back button
 function show(view){
   if(VIEW !== view) intro();
+  if(view !== CPBACK) CPBACK = null;
+  $('#cpBack').hidden = !CPBACK;
   VIEW = view;
   const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', tools:'#vTools', store:'#vStore', terminal:'#vTerm', control:'#vCP'};
   Object.entries(V).forEach(([k,sel]) => $(sel).hidden = k!==view);
@@ -4795,8 +4802,8 @@ function dockerBanner(s){
       <button class="btn blue" id="instDocker" style="margin-left:8px">Install Docker</button></div>`;
   return '';
 }
-function wireDockerBanner(){
-  const b = $('#instDocker'); if(!b) return;
+function wireDockerBanner(root){
+  const b = root.querySelector('#instDocker'); if(!b) return;
   b.onclick = async () => { if(!confirm('Install Docker now with Docker\'s official script? This takes a few minutes.')) return;
     try { const r = await call('api/run', {tool:true, id:'installdocker'}); showJob(r.job, 'Install Docker', () => route()); } catch(e){ toast(e.message, true); } };
 }
@@ -4807,7 +4814,7 @@ function drawStore(){
     <div class="tools"><input class="search" id="stSearch" placeholder="Search ${STORE.apps.length} apps…"><div class="chips">${cats.map(c =>
       `<button class="chip ${c===cat?'on':''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div>
       <a class="chip" href="#/docker" style="margin-left:auto;text-decoration:none">🐳 Manage installed apps ›</a></div><div class="sgrid" id="sgrid"></div>`;
-  wireDockerBanner();
+  wireDockerBanner($('#stBody'));
   const draw = () => {
     const q = $('#stSearch').value.toLowerCase(), c = store.get('storecat', 'All');
     const list = STORE.apps.filter(a => (c==='All' || a.cat===c) && (!q || (a.name+' '+a.desc+' '+a.cat).toLowerCase().includes(q)));
@@ -4885,9 +4892,9 @@ async function drawStacks(el){
         <button class="btn" data-a="remove" data-n="${esc(s.name)}" data-ours="${s.ours?1:''}" title="Remove">🗑</button>` : ''}</div></div>`).join('')
     : `<div class="empty">No Docker apps yet. Get one from the App Store, or make one with “New container”.</div>`}</div>
     <div class="ms" style="color:#ccd;margin-top:8px">Apps from the App Store live in ${esc(r.dir)}/&lt;name&gt;/compose.yaml. Edits keep a backup of the old file.</div>`;
-  wireDockerBanner();
-  $('#dkNew').onclick = newContainerDialog;
-  if($('#dkAll')) $('#dkAll').onclick = async () => { if(!confirm('Update every Docker app now?')) return;
+  wireDockerBanner(el);
+  el.querySelector('#dkNew').onclick = newContainerDialog;
+  if(el.querySelector('#dkAll')) el.querySelector('#dkAll').onclick = async () => { if(!confirm('Update every Docker app now?')) return;
     try { const j = await call('api/run', {tool:true, id:'dockerupdateall'}); showJob(j.job, 'Update all Docker apps', refreshStacks); } catch(e){ toast(e.message, true); } };
   el.querySelectorAll('[data-e]').forEach(b => b.onclick = () => editStack(b.dataset.e));
   el.querySelectorAll('[data-a]').forEach(b => b.onclick = async () => {
@@ -5187,13 +5194,14 @@ const CPT = [['users','👤','Users','Accounts, passwords and admins'],['shares'
   ['hardware','🖥️','Hardware & power','Your machine, restart and shut down'],['network','🌐','Network','Addresses, server name, Tailscale'],
   ['security','🛡️','Security','Firewall, SSH and sign-in attempts'],['updates','⬆️','Updates','System and app updates','#/updates'],
   ['logs','📜','Logs','Errors and system messages'],['time','🕐','Date & time','Time zone and clock sync'],
-  ['docker','🐳','Docker','Containers and compose apps','#/docker'],['tools','🧰','All tools','Every one-click command','#/tools'],
+  ['docker','🐳','Docker','Containers and compose apps'],['tools','🧰','All tools','Every one-click command','#/tools'],
   ['settings','⚙️','Dashboard settings','Home screen, look and profile','#/settings']];
 async function openControl(sec){
   if(!sec) return drawCPHome();
   const t = CPT.find(x => x[0]===sec); if(!t || t[4]) return go(t ? t[4] : '#/control');
   $('#vCP').innerHTML = `<button class="pill" style="margin:0 0 16px" onclick="go('#/control')">‹ Control Panel</button>
     <div class="cphead"><span class="cpi">${t[1]}</span><div><h2>${esc(t[2])}</h2><p>${esc(t[3])}</p></div></div><div id="cpBody"><div class="empty" style="color:#ccc">Loading…</div></div>`;
+  if(sec==='docker') return drawStacks($('#cpBody'));
   let r; try { r = await call('api/cp?s='+sec); } catch(e){ $('#cpBody').innerHTML = `<div class="card"><div class="empty">${esc(e.message)}</div></div>`; return; }
   if(VIEW!=='control') return;
   const body = $('#cpBody');
@@ -5203,7 +5211,7 @@ async function openControl(sec){
   if(r.actions.length) drawActions($('#cpActs'), r.actions, {cp:sec});
 }
 async function drawCPHome(){
-  $('#vCP').innerHTML = `<div class="cpgrid">${CPT.map(([id,i,l,d,h]) => `<a class="cptile" href="${h || '#/control/'+id}" data-id="${id}">
+  $('#vCP').innerHTML = `<div class="cpgrid">${CPT.map(([id,i,l,d,h]) => `<a class="cptile" href="${h || '#/control/'+id}" data-id="${id}" ${h ? `onclick="CPBACK='${h.slice(2)}'"` : ''}>
       <span class="cpi">${i}</span><b>${esc(l)}</b><span class="ms">${esc(d)}</span><span class="cpsub" id="cps_${id}"></span></a>`).join('')}</div>`;
   let o; try { o = await call('api/cp?s=overview'); } catch(e){ return; }
   const set = (id, t) => { const e = $('#cps_'+id); if(e) e.textContent = t; };
