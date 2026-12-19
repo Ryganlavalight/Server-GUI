@@ -47,7 +47,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.8.3"
+VERSION = "0.8.4"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -64,6 +64,7 @@ CONFIG = {}
 SESSIONS = {}                              # session id -> expiry time
 SESSION_HOURS = 12
 FAILS = {}                                 # ip -> (count, locked_until)
+LOGIN_LOCK = threading.Lock()              # one password check at a time, so parallel guesses all count
 INSTALL_DIR = "/opt/server-gui"
 SERVICE_FILE = "/etc/systemd/system/server-gui.service"
 
@@ -520,7 +521,9 @@ def system_info(with_procs=False):
             mounts.append({"mount": "/", "dev": "", "fs": "", "total": u.total, "used": u.used})
         procs = None
         if with_procs:
-            procs, PREV["proc"] = processes(dt, PREV["proc"], os.sysconf("SC_CLK_TCK"))
+            pdt = t - PREV["proc_t"] if PREV.get("proc_t") else 0   # since the last process sample, not any sample
+            procs, PREV["proc"] = processes(pdt, PREV["proc"], os.sysconf("SC_CLK_TCK"))
+            PREV["proc_t"] = t
         PREV["t"] = t
 
     info = {}
@@ -680,10 +683,21 @@ PROTECTED = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/
              "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var"}
 
 
-def to_trash(full):
-    dest = os.path.join(TRASH_DIR, time.strftime("%Y%m%d-%H%M%S"), full.lstrip("/"))
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    shutil.move(full, dest)
+def to_trash(full, permanent=False):
+    """Move to the trash. Things already in the trash are deleted for good, and so is anything when permanent is
+    set. Things on another drive are refused: moving them would copy them onto the system disk."""
+    trash = os.path.realpath(TRASH_DIR)
+    os.makedirs(trash, exist_ok=True)
+    if not permanent and full != trash and not full.startswith(trash + "/"):
+        if os.lstat(full).st_dev != os.stat(trash).st_dev:
+            raise ApiError(409, "This is on another drive, so it can't go to the trash.")
+        dest = os.path.join(trash, time.strftime("%Y%m%d-%H%M%S"), full.lstrip("/"))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        return shutil.move(full, dest)
+    if os.path.isdir(full) and not os.path.islink(full):
+        shutil.rmtree(full)
+    else:
+        os.remove(full)
 
 
 def check_name_only(name):
@@ -691,14 +705,15 @@ def check_name_only(name):
         raise ApiError(400, "enter a name only, without slashes")
 
 
-def delete_path(p):
-    full = safe_path(p)
+def delete_path(p, permanent=False):
+    p = os.path.normpath("/" + (p or ""))
+    full = os.path.join(safe_path(os.path.dirname(p)), os.path.basename(p))   # a link itself, not what it points to
     if full in PROTECTED or full == os.path.realpath(ROOT) or full.count("/") < 2:
         raise ApiError(403, "that's a system folder, it can't be deleted from here")
     if not os.path.lexists(full):
         raise ApiError(404, "not found")
     try:
-        to_trash(full)
+        to_trash(full, permanent)
     except PermissionError:
         raise ApiError(403, "permission denied (try running with sudo)")
     return {"ok": True}
@@ -2265,7 +2280,7 @@ def store_render(app_id, values, check=True):
         elif typ == F_PATH:
             if not val.startswith("/") or ".." in val or not re.fullmatch(r"[\w./ -]+", val):
                 raise ApiError(400, f"{label}: enter a full folder path like /srv/media")
-            if val.rstrip("/") in PROTECTED:
+            if os.path.realpath(val) in PROTECTED:
                 raise ApiError(400, f"{label}: choose a folder inside, not {val} itself")
         elif typ == F_PASS:
             if not val:
@@ -2344,7 +2359,8 @@ def list_stacks():
             for fn in ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"):
                 f = os.path.join(STACKS_DIR, n, fn)
                 if STACK_RE.fullmatch(n) and os.path.isfile(f):
-                    stacks[n] = {"name": n, "file": f, "dir": os.path.dirname(f), "ours": True, "containers": []}
+                    stacks[n] = {"name": n, "file": f, "files": [f], "dir": os.path.dirname(f), "ours": True,
+                                 "containers": []}
                     break
     if shutil.which("docker"):
         fmt = '{{.Names}}\t{{.State}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.config_files"}}\t{{.Label "com.docker.compose.project.working_dir"}}'
@@ -2352,13 +2368,20 @@ def list_stacks():
             n, state, proj, files, wd = (line.split("\t") + [""] * 5)[:5]
             if not proj:
                 continue
-            s = stacks.setdefault(proj, {"name": proj, "file": files.split(",")[0], "dir": wd, "ours": False,
-                                         "containers": []})
+            fl = [f for f in files.split(",") if f]      # every file, so override files aren't dropped
+            s = stacks.setdefault(proj, {"name": proj, "file": fl[0] if fl else "", "files": fl, "dir": wd,
+                                         "ours": False, "containers": []})
             s["containers"].append({"name": n, "state": state})
     for s in stacks.values():
         s["running"] = sum(c["state"] == "running" for c in s["containers"])
-        s["editable"] = bool(s["file"]) and os.path.isfile(s["file"])
+        s["editable"] = bool(s["files"]) and all(os.path.isfile(f) for f in s["files"])
     return sorted(stacks.values(), key=lambda s: s["name"])
+
+
+def compose_base(cc, s):
+    """compose command for one stack, with all of its files and its folder."""
+    return (cc + (["--project-directory", s["dir"]] if s["dir"] else [])
+            + sum((["-f", f] for f in s["files"]), []) + ["-p", s["name"]])
 
 
 def find_stack(name):
@@ -2393,9 +2416,7 @@ def stack_job(name, action):
         raise ApiError(400, "Docker compose isn't installed")
     if not s["editable"]:
         raise ApiError(400, "this stack's compose file can't be found on disk")
-    base = cc + ["-f", s["file"], "-p", name]
-    if s["dir"]:
-        base[len(cc):len(cc)] = ["--project-directory", s["dir"]]
+    base = compose_base(cc, s)
     steps = {"deploy": [base + ["config", "-q"], base + ["up", "-d", "--remove-orphans"]],
              "update": [base + ["pull"], base + ["up", "-d", "--remove-orphans"]],
              "stop": [base + ["stop"]], "start": [base + ["up", "-d"]], "restart": [base + ["restart"]],
@@ -2647,7 +2668,7 @@ def docker_update_steps():
     steps = []
     for s in list_stacks():
         if cc and s["editable"]:
-            base = cc + ["-f", s["file"], "-p", s["name"]]
+            base = compose_base(cc, s)
             steps += [base + ["pull"], base + ["up", "-d", "--remove-orphans"]]
     return steps
 
@@ -3106,7 +3127,8 @@ def cp_shares(b):
         if any(s["name"].lower() == name.lower() for s in smb_shares()):
             raise ApiError(409, "a share with that name already exists")
         path = str(b.get("path", "")).rstrip("/")
-        if not path.startswith("/") or ".." in path or path in PROTECTED or not re.fullmatch(r"[\w./ -]+", path):
+        if (not path.startswith("/") or ".." in path or os.path.realpath(path) in PROTECTED
+                or not re.fullmatch(r"[\w./ -]+", path)):
             raise ApiError(400, "folder: a full path like /srv/share (not a system folder)")
         users = [x for x in re.split(r"[,\s]+", str(b.get("users", ""))) if x]
         for x in users:
@@ -3677,7 +3699,7 @@ PAGE = r"""<!DOCTYPE html>
   .tk.on{background:var(--accent)}
   body.termview footer{display:none}
   .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin:6px 0 22px;flex-wrap:wrap}
-  #time{font-size:56px;font-weight:300;line-height:1;letter-spacing:-1px;text-shadow:0 2px 12px rgba(0,0,0,.3)}
+  #time{font-weight:300;line-height:1;letter-spacing:-1px;text-shadow:0 2px 12px rgba(0,0,0,.3)}
   #date{font-size:16px;color:#dfe2f2;margin-top:6px}
   .wx{display:flex;align-items:center;gap:12px;background:rgba(255,255,255,.1);border-radius:16px;padding:10px 16px;min-height:62px}
   .wxi{font-size:38px;line-height:1}.wxt{font-size:24px;font-weight:600}.wxd{font-size:12px;color:#dfe2f2}
@@ -4039,6 +4061,7 @@ function drawGrid(){
   g.innerHTML = keys.length ? keys.map(k => tileHTML(k, byKey)).join('') : '<div class="empty" style="color:#ccc">No apps here</div>';
   if(EDIT && !flat) g.insertAdjacentHTML('beforeend', `<div class="app tile newfolder" id="newFolder"><div class="icon folder add">＋</div><span>New folder</span></div>`);
   g.querySelectorAll('.tile[data-k]').forEach(el => wireTile(el, flat ? null : g));
+  paintBadges();
   const nf = $('#newFolder'); if(nf) nf.onclick = () => {
     const name = prompt('Folder name:', 'Folder'); if(!name) return;
     const id = 'f' + Date.now().toString(36); HOME.folders[id] = {name, items:[]}; HOME.order.push('folder:'+id);
@@ -4425,8 +4448,11 @@ async function browse(el, p, main){
       return call('api/rename', {path:p, name}).then(again, e => toast(e.message, true));
     }
     if(ev.target.closest('[data-del]')){
-      if(!confirm(`Move "${r.dataset.name}" to the trash?`)) return;
-      return call('api/delete', {path:p}).then(() => { toast('Moved to trash'); again(); }, e => toast(e.message, true));
+      const inTrash = p.startsWith(TRASH + '/');
+      if(!confirm(inTrash ? `Delete "${r.dataset.name}" for good? This can't be undone.` : `Move "${r.dataset.name}" to the trash?`)) return;
+      const del = permanent => call('api/delete', {path:p, permanent}).then(() => { toast(inTrash || permanent ? 'Deleted' : 'Moved to trash'); again(); },
+        e => e.status===409 && !permanent && confirm(e.message + '\n\nDelete it for good? This can\'t be undone.') ? del(true) : toast(e.message, true));
+      return del(inTrash);
     }
     r.dataset.dir==='true' ? nav(p) : openFile(p, again);
   });
@@ -4442,17 +4468,20 @@ async function browse(el, p, main){
   if(main) el.querySelector('[data-trash]').onclick = () => nav(TRASH);
   const input = el.querySelector('input[type=file]');
   el.querySelector('[data-up]').onclick = () => input.click();
-  input.onchange = () => upload(input.files, base, again);
+  const names = new Set(d.entries.map(e => e.name));
+  input.onchange = () => upload(input.files, base, again, names);
   el.ondragover = e => { e.preventDefault(); el.classList.add('dragging'); };
   el.ondragleave = e => { if(!el.contains(e.relatedTarget)) el.classList.remove('dragging'); };
-  el.ondrop = e => { e.preventDefault(); el.classList.remove('dragging'); upload(e.dataTransfer.files, base, again); };
+  el.ondrop = e => { e.preventDefault(); el.classList.remove('dragging'); upload(e.dataTransfer.files, base, again, names); };
 }
-async function upload(files, base, done){
+async function upload(files, base, done, names){
   for(const f of files){
+    const ask = names.has(f.name);
+    if(ask && !confirm(`"${f.name}" already exists. Replace it? (the old one goes to the trash)`)) continue;
     const send = overwrite => fetch(`api/upload?path=${enc(base+'/'+f.name)}${overwrite?'&overwrite=1':''}`,
                                    {method:'POST', headers:{'X-Token':TOKEN}, body:f});
     toast(`Uploading ${f.name}…`);
-    let r = await send(false);
+    let r = await send(ask);
     if(r.status===409 && confirm(`"${f.name}" already exists. Replace it? (the old one goes to the trash)`)) r = await send(true);
     if(r.status===401){ location.href='login'; return; }
     if(r.ok) toast(`Uploaded ${f.name} ✓`);
@@ -5167,7 +5196,10 @@ async function loadLive(){
     </div>`).join('');
   el.hidden = !Object.keys(LIVE).length || !P().show.live;
   el.querySelectorAll('[data-k]').forEach(c => c.onclick = () => { const [kind, ...n] = c.dataset.k.split(':'); go(`#/app/${kind}/${enc(n.join(':'))}`); });
-  document.querySelectorAll('#grid .tile[data-k]').forEach(t => { const w = LIVE[t.dataset.k];
+  paintBadges();
+}
+function paintBadges(){   // badges on home icons, in both the All grid and the Categories view
+  document.querySelectorAll('#grid .tile[data-k], #cats .tile[data-k]').forEach(t => { const w = LIVE[t.dataset.k];
     t.querySelector('.lbadge')?.remove();
     if(w && w.badge) t.querySelector('.icon').insertAdjacentHTML('beforeend', `<div class="lbadge">${esc(w.badge)}</div>`); });
 }
@@ -5366,7 +5398,7 @@ function drawCats(q){
   el.innerHTML = html || '<div class="empty" style="color:#ccc">No apps to show. Check Settings → Apps shown.</div>';
   el.querySelectorAll('.tile[data-k]').forEach(t => wireTile(t, null));
   const st = $('#sysToggle'); if(st) st.onclick = () => { store.set('sysopen', !open); drawCats(); };
-  if(Object.keys(LIVE).length) loadLive();
+  paintBadges();
 }
 async function setCategory(){
   const cur = catOf(CUR);
@@ -5622,20 +5654,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_login(self):
         ip = self.client_address[0]
-        count, until = FAILS.get(ip, (0, 0))
-        if until > time.time():
-            return self.login_page(f"Too many tries. Wait {int(until - time.time()) + 1} seconds.")
         length = min(int(self.headers.get("Content-Length") or 0), 4096)
         form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode(errors="replace")).items()}
-        if check_login(form.get("username", ""), form.get("password", "")):
-            FAILS.pop(ip, None)
+        with LOGIN_LOCK:
+            count, until = FAILS.get(ip, (0, 0))
+            wait = until - time.time()
+            ok = wait <= 0 and check_login(form.get("username", ""), form.get("password", ""))
+            if ok:
+                FAILS.pop(ip, None)
+            elif wait <= 0:
+                count += 1
+                FAILS[ip] = (0, time.time() + 60) if count >= 5 else (count, 0)
+        if wait > 0:
+            return self.login_page(f"Too many tries. Wait {int(wait) + 1} seconds.")
+        if ok:
             sid = secrets.token_urlsafe(32)
             SESSIONS[sid] = time.time() + SESSION_HOURS * 3600
             return self.redirect("./", f"sgui={sid}; HttpOnly; SameSite=Strict; Path=/")
-        count += 1
-        FAILS[ip] = (count, time.time() + 60 if count >= 5 else 0)
-        if count >= 5:
-            FAILS[ip] = (0, time.time() + 60)
         self.login_page("Wrong username or password.")
 
     def handle_api(self, fn):
@@ -5946,7 +5981,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/updates/install":
             self.send_json(install_updates())
         elif path == "/api/delete":
-            self.send_json(delete_path(body.get("path", "")))
+            self.send_json(delete_path(body.get("path", ""), body.get("permanent") is True))
         elif path == "/api/rename":
             self.send_json(rename_path(body.get("path", ""), body.get("name", "")))
         elif path == "/api/mkdir":
@@ -5974,27 +6009,35 @@ class Handler(BaseHTTPRequestHandler):
         if os.path.isdir(full):
             raise ApiError(409, "a folder with that name already exists")
         if os.path.exists(full) and not overwrite:
-            self.rfile.read(length)                  # drain the body before answering
+            self.copy_body(length, None)             # drain the body in chunks, never all at once
             raise ApiError(409, "a file with that name already exists")
         tmp = full + ".uploading"
         try:
             with open(tmp, "wb") as f:
-                left = length
-                while left > 0:
-                    chunk = self.rfile.read(min(left, 1024 * 1024))
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    left -= len(chunk)
+                left = self.copy_body(length, f)
             if left:
                 os.remove(tmp)
                 raise ApiError(400, "upload was cut off")
             if os.path.exists(full):
-                to_trash(full)
+                try:
+                    to_trash(full)
+                except ApiError:
+                    pass                             # on another drive: the rename below replaces it
             os.rename(tmp, full)
         except PermissionError:
             raise ApiError(403, "permission denied (try running with sudo)")
         return {"ok": True}
+
+    def copy_body(self, length, f):
+        """Read the request body 1 MB at a time into f (None: throw it away). Returns the bytes still missing."""
+        while length > 0:
+            chunk = self.rfile.read(min(length, 1024 * 1024))
+            if not chunk:
+                break
+            if f:
+                f.write(chunk)
+            length -= len(chunk)
+        return length
 
     def log_message(self, fmt, *args):
         pass

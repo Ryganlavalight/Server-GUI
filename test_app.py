@@ -1,5 +1,7 @@
 """Quick checks for the app-specific commands. Run: python3 -m unittest"""
+import os
 import re
+import tempfile
 import unittest
 
 import app
@@ -58,6 +60,33 @@ class AppCommands(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
         self.assertLessEqual({"about", "boot", "timers", "bigfiles"}, set(ids))
         self.assertEqual(app.cp_info("server"), {})
+
+
+class ReviewFixes(unittest.TestCase):
+    def test_compose_keeps_every_file(self):
+        s = {"name": "p", "dir": "/w", "files": ["/w/compose.yml", "/w/compose.override.yml"]}
+        cmd = app.compose_base(["docker", "compose"], s)
+        self.assertEqual(cmd.count("-f"), 2)
+        self.assertIn("/w/compose.override.yml", cmd)
+
+    def test_system_folders_refused(self):
+        for bad in ("/", "//etc", "/etc/"):
+            with self.assertRaises(app.ApiError, msg=bad):
+                app.store_render("filebrowser", {"files": bad}, check=False)
+
+    def test_delete_in_trash_frees_space(self):
+        tmp = tempfile.mkdtemp()
+        old, app.TRASH_DIR = app.TRASH_DIR, os.path.join(tmp, "trash")
+        try:
+            f = os.path.join(tmp, "x.txt")
+            open(f, "w").close()
+            app.delete_path(f)
+            inside = [os.path.join(r, n) for r, _, ns in os.walk(app.TRASH_DIR) for n in ns]
+            self.assertEqual(len(inside), 1)
+            app.delete_path(inside[0])
+            self.assertFalse(os.path.exists(inside[0]))
+        finally:
+            app.TRASH_DIR = old
 
 
 if __name__ == "__main__":
