@@ -47,7 +47,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.8.4"
+VERSION = "0.8.5"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -61,7 +61,8 @@ NAME_RE = re.compile(r"[A-Za-z0-9@._:\-]+")
 CONFIG_PATH = ("/etc/server-gui/config.json" if os.geteuid() == 0
                else os.path.expanduser("~/.config/server-gui/config.json"))
 CONFIG = {}
-SESSIONS = {}                              # session id -> expiry time
+SESSIONS = {}                              # sha256 of session id -> expiry time
+SESSIONS_LOCK = threading.Lock()
 SESSION_HOURS = 12
 FAILS = {}                                 # ip -> (count, locked_until)
 LOGIN_LOCK = threading.Lock()              # one password check at a time, so parallel guesses all count
@@ -1790,6 +1791,48 @@ def setup():
     with os.fdopen(fd, "w") as f:
         json.dump(CONFIG, f)
     print(f"\nSaved to {CONFIG_PATH}")
+
+
+def sessions_path():
+    return os.path.join(os.path.dirname(CONFIG_PATH), "sessions.json")
+
+
+def sid_key(sid):
+    return hashlib.sha256(sid.encode()).hexdigest()   # so the file on disk never holds a usable cookie
+
+
+def save_sessions():
+    """Keep sign-ins (and the page token) across restarts and --update. Owner-only file."""
+    now = time.time()
+    data = {"pw": sid_key(CONFIG.get("hash", "")), "token": TOKEN,
+            "sessions": {k: e for k, e in list(SESSIONS.items()) if e > now}}
+    path = sessions_path()
+    try:
+        with SESSIONS_LOCK:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(data, f)
+            os.replace(path + ".tmp", path)
+    except OSError:
+        pass                     # can't write: sign-ins just won't survive a restart
+
+
+def load_sessions():
+    global TOKEN
+    try:
+        with open(sessions_path()) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict) or data.get("pw") != sid_key(CONFIG.get("hash", "")):
+        return                   # password changed since (or no login): everyone signs in again
+    now = time.time()
+    sessions = data.get("sessions")
+    if isinstance(sessions, dict):
+        SESSIONS.update({k: e for k, e in sessions.items() if isinstance(e, (int, float)) and e > now})
+    if isinstance(data.get("token"), str) and data["token"]:
+        TOKEN = data["token"]    # pages left open keep working after the restart
 
 
 def server_ip():
@@ -5624,12 +5667,14 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def logged_in(self):
-        sid = self.session_id()
-        exp = SESSIONS.get(sid)
+        key = sid_key(self.session_id())
+        exp = SESSIONS.get(key)
         if exp and exp > time.time():
-            SESSIONS[sid] = time.time() + SESSION_HOURS * 3600   # stay signed in while active
+            SESSIONS[key] = new = time.time() + SESSION_HOURS * 3600   # stay signed in while active
+            if new - exp > 600:      # write the longer expiry to disk at most every 10 minutes
+                save_sessions()
             return True
-        SESSIONS.pop(sid, None)
+        SESSIONS.pop(key, None)
         return False
 
     def redirect(self, where, cookie=None):
@@ -5669,7 +5714,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.login_page(f"Too many tries. Wait {int(wait) + 1} seconds.")
         if ok:
             sid = secrets.token_urlsafe(32)
-            SESSIONS[sid] = time.time() + SESSION_HOURS * 3600
+            SESSIONS[sid_key(sid)] = time.time() + SESSION_HOURS * 3600
+            save_sessions()
             return self.redirect("./", f"sgui={sid}; HttpOnly; SameSite=Strict; Path=/")
         self.login_page("Wrong username or password.")
 
@@ -5697,7 +5743,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, fh.read(), mimetypes.guess_type(f)[0] or "image/jpeg")
             if url == "/logout":
                 close_terminals(self.session_id())
-                SESSIONS.pop(self.session_id(), None)
+                SESSIONS.pop(sid_key(self.session_id()), None)
+                save_sessions()
                 return self.redirect("login", "sgui=; Max-Age=0; Path=/")
             if CONFIG.get("hash") and not self.logged_in():
                 if url == "/":
@@ -6065,6 +6112,7 @@ def main():
     if a.update:
         return self_update()
 
+    load_sessions()
     ROOT = a.root
     LISTEN_PORT = a.port
     has_login = bool(CONFIG.get("hash"))

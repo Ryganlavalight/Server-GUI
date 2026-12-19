@@ -91,3 +91,39 @@ class ReviewFixes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Sessions(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.saved = app.CONFIG_PATH, app.CONFIG, app.TOKEN
+        app.CONFIG_PATH = os.path.join(self.dir.name, "config.json")
+        app.CONFIG = {"hash": "h1"}
+        app.SESSIONS.clear()
+
+    def tearDown(self):
+        app.CONFIG_PATH, app.CONFIG, app.TOKEN = self.saved
+        app.SESSIONS.clear()
+        self.dir.cleanup()
+
+    def test_sign_ins_survive_a_restart(self):
+        app.SESSIONS[app.sid_key("cookie")] = app.time.time() + 3600
+        app.SESSIONS[app.sid_key("old")] = app.time.time() - 1
+        token = app.TOKEN
+        app.save_sessions()
+        self.assertEqual(os.stat(app.sessions_path()).st_mode & 0o777, 0o600)
+        with open(app.sessions_path()) as f:
+            self.assertNotIn("cookie", f.read())            # only hashes on disk
+        app.SESSIONS.clear()
+        app.TOKEN = "new"
+        app.load_sessions()
+        self.assertEqual(list(app.SESSIONS), [app.sid_key("cookie")])
+        self.assertEqual(app.TOKEN, token)
+
+    def test_new_password_signs_everyone_out(self):
+        app.SESSIONS[app.sid_key("cookie")] = app.time.time() + 3600
+        app.save_sessions()
+        app.SESSIONS.clear()
+        app.CONFIG = {"hash": "h2"}
+        app.load_sessions()
+        self.assertEqual(app.SESSIONS, {})
