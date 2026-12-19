@@ -1,6 +1,7 @@
 """Quick checks for the app-specific commands. Run: python3 -m unittest"""
 import os
 import re
+import shutil
 import tempfile
 import unittest
 
@@ -87,6 +88,172 @@ class ReviewFixes(unittest.TestCase):
             self.assertFalse(os.path.exists(inside[0]))
         finally:
             app.TRASH_DIR = old
+
+
+class FilePaths(unittest.TestCase):
+    """The file manager must never reach outside the folder it was started on."""
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.root = os.path.join(self.tmp, "root")
+        os.makedirs(os.path.join(self.root, "docs"))
+        os.makedirs(os.path.join(self.tmp, "root2"))                 # a sibling that shares the name's start
+        os.symlink(self.tmp, os.path.join(self.root, "out"))         # a link that points outside
+        os.symlink(os.path.join(self.tmp, "root2"), os.path.join(self.root, "sib"))
+        self.old = app.ROOT, app.TRASH_DIR
+        app.ROOT, app.TRASH_DIR = self.root, os.path.join(self.tmp, "trash")
+
+    def tearDown(self):
+        app.ROOT, app.TRASH_DIR = self.old
+        shutil.rmtree(self.tmp)
+
+    def test_inside_is_allowed(self):
+        self.assertEqual(app.safe_path("/docs"), os.path.join(self.root, "docs"))
+        self.assertEqual(app.safe_path(""), self.root)
+        self.assertEqual(app.rel(app.safe_path("/docs")), "/docs")
+
+    def test_links_out_are_refused(self):
+        for bad in ("/out", "/out/root2", "/sib", "docs/../out", "/docs/../../..", "../root2"):
+            with self.assertRaises(app.ApiError, msg=bad) as e:
+                app.safe_path(bad)
+            self.assertEqual(e.exception.code, 403)
+
+    def test_top_folder_cannot_be_deleted(self):   # started with --root, "/" is that folder
+        for bad in ("/", "", "/..", "//", "/docs/.."):
+            with self.assertRaises(app.ApiError, msg=bad):
+                app.delete_path(bad)
+        self.assertTrue(os.path.isdir(self.root))
+
+    def test_rename_takes_a_name_only(self):
+        for bad in ("", ".", "..", "a/b", "../x"):
+            with self.assertRaises(app.ApiError, msg=bad):
+                app.rename_path("/docs", bad)
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "docs")))
+
+
+class Login(unittest.TestCase):
+    """Sign in through the real web server, and lock out after 5 wrong tries."""
+    def setUp(self):
+        import http.server, threading
+        salt, h = app.hash_pw("correct horse")
+        self.saved = app.CONFIG, app.CHECK_HOST
+        app.CONFIG, app.CHECK_HOST = {"username": "admin", "salt": salt, "hash": h}, False
+        app.FAILS.clear()
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        app.CONFIG, app.CHECK_HOST = self.saved
+        app.FAILS.clear()
+
+    def login(self, user, pw):
+        import http.client, urllib.parse
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=10)
+        c.request("POST", "/login", urllib.parse.urlencode({"username": user, "password": pw}),
+                  {"Content-Type": "application/x-www-form-urlencoded"})
+        r = c.getresponse()
+        body = r.read().decode()
+        c.close()
+        return r.status, r.getheader("Set-Cookie") or "", body
+
+    def test_check_login(self):
+        self.assertTrue(app.check_login("admin", "correct horse"))
+        for user, pw in (("admin", "wrong"), ("Admin", "correct horse"), ("", ""), ("admin", "")):
+            self.assertFalse(app.check_login(user, pw), (user, pw))
+        app.CONFIG = {}
+        self.assertFalse(app.check_login("admin", "correct horse"))      # no login set up: nobody gets in
+
+    def test_right_password_signs_in(self):
+        status, cookie, _ = self.login("admin", "correct horse")
+        self.assertEqual(status, 303)
+        sid = cookie.split(";")[0].split("=", 1)[1]
+        self.assertIn(sid, app.SESSIONS)
+        self.assertIn("HttpOnly", cookie)
+        app.SESSIONS.pop(sid)
+
+    def test_wrong_password_is_refused(self):
+        status, cookie, body = self.login("admin", "nope")
+        self.assertEqual((status, cookie), (401, ""))
+        self.assertIn("Wrong username or password", body)
+
+    def test_lockout_after_five_wrong_tries(self):
+        for _ in range(5):
+            self.assertEqual(self.login("admin", "nope")[0], 401)
+        status, cookie, body = self.login("admin", "correct horse")    # even the right password waits
+        self.assertEqual((status, cookie), (401, ""))
+        self.assertIn("Too many tries", body)
+        count, until = app.FAILS["127.0.0.1"]
+        app.FAILS["127.0.0.1"] = (count, until - 61)                    # the minute is up
+        self.assertEqual(self.login("admin", "correct horse")[0], 303)
+        self.assertNotIn("127.0.0.1", app.FAILS)                       # and the count starts over
+
+    def test_success_resets_the_count(self):
+        for _ in range(4):
+            self.login("admin", "nope")
+        self.assertEqual(self.login("admin", "correct horse")[0], 303)
+        for _ in range(4):
+            self.login("admin", "nope")
+        self.assertEqual(self.login("admin", "correct horse")[0], 303)   # 8 wrong in all, never 5 in a row
+
+
+class ControlPanelInput(unittest.TestCase):
+    """Bad input to Control Panel actions is refused before any command runs."""
+    def setUp(self):
+        from unittest import mock
+        self.ran = []
+        for p in (mock.patch.object(app, "need_admin", lambda: None),
+                  mock.patch.object(app, "run_ok", lambda cmd, stdin=None, timeout=30: self.ran.append(cmd)),
+                  mock.patch.object(app, "run", lambda cmd: "UTC\nEurope/London\n")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def refused(self, fn, body):
+        with self.assertRaises(app.ApiError, msg=body) as e:
+            fn(body)
+        self.assertIn(e.exception.code, (400, 404), body)
+        self.assertEqual(self.ran, [], body)
+
+    def test_unknown_actions(self):
+        for fn in app.CP_OPS.values():
+            self.refused(fn, {"op": "rm -rf /", "name": "ok"})
+
+    def test_user_names(self):
+        for bad in ("", "Root", "-x", "1abc", "a;b", "a b", "a/b", "$(id)", "a" * 33):
+            self.refused(app.cp_users, {"op": "add", "name": bad, "password": "goodpassword"})
+
+    def test_passwords(self):
+        for bad in (None, 12345678, "short", "a" * 201, "pass:word1", "password\\nroot:x"):
+            self.assertRaises(app.ApiError, app.check_password, bad)
+        self.assertEqual(app.check_password("good pass 123!"), "good pass 123!")
+
+    def test_hostname(self):
+        for bad in ("", "-bad", "bad-", "a_b", "a.b", "a;reboot", "a b", "a" * 64):
+            self.refused(app.cp_network, {"op": "hostname", "name": bad})
+        app.cp_network({"op": "hostname", "name": "my-server"})
+        self.assertEqual(self.ran, [["hostnamectl", "set-hostname", "my-server"]])
+
+    def test_firewall_port(self):
+        for bad in ("", "ssh", "22;reboot", "22 23", "22/icmp", "-22", "123456"):
+            for op in ("allow", "deny", "delete"):
+                self.refused(app.cp_security, {"op": op, "port": bad})
+        app.cp_security({"op": "allow", "port": "8080/tcp"})
+        app.cp_security({"op": "delete", "port": "6000:6010/udp"})
+        self.assertEqual(self.ran, [["ufw", "allow", "8080/tcp"], ["ufw", "delete", "allow", "6000:6010/udp"]])
+
+    def test_time_zone(self):
+        for bad in ("", "Mars/Base", "../../etc/passwd", "UTC; reboot"):
+            self.refused(app.cp_time, {"op": "timezone", "tz": bad})
+        app.cp_time({"op": "timezone", "tz": "Europe/London"})
+        self.assertEqual(self.ran, [["timedatectl", "set-timezone", "Europe/London"]])
+
+    def test_share_name(self):
+        from unittest import mock
+        with mock.patch("os.path.isfile", return_value=True), mock.patch.object(app, "read", return_value=""):
+            for bad in ("", "a b", "a]b", "[global]", "a/b", "x" * 41):
+                self.refused(app.cp_shares, {"op": "add", "name": bad, "path": "/srv/x"})
+            for bad in ("srv/x", "/srv/../etc", "/etc", "/home", "/srv/x;y", "/srv/x\\n[evil]"):
+                self.refused(app.cp_shares, {"op": "add", "name": "ok", "path": bad})
 
 
 if __name__ == "__main__":
