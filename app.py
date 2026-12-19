@@ -707,7 +707,8 @@ def check_name_only(name):
 
 def delete_path(p, permanent=False):
     p = os.path.normpath("/" + (p or ""))
-    full = os.path.join(safe_path(os.path.dirname(p)), os.path.basename(p))   # a link itself, not what it points to
+    # normpath: "/" joins to "<root>/", which must still match the root check below
+    full = os.path.normpath(os.path.join(safe_path(os.path.dirname(p)), os.path.basename(p)))   # a link itself, not what it points to
     if full in PROTECTED or full == os.path.realpath(ROOT) or full.count("/") < 2:
         raise ApiError(403, "that's a system folder, it can't be deleted from here")
     if not os.path.lexists(full):
