@@ -44,6 +44,15 @@ class AppCommands(unittest.TestCase):
         for bad in ("", "-rf", "a;b", "a b", "$(id)", "x" * 254):
             self.assertEqual(step(bad)[1], 1, bad)
 
+    def test_downloads_never_open_as_web_pages(self):
+        headers = lambda name: app.download_headers("/srv/" + name)
+        self.assertEqual(headers("a.html")[0], "text/plain; charset=utf-8")   # its source, not a page
+        for risky in ("a.svg", "a.xhtml", "a"):
+            self.assertTrue(headers(risky)[1].startswith("attachment"), risky)
+        for fine in ("a.png", "a.mp4", "a.pdf", "a.txt"):
+            self.assertTrue(headers(fine)[1].startswith("inline"), fine)
+        self.assertEqual(headers("my\r\nfile.txt")[1], "inline; filename*=UTF-8''my%0D%0Afile.txt")   # no header tricks
+
     def test_server_section(self):
         ids = [a["id"] for a in app.cp_actions("server")]
         self.assertEqual(len(ids), len(set(ids)))

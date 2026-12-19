@@ -47,7 +47,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.8.2"
+VERSION = "0.8.3"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -320,6 +320,17 @@ def write_text(p, text, create):
     except PermissionError:
         raise ApiError(403, "permission denied (try running with sudo)")
     return {"ok": True, "path": rel(full)}
+
+
+def download_headers(full):
+    """Content-Type and Content-Disposition for a file from Files. Only types that can't run scripts open in the
+    browser: a .html or .svg there would run as the dashboard itself."""
+    ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+    if ctype.startswith("text/") or ctype in ("application/json", "application/xml"):
+        ctype = "text/plain; charset=utf-8"           # show the source, never run it as a page
+    show = ctype.startswith(("image/", "video/", "audio/", "text/plain")) and ctype != "image/svg+xml"
+    return ctype, ("inline" if show or ctype == "application/pdf" else "attachment") + \
+        "; filename*=UTF-8''" + urllib.parse.quote(os.path.basename(full))
 
 
 # ---------------------------------------------------------------- system monitor
@@ -818,8 +829,8 @@ APP_COMMANDS = [
         ("dk_ps", "All containers", "Every container, running or stopped, with its image and ports.", ["docker", "ps", "-a"]),
         ("dk_images", "Downloaded images", "Every image Docker has downloaded, and its size.", ["docker", "images"]),
         ("dk_df", "Docker disk usage", "Space used by images, containers and volumes.", ["docker", "system", "df"]),
-        ("dk_prune", "Clean up Docker", "Removes stopped containers, unused networks and old images. Your data (volumes) is kept.",
-         ["docker", "system", "prune", "-f"], {"confirm": "Remove stopped containers and unused images?"})]),
+        ("dk_prune", "Clean up Docker", "Removes old image versions left over after updates. Your apps and their data aren't touched.",
+         ["docker", "image", "prune", "-f"], {"confirm": "Remove old Docker images?"})]),
     (r"^service:sshd?$", "SSH", [
         ("ssh_logins", "Recent sign-ins", "SSH logins from the last day, including failed ones and unknown names.",
          ["sh", "-c", 'journalctl -u ssh -u sshd --since=-24h --no-pager | grep -E "Accepted|Failed|Invalid" | tail -n 100']),
@@ -1108,9 +1119,9 @@ def server_tools():
     if shutil.which("docker"):
         t.append(act("dockerdf", "Docker disk usage", "Space used by Docker images, containers and volumes.",
                      [["docker", "system", "df"]], group="Disk"))
-        t.append(act("dockerprune", "Docker cleanup", "Removes stopped containers, unused networks and old images "
-                     "nothing uses. Your volumes (data) are kept.", [["docker", "system", "prune", "-f"]],
-                     confirm="Remove stopped containers and unused images?", group="Disk"))
+        t.append(act("dockerprune", "Docker cleanup", "Removes old image versions left over after updates. "
+                     "Your apps and their data aren't touched.", [["docker", "image", "prune", "-f"]],
+                     confirm="Remove old Docker images?", group="Disk"))
     t.append(act("ips", "IP addresses", "This server's addresses on each network connection, and its gateway.",
                  [["ip", "-brief", "address"], ["ip", "route"]], group="Network"))
     t.append(act("listening", "Open ports", "Every program waiting for connections and the port it uses.",
@@ -5842,14 +5853,23 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.isfile(full):
                 raise ApiError(404, "file not found")
             try:
-                with open(full, "rb") as f:
-                    data = f.read()
+                f = open(full, "rb")
             except PermissionError:
                 raise ApiError(403, "permission denied")
-            ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
-            if ctype.startswith("text/") or ctype in ("application/json", "application/xml"):
-                ctype += "; charset=utf-8"
-            self.send(200, data, ctype)
+            with f:
+                size = os.fstat(f.fileno()).st_size
+                ctype, disposition = download_headers(full)
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(size))
+                self.send_header("Content-Disposition", disposition)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    self.connection.sendfile(f, 0, size)    # straight from disk: a 20 GB movie never fills memory
+                except OSError:
+                    pass                                    # the browser stopped reading (Safari does this with videos)
         else:
             raise ApiError(404, "not found")
 
