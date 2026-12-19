@@ -47,7 +47,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -801,9 +801,150 @@ def apt_steps(pkg):
     return [["apt-get", "install", "--only-upgrade", "-y", "-o", "Dpkg::Options::=--force-confold", pkg]]
 
 
+# (pattern, group, commands): extra commands for one app, shown first on its Actions tab. The pattern is matched
+# against "service:<name>" or "docker:<image>". Docker apps run them inside the container; HOST is a name you type.
+AS_WWW = {"user": "www-data"}
+APP_COMMANDS = [
+    (r"^service:tailscaled$|^docker:(.*/)?tailscale/tailscale(:|@|$)", "Tailscale", [
+        ("ts_status", "Devices on your Tailscale", "Every device on your Tailscale network, and which ones are online.", ["tailscale", "status"]),
+        ("ts_ip", "This server's Tailscale address", "The 100.x.y.z address your other devices use to reach this server.", ["tailscale", "ip"]),
+        ("ts_netcheck", "Connection check", "Tests this server's internet the way Tailscale sees it, and which relay is closest.", ["tailscale", "netcheck"]),
+        ("ts_ping", "Ping a device", "Checks the link to one of your devices, and whether it's direct (fast) or through a relay (slower).",
+         ["tailscale", "ping", "HOST"], {"param": ("Device name or 100.x address", "")}),
+        ("ts_exits", "Exit nodes", "Devices you can send your internet traffic through, for example on public Wi-Fi.", ["tailscale", "exit-node", "list"]),
+        ("ts_serve", "HTTPS address status", "What Tailscale is sharing from this server over https://.", ["tailscale", "serve", "status"]),
+        ("ts_version", "Tailscale version", "Which version of Tailscale is installed.", ["tailscale", "version"])]),
+    (r"^service:docker$", "Docker", [
+        ("dk_ps", "All containers", "Every container, running or stopped, with its image and ports.", ["docker", "ps", "-a"]),
+        ("dk_images", "Downloaded images", "Every image Docker has downloaded, and its size.", ["docker", "images"]),
+        ("dk_df", "Docker disk usage", "Space used by images, containers and volumes.", ["docker", "system", "df"]),
+        ("dk_prune", "Clean up Docker", "Removes stopped containers, unused networks and old images. Your data (volumes) is kept.",
+         ["docker", "system", "prune", "-f"], {"confirm": "Remove stopped containers and unused images?"})]),
+    (r"^service:sshd?$", "SSH", [
+        ("ssh_logins", "Recent sign-ins", "SSH logins from the last day, including failed ones and unknown names.",
+         ["sh", "-c", 'journalctl -u ssh -u sshd --since=-24h --no-pager | grep -E "Accepted|Failed|Invalid" | tail -n 100']),
+        ("ssh_keys", "Server fingerprints", "This server's ID codes. Your SSH app shows one the first time it connects: they should match.",
+         ["sh", "-c", 'for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$f"; done'])]),
+    (r"^service:smbd$", "File sharing", [
+        ("smb_shares", "Shares in use", "Which shared folders are open right now, and from which computer.", ["smbstatus", "-S"]),
+        ("smb_files", "Open files", "Files someone has open over the network right now.", ["smbstatus", "-L"]),
+        ("smb_users", "Sharing accounts", "Everyone who has a file sharing password.", ["pdbedit", "-L"])]),
+    (r"^service:fail2ban$", "fail2ban", [
+        ("f2b_jails", "All protections", "Each fail2ban protection (jail) and how many addresses it has blocked.", ["fail2ban-client", "status"]),
+        ("f2b_unban", "Unblock everyone", "Lifts every ban. Handy if you locked out one of your own devices.",
+         ["fail2ban-client", "unban", "--all"], {"confirm": "Unblock every banned address?"})]),
+    (r"^service:systemd-resolved$", "DNS", [
+        ("dns_status", "DNS servers in use", "Which DNS servers each network connection asks for website addresses.", ["resolvectl", "status"]),
+        ("dns_flush", "Clear DNS cache", "Forgets remembered website addresses, so DNS changes (like a new Pi-hole) work right away.",
+         ["resolvectl", "flush-caches"])]),
+    (r"^service:NetworkManager$", "Network", [
+        ("nm_devices", "Network connections", "Each network device, whether it's connected, and to what.", ["nmcli", "device", "status"])]),
+    (r"^service:snapd$", "Snaps", [
+        ("snap_list", "Installed snaps", "Apps installed as snaps, and their versions.", ["snap", "list"]),
+        ("snap_updates", "Snap updates waiting", "Snaps with a newer version ready (they update by themselves).", ["snap", "refresh", "--list"])]),
+    (r"^service:unattended-upgrades$", "Automatic updates", [
+        ("uu_log", "What was updated automatically", "The last automatic security updates and when they ran.",
+         ["tail", "-n", "80", "/var/log/unattended-upgrades/unattended-upgrades.log"])]),
+    (r"^service:wg-quick@", "WireGuard", [
+        ("wg_show", "Connected devices", "Each WireGuard device, when it last connected and how much data it sent.", ["wg", "show"])]),
+    (r"^service:nginx$", "Web server", [
+        ("ngx_sites", "Websites turned on", "The site files nginx is serving right now.", ["ls", "-l", "/etc/nginx/sites-enabled"])]),
+    (r"^service:pihole-FTL$|^docker:(.*/)?pihole(:|@|$)", "Pi-hole", [
+        ("ph_status", "Pi-hole status", "Whether Pi-hole is answering and blocking right now.", ["pihole", "status"]),
+        ("ph_pause", "Pause blocking for 5 minutes", "Handy when a website won't work. Blocking turns back on by itself.", ["pihole", "disable", "5m"]),
+        ("ph_on", "Turn blocking back on", "Starts blocking ads again right away.", ["pihole", "enable"]),
+        ("ph_lists", "Update block lists", "Downloads the newest lists of ad and tracker addresses. Takes a minute.", ["pihole", "-g"]),
+        ("ph_query", "Is a website blocked?", "Type a website. Shows which of your lists blocks it, if any.",
+         ["pihole", "-q", "HOST"], {"param": ("Website", "doubleclick.net")}),
+        ("ph_version", "Pi-hole version", "Versions of Pi-hole, its web page and its DNS engine (FTL).", ["pihole", "-v"])]),
+    (r"^service:jellyfin$|^docker:(.*/)?jellyfin(:|@|$)", "Jellyfin", [
+        ("jf_health", "Is Jellyfin healthy?", "Asks Jellyfin if it's working. It answers Healthy when all is well.",
+         ["curl", "-fsS", "http://localhost:8096/health"]),
+        ("jf_info", "Version and server name", "Jellyfin's version and the name your devices see.",
+         ["curl", "-fsS", "http://localhost:8096/System/Info/Public"]),
+        ("jf_gpu", "Graphics card for video", "Hardware video conversion (transcoding) needs a device listed here. "
+         "'No such file' means Jellyfin can't use the graphics card.", ["ls", "-l", "/dev/dri"])]),
+    (r"^service:plexmediaserver$|^docker:(.*/)?(plex|pms-docker)(:|@|$)", "Plex", [
+        ("px_info", "Version and account link", 'Plex\'s version, and claimed="1" if it\'s linked to your Plex account.',
+         ["curl", "-fsS", "http://localhost:32400/identity"]),
+        ("px_gpu", "Graphics card for video", "Hardware video conversion (Plex Pass) needs a device listed here. "
+         "'No such file' means Plex can't use the graphics card.", ["ls", "-l", "/dev/dri"])]),
+    (r"^docker:(.*/)?immich-server(:|@|$)", "Immich", [
+        ("im_users", "Immich accounts", "Everyone with an Immich account, and who is an admin.", ["immich-admin", "list-users"]),
+        ("im_version", "Immich version", "Which version of Immich is running.", ["immich-admin", "version"]),
+        ("im_dbcheck", "Check the database", "Makes sure Immich's database is set up the way this version expects. Useful after an update.",
+         ["immich-admin", "schema-check"])]),
+    (r"^docker:(.*/)?home-assistant(:|@|$)", "Home Assistant", [
+        ("ha_check", "Check configuration", "Finds mistakes in your YAML files. Run it before restarting Home Assistant.",
+         ["python3", "-m", "homeassistant", "--script", "check_config", "-c", "/config"]),
+        ("ha_version", "Home Assistant version", "Which version of Home Assistant is running.", ["python3", "-m", "homeassistant", "--version"])]),
+    (r"^docker:(docker\.io/)?(library/)?nextcloud(:|@|$)", "Nextcloud", [
+        ("nc_status", "Nextcloud status", "Its version, and whether it's in maintenance mode.", ["php", "occ", "status"], AS_WWW),
+        ("nc_scan", "Rescan all files", "Finds files added outside Nextcloud, for example over file sharing. Can take a while.",
+         ["php", "occ", "files:scan", "--all"], AS_WWW),
+        ("nc_maint", "Turn off maintenance mode", "Use this if Nextcloud is stuck in maintenance mode after an update.",
+         ["php", "occ", "maintenance:mode", "--off"], AS_WWW),
+        ("nc_indices", "Fix missing database indices", "Clears the 'missing indices' warning on Nextcloud's admin page.",
+         ["php", "occ", "db:add-missing-indices"], AS_WWW),
+        ("nc_apps", "Update Nextcloud apps", "Updates Nextcloud's own apps (Calendar, Contacts…) to their newest versions.",
+         ["php", "occ", "app:update", "--all"], AS_WWW)]),
+    (r"^docker:(.*/)?vaultwarden/server(:|@|$)", "Vaultwarden", [
+        ("vw_alive", "Is it working?", "Asks Vaultwarden if it's up and answering.",
+         ["sh", "-c", '/healthcheck.sh && echo "Vaultwarden is up and answering."']),
+        ("vw_version", "Vaultwarden version", "Which version of Vaultwarden is running.", ["/vaultwarden", "--version"])]),
+    (r"^docker:(.*/)?itzg/minecraft-server(:|@|$)", "Minecraft", [
+        ("mc_players", "Who's playing", "Players online right now.", ["rcon-cli", "list"]),
+        ("mc_save", "Save the world now", "Writes the world to disk right away. It also saves by itself every few minutes.", ["rcon-cli", "save-all"]),
+        ("mc_whitelist", "Allowed players", "Players on the whitelist (if it's on, only they can join).", ["rcon-cli", "whitelist", "list"])]),
+    (r"^docker:(.*/)?ollama/ollama(:|@|$)", "Ollama", [
+        ("ol_models", "Downloaded models", "AI models on this server, and their size.", ["ollama", "list"]),
+        ("ol_running", "Models in memory", "Models loaded right now, and whether they run on the graphics card or the processor.", ["ollama", "ps"])]),
+    (r"^docker:(.*/)?gitea/gitea(:|@|$)", "Gitea", [
+        ("gt_users", "Gitea accounts", "Everyone with a Gitea account, and who is an admin.", ["gitea", "admin", "user", "list"], {"user": "git"})]),
+    (r"^docker:(.*/)?jc21/nginx-proxy-manager(:|@|$)", "Proxy", [
+        ("npm_test", "Check proxy settings", "Looks for mistakes in the web proxy's settings.", ["nginx", "-t"]),
+        ("npm_reload", "Reload proxy settings", "Applies the settings again without stopping the proxy.", ["nginx", "-s", "reload"])]),
+    (r"^docker:(.*/)?(postgres|pgvecto-rs)(:|@|$)", "Database", [
+        ("pg_ready", "Is the database answering?", "Checks that the database is up and taking connections.", ["pg_isready"]),
+        ("pg_list", "Databases and sizes", "Each database inside and how much space it takes.",
+         ["sh", "-c", 'psql -U "${POSTGRES_USER:-postgres}" -d postgres -c "\\l+"'])]),
+    (r"^docker:(.*/)?valkey(:|@|$)", "Database", [
+        ("vk_ping", "Is it answering?", "Asks the cache if it's working. PONG means yes.", ["valkey-cli", "ping"])]),
+    (r"^docker:(.*/)?redis(:|@|$)", "Database", [
+        ("rd_ping", "Is it answering?", "Asks the cache if it's working. PONG means yes.", ["redis-cli", "ping"])]),
+]
+
+
+def param_cmd(pre, cmd):
+    """pre + cmd, with HOST in cmd filled in by the name or address the person typed (checked first)."""
+    @py_step(" ".join(pre + cmd))
+    def step(host=""):
+        if not HOST_RE.fullmatch(host) or host.startswith("-"):
+            return "Please type a plain name or address, like example.com or my-laptop", 1
+        code, out, err = run_full(pre + [host if x == "HOST" else x for x in cmd], timeout=120)
+        return out + err, code
+    return step
+
+
+def app_commands(kind, name, image=""):
+    acts = []
+    for pattern, group, cmds in APP_COMMANDS:
+        if not re.search(pattern, f"{kind}:{image if kind == 'docker' else name}"):
+            continue
+        for id, title, desc, cmd, *more in cmds:
+            o = more[0] if more else {}
+            pre = ["docker", "exec"] + (["-u", o["user"]] if "user" in o else []) + [name] if kind == "docker" else []
+            if not pre and not shutil.which(cmd[0]):
+                continue
+            p = o.get("param")
+            acts.append(act(id, title, desc, [param_cmd(pre, cmd) if p else pre + cmd], o.get("confirm", ""), group=group,
+                            param={"name": "host", "label": p[0], "default": p[1]} if p else None))
+    return acts
+
+
 def app_actions(kind, name):
     check_name(kind, name)
-    acts = []
+    acts, image = [], ""
     if kind == "service":
         unit = name + ".service"
         props = {}
@@ -915,7 +1056,7 @@ def app_actions(kind, name):
     if folders:
         acts.append(act("du", "Disk space used", "How much space the app's folders take up.",
                         [["du", "-sh"] + folders[:8]], group="Info"))
-    return acts
+    return app_commands(kind, name, image) + acts
 
 
 def server_tools():
@@ -3122,7 +3263,7 @@ def cp_info(section):
         return {"timezone": t.get("Timezone", local_tz()), "ntp": t.get("NTP") == "yes",
                 "synced": t.get("NTPSynchronized") == "yes", "now": time.strftime("%A %d %B %Y, %H:%M:%S %Z"),
                 "zones": run(["timedatectl", "list-timezones"]).split()}
-    if section == "logs":
+    if section in ("logs", "server"):
         return {}
     if section == "overview":
         s = system_info()
@@ -3186,6 +3327,45 @@ def cp_actions(section):
                pick("dmesg", "failed", "journal")
     if section == "time":
         return [act("timeinfo", "Clock details", "Time zone, sync status and the hardware clock.", [["timedatectl"]], group="Date & time")]
+    if section == "server":
+        g = "About this machine"
+        a = [act("about", "About this machine", "Its model, operating system and Linux version.", [["hostnamectl"]], group=g),
+             act("cpu", "Processor", "The processor's name, how many cores it has and how fast it runs.", [["lscpu"]], group=g)]
+        dmi = os.path.isdir("/sys/class/dmi/id")   # PCs have it; a Raspberry Pi doesn't
+        if dmi:
+            a.append(act("board", "Motherboard and BIOS", "Who made the motherboard, its model and the BIOS version.",
+                         [["sh", "-c", "cd /sys/class/dmi/id && grep -s . board_vendor board_name bios_vendor bios_version bios_date"]],
+                         group=g))
+        if dmi and shutil.which("dmidecode"):
+            a.append(act("ram", "Memory sticks", "Each memory slot, what's in it and how fast it is. 'No Module Installed' is a free slot.",
+                         [["sh", "-c", 'dmidecode -t memory | grep -E "^\\s+(Maximum Capacity|Number Of Devices|Locator|Size|Type|Speed):"']],
+                         group=g))
+        if shutil.which("lspci"):
+            a.append(act("gpu", "Graphics card", "The graphics card, and the video devices apps like Jellyfin and Plex use (/dev/dri).",
+                         [["sh", "-c", 'lspci | grep -iE "vga|3d|display"; ls -l /dev/dri; true']] +
+                         ([["nvidia-smi"]] if shutil.which("nvidia-smi") else []), group=g))
+        a.append(act("link", "Network cable speed", "How fast each network connection is (1000 = gigabit). "
+                     "? or -1 means unplugged, or Wi-Fi.",
+                     [["sh", "-c", 'for i in /sys/class/net/*; do [ -e "$i/device" ] && '
+                       'echo "${i##*/}: $(cat "$i/speed" 2>/dev/null || echo ?) Mb/s"; done; true']], group=g))
+        if shutil.which("vcgencmd"):
+            a.append(act("pi", "Raspberry Pi power and heat", "Temperature, and whether a weak power supply or heat slowed "
+                         "the Pi down (throttled=0x0 means all good).", [["vcgencmd", "measure_temp"], ["vcgencmd", "get_throttled"]],
+                         group=g))
+        a += [act("boot", "What slows down startup", "How long the last startup took, and the slowest parts.",
+                  [["sh", "-c", "systemd-analyze; systemd-analyze blame | head -n 20"]], group="Startup and schedules"),
+              act("timers", "Scheduled tasks", "Everything set to run on a schedule: system timers and cron jobs.",
+                  [["systemctl", "list-timers", "--no-pager"],
+                   ["sh", "-c", 'grep -H "^[^#]" /var/spool/cron/crontabs/* 2>/dev/null || echo "No personal cron jobs."; ls -l /etc/cron.d']],
+                  group="Startup and schedules"),
+              act("bigfiles", "Big files on the system drive", "Files over 1 GB on the drive Linux runs from, biggest first.",
+                  [["sh", "-c", "find / -xdev -type f -size +1G -exec du -h {} + 2>/dev/null | sort -hr | head -n 30"]], group="Disk")]
+        if re.search(r"^md\d+ :", read("/proc/mdstat"), re.M):
+            a.append(act("raid", "RAID status", "Health of your RAID drives, and progress if one is rebuilding.",
+                         [["cat", "/proc/mdstat"]], group="Disk"))
+        if shutil.which("zpool"):
+            a.append(act("zfs", "ZFS pools", "Health of your ZFS pools and any errors.", [["zpool", "status"]], group="Disk"))
+        return a
     return []
 
 
@@ -4025,7 +4205,7 @@ function paletteItems(q){
   const items = [];
   const pages = [['🏠','Home / Apps','#/apps'],['📊','Monitor (Task Manager)','#/monitor'],['📁','Files','#/files'],
     ['🛍️','App Store','#/store'],['🐳','Docker apps','#/docker'],['💻','Terminal','#/terminal'],['🎛️','Control Panel','#/control'],['👤','Users','#/control/users'],['🗂️','File sharing','#/control/shares'],
-    ['🔌','Devices & drives','#/control/devices'],['🖥️','Hardware & power','#/control/hardware'],['🌐','Network','#/control/network'],
+    ['🔌','Devices & drives','#/control/devices'],['🖥️','Hardware & power','#/control/hardware'],['🔧','Server commands','#/control/server'],['🌐','Network','#/control/network'],
     ['🛡️','Security & firewall','#/control/security'],['📜','Logs','#/control/logs'],['🕐','Date & time','#/control/time'],['📋','Processes','#/monitor/processes'],['🧰','Tools','#/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
   pages.forEach(([i,l,h]) => items.push({icon:i, label:l, hint:'Page', run:() => go(h)}));
   items.push({icon:'＋', label:'New container', hint:'Docker', run:() => newContainerDialog()});
@@ -5191,7 +5371,7 @@ async function setCategory(){
 /* ---------- control panel ---------- */
 const CPT = [['users','👤','Users','Accounts, passwords and admins'],['shares','🗂️','File sharing','Shared folders for Windows, Mac and phones'],
   ['devices','🔌','Devices & drives','Disks, USB and cards'],['terminal','💻','Terminal','A command line, like SSH','#/terminal'],
-  ['hardware','🖥️','Hardware & power','Your machine, restart and shut down'],['network','🌐','Network','Addresses, server name, Tailscale'],
+  ['hardware','🖥️','Hardware & power','Your machine, restart and shut down'],['server','🔧','Server commands','Handy commands for this machine'],['network','🌐','Network','Addresses, server name, Tailscale'],
   ['security','🛡️','Security','Firewall, SSH and sign-in attempts'],['updates','⬆️','Updates','System and app updates','#/updates'],
   ['logs','📜','Logs','Errors and system messages'],['time','🕐','Date & time','Time zone and clock sync'],
   ['docker','🐳','Docker','Containers and compose apps'],['tools','🧰','All tools','Every one-click command','#/tools'],

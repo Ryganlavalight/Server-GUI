@@ -13,10 +13,16 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **Quick search:** press Ctrl+K (or /) and type: "restart plex", "logs nginx", "/etc", "settings"…
 - **Phone layout:** bottom tab bar; add it to your home screen to use it like an app
 - **⚡ Actions (on each app):** one-click Check for update / Update, Test config, Reload, Start at
-  boot, Full status, Recent errors, Network ports, Disk space used
+  boot, Full status, Recent errors, Network ports, Disk space used, plus commands made for that app:
+  Tailscale (devices, ping a device, exit nodes), Pi-hole (pause blocking, is a website blocked?),
+  Immich (accounts, database check), Nextcloud (rescan files, maintenance mode off), Jellyfin / Plex
+  (health, graphics card), Home Assistant (check config), Minecraft (who's playing, save), and more
+  for Vaultwarden, Ollama, Gitea, databases, Docker, SSH, file sharing, fail2ban and WireGuard
 - **🎛️ Control Panel:** Users (add, password, admin, lock, delete), File sharing (Samba shares),
   Devices & drives, Hardware & power, Network (server name, addresses, Tailscale), Security
-  (firewall rules, SSH, failed sign-ins), Logs, Date & time, plus shortcuts to Terminal, Updates, Docker and Tools
+  (firewall rules, SSH, failed sign-ins), Logs, Date & time, Docker, **🔧 Server commands** (processor,
+  memory sticks, graphics card, cable speed, slow startup, scheduled tasks, big files, RAID / ZFS health),
+  plus shortcuts to Terminal, Updates and Tools
 - **Tools:** everyday server commands: health check, failed services, kernel warnings, disk health,
   biggest folders, cleanup, IP addresses, open ports, ping, firewall, who's logged in, restart/shut down.
   Every button shows the real Linux command it runs, so you learn them as you go.
