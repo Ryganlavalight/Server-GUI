@@ -64,7 +64,7 @@ NAME_RE = re.compile(r"[A-Za-z0-9@._:\-]+")
 CONFIG_PATH = ("/etc/server-gui/config.json" if os.geteuid() == 0
                else os.path.expanduser("~/.config/server-gui/config.json"))
 CONFIG = {}
-SESSIONS = {}                              # session id -> expiry time
+SESSIONS = {}                              # session id -> (expiry time, address that signed in)
 SESSION_HOURS = 12
 FAILS = {}                                 # ip -> (count, locked_until)
 LOGIN_LOCK = threading.Lock()              # one password check at a time, so parallel guesses all count
@@ -114,6 +114,20 @@ def safe_path(p):
 def rel(full):
     r = os.path.relpath(full, os.path.realpath(ROOT))
     return "/" if r == "." else "/" + r
+
+
+def save_file(path, text):
+    """Write a copy, then swap it in, so a full disk can't leave an empty settings file behind.
+    Owner only: settings and compose files can hold passwords, tokens and API keys."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    new = path + ".new"
+    try:
+        with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(text)
+        os.replace(new, path)
+    finally:
+        if os.path.exists(new):          # only there when saving failed
+            os.remove(new)
 
 
 def human_bytes(n):
@@ -802,10 +816,7 @@ def set_discord(body):
 
 
 def save_discord(d):
-    os.makedirs(os.path.dirname(discord_path()), exist_ok=True)
-    fd = os.open(discord_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # holds the bot token: owner only
-    with os.fdopen(fd, "w") as f:
-        json.dump(d, f)
+    save_file(discord_path(), json.dumps(d))       # holds the bot token
 
 
 def discord_api(method, path, body=None, token=None):
@@ -1376,7 +1387,8 @@ def delete_path(p, permanent=False):
 
 def rename_path(p, name):
     check_name_only(name)
-    full = safe_path(p)
+    p = os.path.normpath("/" + (p or ""))
+    full = os.path.join(safe_path(os.path.dirname(p)), os.path.basename(p))   # a link itself, not what it points to
     if full in PROTECTED:
         raise ApiError(403, "that's a system folder, it can't be renamed")
     dest = os.path.join(os.path.dirname(full), name)
@@ -2014,9 +2026,7 @@ def save_home(new):
                                              "lon": float(w["lon"]), "unit": "f" if w.get("unit") == "f" else "c"}
         except (KeyError, TypeError, ValueError):
             raise ApiError(400, "bad weather location")
-    os.makedirs(os.path.dirname(home_path()), exist_ok=True)
-    with open(home_path(), "w") as f:
-        json.dump(h, f)
+    save_file(home_path(), json.dumps(h))
     return h
 
 
@@ -2264,9 +2274,7 @@ def save_look(new, image=None):
         look["avatar"] = ""
     if look["wallpaper"] == "image" and not look.get("image"):
         look["wallpaper"] = "night"
-    os.makedirs(os.path.dirname(look_path()), exist_ok=True)
-    with open(look_path(), "w") as f:
-        json.dump(look, f)
+    save_file(look_path(), json.dumps(look))
     return look
 
 
@@ -2294,8 +2302,7 @@ def save_avatar(data):
         f.write(data)
     look = get_look()
     look["avatar"] = name
-    with open(look_path(), "w") as f:
-        json.dump(look, f)
+    save_file(look_path(), json.dumps(look))
     return look
 
 
@@ -2446,10 +2453,7 @@ def setup():
         break
     salt, h = hash_pw(pw)
     CONFIG.update({"name": name, "username": user, "salt": salt, "hash": h})
-    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(CONFIG, f)
+    save_config()
     print(f"\nSaved to {CONFIG_PATH}")
 
 
@@ -2975,8 +2979,7 @@ def store_install(app_id, values, compose=None):
         if "services:" not in compose or len(compose) > 200_000:
             raise ApiError(400, "the compose file needs a 'services:' section")
         text = compose
-    os.makedirs(v["dir"], exist_ok=True)
-    write_private(os.path.join(v["dir"], "compose.yaml"), text)
+    save_file(os.path.join(v["dir"], "compose.yaml"), text)
     for key, label, typ, default in a["fields"]:
         if typ == F_PATH and not os.path.exists(v[key]):     # only new folders are handed to you; existing ones are left alone
             os.makedirs(v[key])
@@ -2992,9 +2995,7 @@ def store_install(app_id, values, compose=None):
         pref["url"] = f"{a['web']}://{{host}}:{v['port']}"
     home = get_home()
     home["apps"].setdefault("docker:" + v["name"], {}).update(pref)
-    os.makedirs(os.path.dirname(home_path()), exist_ok=True)
-    with open(home_path(), "w") as f:
-        json.dump(home, f)
+    save_file(home_path(), json.dumps(home))
     if a.get("widget"):
         port = v.get("port", "80")
         set_widget("docker:" + v["name"], {"type": a["widget"], "url": f"http://127.0.0.1:{port}",
@@ -3003,13 +3004,6 @@ def store_install(app_id, values, compose=None):
     job = start_job([act("install", f"Install {a['name']}", "", [cmd + ["pull"], cmd + ["up", "-d"]])],
                     "install", None)
     return job | {"key": "docker:" + v["name"]}
-
-
-def write_private(path, text):
-    """Compose files can hold passwords, so only root may read them."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
 
 
 def list_stacks():
@@ -3062,7 +3056,7 @@ def save_stack(name, text, create):
         if os.path.exists(d) or any(s["name"] == name for s in list_stacks()):
             raise ApiError(409, "a stack with that name already exists")
         os.makedirs(d)
-        write_private(os.path.join(d, "compose.yaml"), text)
+        save_file(os.path.join(d, "compose.yaml"), text)
         return {"ok": True}
     s = find_stack(name)
     if not s["editable"]:
@@ -3171,10 +3165,7 @@ def set_widget(key, cfg):
         secret = cfg.get("secret")
         w[key] = {"type": cfg["type"], "url": url, "user": str(cfg.get("user", ""))[:100],
                   "secret": old.get("secret", "") if secret is None else str(secret)[:300]}
-    os.makedirs(os.path.dirname(widgets_path()), exist_ok=True)
-    fd = os.open(widgets_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # holds API keys: owner only
-    with os.fdopen(fd, "w") as f:
-        json.dump(w, f)
+    save_file(widgets_path(), json.dumps(w))       # holds API keys
     LIVE_CACHE.pop(key, None)
     PIHOLE_SID.clear()
     return {"ok": True}
@@ -3283,12 +3274,6 @@ def get_schedule():
     return s
 
 
-def write_schedule(s):
-    os.makedirs(os.path.dirname(sched_path()), exist_ok=True)
-    with open(sched_path(), "w") as f:
-        json.dump(s, f)
-
-
 def save_schedule(new):
     s = get_schedule()
     if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(new.get("time", s["time"]))):
@@ -3302,7 +3287,7 @@ def save_schedule(new):
             s[k] = bool(new[k])
     if s["enabled"] and os.geteuid() != 0:
         raise ApiError(403, "Run the dashboard with sudo so it can install updates on its own.")
-    write_schedule(s)
+    save_file(sched_path(), json.dumps(s))
     return schedule_public()
 
 
@@ -3375,7 +3360,7 @@ def run_scheduled(manual=False):
         finally:
             cur = get_schedule()
             cur["last"] = {"t": time.time(), "ok": ok, "manual": manual}
-            write_schedule(cur)
+            save_file(sched_path(), json.dumps(cur))
             SCHED_STATE["running"] = False
             check_updates(refresh=False)
     threading.Thread(target=work, daemon=True).start()
@@ -3509,10 +3494,7 @@ def terminal_info():
 
 
 def save_config():
-    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(CONFIG, f)
+    save_file(CONFIG_PATH, json.dumps(CONFIG))
 
 
 def confirm_password(body):
@@ -6376,7 +6358,7 @@ const CPV = {
     el.innerHTML = `<div class="cpcards">
       <div class="card"><div class="bar"><b style="flex:1">🧱 Firewall</b>${r.ufw ? badge(r.ufw_on?'on':'off', r.ufw_on?'#20bf6b':'#95a5a6') : badge('not installed','#95a5a6')}</div>
         <div class="fbody">${!r.ufw ? '<span class="ms">Install it with the button below.</span>' : `
-          <span class="ms">${r.ufw_on ? 'Only the ports listed are let in.' : 'Off: every port is open to your network.'}</span>
+          <span class="ms">${r.ufw_on ? 'Only the ports listed are let in, plus ports that Docker apps publish: Docker opens those itself.' : 'Off: every port is open to your network.'}</span>
           ${r.rules.map(x => `<code>${esc(x)}</code>`).join('')}
           <div class="srow" style="margin:0"><button class="btn ${r.ufw_on?'':'blue'}" id="fwT">${r.ufw_on ? 'Turn off' : 'Turn on'}</button>
           <button class="btn" id="fwA">＋ Allow a port</button><button class="btn" id="fwD">− Remove a rule</button></div>`}</div></div>
@@ -6393,8 +6375,8 @@ const CPV = {
     if(!r.ufw) return;
     $('#fwT').onclick = async () => { if(!confirm(r.ufw_on ? 'Turn the firewall off?' : 'Turn the firewall on? SSH, this dashboard and Tailscale will stay allowed.')) return;
       try { await cpDo('security', {op: r.ufw_on ? 'disable' : 'enable'}, again); } catch(e){ toast(e.message, true); } };
-    $('#fwA').onclick = () => formDialog('Allow a port', [{name:'port', label:'Port (e.g. 8096 or 53/udp)'}], v => cpDo('security', {op:'allow', port:v.port}, again), 'Allow');
-    $('#fwD').onclick = () => formDialog('Remove a rule', [{name:'port', label:'Port of the rule to remove (e.g. 8096)'}], v => cpDo('security', {op:'delete', port:v.port}, again), 'Remove');
+    $('#fwA').onclick = () => formDialog('Allow a port', [{name:'port', label:'Port (e.g. 445 or 53/udp)'}], v => cpDo('security', {op:'allow', port:v.port}, again), 'Allow');
+    $('#fwD').onclick = () => formDialog('Remove a rule', [{name:'port', label:'Port of the rule to remove (e.g. 445)'}], v => cpDo('security', {op:'delete', port:v.port}, again), 'Remove');
     $('#sshEd').onclick = () => openFile('/etc/ssh/sshd_config');
   },
   time(el, r, again){
@@ -6450,9 +6432,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def logged_in(self):
         sid = self.session_id()
-        exp = SESSIONS.get(sid)
-        if exp and exp > time.time():
-            SESSIONS[sid] = time.time() + SESSION_HOURS * 3600   # stay signed in while active
+        exp, ip = SESSIONS.get(sid, (0, ""))
+        # other web apps on this server get the cookie too (cookies ignore ports): it only works from where you signed in
+        if exp > time.time() and ip == self.client_address[0]:
+            SESSIONS[sid] = (time.time() + SESSION_HOURS * 3600, ip)   # stay signed in while active
             return True
         SESSIONS.pop(sid, None)
         return False
@@ -6494,7 +6477,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.login_page(f"Too many tries. Wait {int(wait) + 1} seconds.")
         if ok:
             sid = secrets.token_urlsafe(32)
-            SESSIONS[sid] = time.time() + SESSION_HOURS * 3600
+            SESSIONS[sid] = (time.time() + SESSION_HOURS * 3600, ip)
             return self.redirect("./", f"sgui={sid}; HttpOnly; SameSite=Strict; Path=/")
         self.login_page("Wrong username or password.")
 

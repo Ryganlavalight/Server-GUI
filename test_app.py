@@ -147,6 +147,52 @@ class ReviewFixes(unittest.TestCase):
         finally:
             app.CONFIG = old
 
+    def test_sign_in_lockout_and_address(self):
+        seen = []
+
+        def visit(ip, form=b"", cookie=""):
+            h = app.Handler.__new__(app.Handler)                     # just the sign-in code, no web server
+            h.client_address, h.rfile = (ip, 0), io.BytesIO(form)
+            h.headers = {"Content-Length": str(len(form)), "Cookie": cookie}
+            h.login_page = seen.append
+            h.redirect = lambda where, cookie=None: seen.append(cookie)
+            return h
+        orig = app.check_login
+        app.check_login = lambda user, pw: pw == "right"
+        try:
+            for _ in range(5):
+                visit("10.0.0.2", b"password=wrong").do_login()
+            visit("10.0.0.2", b"password=right").do_login()
+            self.assertIn("Too many tries", seen[-1])                 # 5 wrong passwords lock that device out
+            visit("10.0.0.3", b"password=right").do_login()
+            cookie = seen[-1].split(";")[0]                            # sgui=...
+            self.assertTrue(visit("10.0.0.3", cookie=cookie).logged_in())
+            self.assertFalse(visit("172.17.0.5", cookie=cookie).logged_in())   # another app on the server got the cookie
+        finally:
+            app.check_login = orig
+            app.FAILS.clear()
+            app.SESSIONS.clear()
+
+    def test_failed_save_keeps_the_old_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "config.json")
+            app.save_file(f, '{"hash": "kept"}')
+            with self.assertRaises(UnicodeEncodeError):
+                app.save_file(f, '{"hash": "\ud800"}')               # can't be written: fails halfway, like a full disk
+            with open(f) as fh:
+                self.assertEqual(fh.read(), '{"hash": "kept"}')
+            self.assertEqual(os.listdir(d), ["config.json"])         # and no half copy is left behind
+            self.assertEqual(os.stat(f).st_mode & 0o777, 0o600)       # settings hold passwords and tokens
+
+    def test_rename_a_link_not_its_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "movies"))
+            os.makedirs(os.path.join(d, "links"))
+            os.symlink(os.path.join(d, "movies"), os.path.join(d, "links", "movies"))
+            app.rename_path(os.path.join(d, "links", "movies"), "films")
+            self.assertTrue(os.path.isdir(os.path.join(d, "movies")))            # the real folder stays where it was
+            self.assertTrue(os.path.islink(os.path.join(d, "links", "films")))   # only the link got the new name
+
 
 class DiscordBot(unittest.TestCase):
     def test_frames(self):

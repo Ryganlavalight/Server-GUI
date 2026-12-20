@@ -115,6 +115,8 @@ passwords). Your profile picture is the one thing shown before you sign in (on t
 Control Panel changes use fixed commands with checked input, never a typed shell line, and it won't
 let you remove, lock or demote the last working admin account. Live-info API keys are kept in `/etc/server-gui/widgets.json`, also root only.
 With Tailscale, you can reach the dashboard from your phone anywhere without opening any ports.
+A sign-in only works from the device address it was made from, since the other web apps on the server see the
+dashboard's cookie too. If your device's address changes, it asks you to sign in again.
 The terminal downloads xterm.js once from registry.npmjs.org and checks it against a fixed checksum before using it.
 The Discord bot only obeys the person who made it (anyone else gets a polite no), restarts nothing without
 your tap, and keeps its token in `/etc/server-gui/discord.json`, root only. It connects out to Discord, so no port is opened.
