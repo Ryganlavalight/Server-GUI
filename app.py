@@ -1052,8 +1052,8 @@ def ai_open(messages, where, stream=False):
     """Send a chat to the AI on this server, which also sees what /status and /apps show: (response, model)."""
     model = ai_model()
     if not model:
-        raise ApiError(503, "The AI isn't set up yet: install Ollama on the server and download a model "
-                            "(Settings → 💬 Discord has the commands).")
+        raise ApiError(503, "The AI isn't running, or isn't set up yet. To start it: sudo systemctl restart ollama. "
+                            "To set it up: Settings → 💬 Discord has the commands.")
     system = AI_SYSTEM + where + discord_status("The server right now") + "\n\n" + discord_apps()
     body = {"model": model, "stream": stream, "options": {"num_ctx": 8192},      # room for logs as well as the question
             "messages": [{"role": "system", "content": system}] + messages}
@@ -4562,7 +4562,7 @@ PAGE = r"""<!DOCTYPE html>
       <button class="pill" data-t="terminal"><i>💻</i><span>Terminal</span></button>
       <button class="pill" data-t="updates"><i>⬆️</i><span>Updates</span></button>
       <button class="pill" data-t="settings"><i>⚙️</i><span>Settings</span></button>
-      <a class="pill" href="logout"><i>🚪</i><span>Log out</span></a>
+      <a class="pill" href="logout" onclick="localStorage.removeItem('sgui.chat')"><i>🚪</i><span>Log out</span></a>
     </div>
     <button class="pill" id="moreBtn" type="button"><i>☰</i><span>More</span></button>
   </nav>
@@ -5706,26 +5706,28 @@ let CHAT = store.get('chat', []), CHATCTL = null;     // the chat is kept in thi
 const chatFmt = s => esc(s).split('```').map((p, i) => i % 2 ? `<pre>${p.replace(/^[\w+.-]*\n/, '')}</pre>`
   : (i ? p.replace(/^\n/, '') : p).replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/^#{1,6} +(.+)$/gm, '<b>$1</b>')).join('');
 const chatMsg = m => `<div class="msg ${m.role==='user'?'mine':'ai'}">${m.role==='user' ? esc(m.content) : chatFmt(m.content) || '<i class="ms">Thinking…</i>'}</div>`;
-function drawChat(){
+function drawChat(stay){
   const log = $('#clog'); if(!log) return;
+  const top = log.scrollTop;
   log.innerHTML = CHAT.length ? CHAT.map(chatMsg).join('') : `<p class="ms chint">Ask anything about your server, like <i>"Why is Jellyfin slow?"</i><br>
     It sees what's running, and the latest logs of any app you name. It can't change anything.</p>`;
-  log.scrollTop = log.scrollHeight;
+  log.scrollTop = stay ? top : log.scrollHeight;
   $('#csend').textContent = CHATCTL ? '■ Stop' : 'Send';
 }
 async function openChat(){
+  if($('#clog')) return;      // already open: keep what you typed and where you were, like the Terminal
   let d; try { d = await call('api/discord'); } catch(e){ return toast(e.message, true); }
   if(!d.ai_model){
     $('#vAI').innerHTML = `<div class="card form"><div class="fbody">
       <h3 style="margin:0">🤖 AI chat</h3>
-      <p>Chat with a free AI that runs on this server, not at an AI company. It needs Ollama and a model on the server first.</p>
+      <p>Chat with a free AI that runs on this server, not at an AI company. It isn't running, or isn't set up yet.</p>
+      <p class="ms">Already installed Ollama? Start it on the server with <code>sudo systemctl restart ollama</code>, then reload this page.</p>
       <a class="btn blue" href="#/settings/discord" style="align-self:flex-start">See how in Settings</a></div></div>`;
     return;
   }
   $('#vAI').innerHTML = `<div class="chatwrap card">
     <div class="bar"><b>🤖 AI chat</b><span style="flex:1"></span>
-      ${d.ai_models.length > 1 ? `<select id="cmodel" class="find" style="max-width:170px" title="Which AI answers">${d.ai_models.map(m => `<option ${m===d.ai_model?'selected':''}>${esc(m)}</option>`).join('')}</select>`
-        : `<span class="ms">${esc(d.ai_model)}</span>`}
+      <span class="ms">${esc(d.ai_model)}</span>
       <button class="btn sm" id="cnew">＋ New chat</button></div>
     <div id="clog"></div>
     <div class="cbox"><textarea id="cin" rows="1" placeholder="Message the AI on your server…"></textarea><button class="btn blue" id="csend">Send</button></div></div>`;
@@ -5736,8 +5738,6 @@ async function openChat(){
     if(e.key==='Enter' && !e.shiftKey && !e.isComposing && matchMedia('(pointer:fine)').matches){ e.preventDefault(); sendChat(); } };
   $('#csend').onclick = () => CHATCTL ? CHATCTL.abort() : sendChat();
   $('#cnew').onclick = () => { CHATCTL?.abort(); CHAT = []; store.set('chat', CHAT); drawChat(); };
-  if($('#cmodel')) $('#cmodel').onchange = async e => {
-    try { await call('api/discord', {model: e.target.value}); toast('Saved ✓ The Discord bot uses this AI too.'); } catch(err){ toast(err.message, true); } };
 }
 async function sendChat(){
   const cin = $('#cin'), q = cin.value.trim();
@@ -5774,7 +5774,7 @@ async function sendChat(){
     if(e.name !== 'AbortError') toast(e.message, true);
   } finally {
     if(live() && !ans.content){ CHAT.splice(-2); const c = $('#cin'); if(c && !c.value){ c.value = q; c.oninput(); } }   // nothing came: your message goes back in the box
-    CHATCTL = null; store.set('chat', CHAT.slice(-100)); drawChat();
+    CHATCTL = null; store.set('chat', CHAT.slice(-100)); drawChat(true);
   }
 }
 
