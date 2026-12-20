@@ -19,6 +19,7 @@ Other commands:
 """
 import argparse
 import base64
+from datetime import datetime
 import getpass
 import glob
 from html import escape as html_esc
@@ -48,7 +49,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -703,10 +704,21 @@ DISCORD_COMMANDS = [
     {"name": "run", "description": "Run a command on the server, like df -h (asks you first)",
      "options": [{"type": 3, "name": "command", "description": "The command to run", "required": True,
                   "max_length": 1000}]},
+    {"name": "ask", "description": "Ask the server's AI, like: why is my disk filling up?",
+     "options": [{"type": 3, "name": "question", "description": "Your question", "required": True,
+                  "max_length": 1000}]},
+    {"name": "security", "description": "Wazuh's security alerts from the last 24 hours"},
 ]
 QUIET = {"parse": []}      # a log line saying @everyone must not ping anyone
 RUNS = {}                  # typed commands waiting for their Run button: {random key: command}
 REPORTS = {8: "☀️ Good morning! Here's how the server is doing", 17: "🌆 End of the day: here's how the server is doing"}
+OLLAMA = "http://127.0.0.1:11434"      # the free AI engine, installed on the server itself
+AI_CHAT = {"at": 0, "messages": []}   # the last few /ask questions and answers, so follow-ups make sense
+AI_SYSTEM = ("You look after a home server (Ubuntu Linux, apps in Docker) for its owner, who doesn't code. Answer in "
+             "plain, friendly English and keep it short: under 150 words unless asked for more. Give a command only "
+             "when it really helps, and say what it does. You can't run anything yourself. In Discord the owner can "
+             "use /restart, /logs and /run, and each asks them before doing anything. If you aren't sure, say so.\n\n")
+EXPLAIN = {"type": 2, "style": 1, "label": "🤖 Explain", "custom_id": "explain"}
 
 
 def md(text):
@@ -728,11 +740,12 @@ def get_discord():
 
 
 def discord_public():
-    d = get_discord()
+    d, models = get_discord(), ai_models()
     invite = (f"https://discord.com/oauth2/authorize?client_id={d['app_id']}&scope=bot+applications.commands"
               "&permissions=3072") if d.get("app_id") else ""          # 3072 = see channels + send messages
     return {"has_token": bool(d.get("token")), "bot": d.get("bot", ""), "channel": d.get("channel", ""),
-            "invite": invite, "status": DISCORD["status"], "run": bool(d.get("run")), "run_user": terminal_info()["user"]}
+            "invite": invite, "status": DISCORD["status"], "run": bool(d.get("run")), "run_user": terminal_info()["user"],
+            "ai_models": models, "ai_model": ai_model(models)}
 
 
 def set_discord(body):
@@ -740,6 +753,9 @@ def set_discord(body):
         if body["run"]:
             confirm_password(body)
         save_discord({**get_discord(), "run": bool(body["run"])})
+        return discord_public()
+    if "model" in body:                  # which downloaded AI model answers /ask
+        save_discord({**get_discord(), "model": str(body["model"])[:200]})
         return discord_public()
     if body.get("off"):
         if os.path.exists(discord_path()):
@@ -1008,6 +1024,115 @@ def discord_alerts(items, apps, watched):
     return now
 
 
+def ai_models():
+    """The AI models Ollama has downloaded; [] when Ollama isn't installed or running."""
+    try:
+        with urllib.request.urlopen(OLLAMA + "/api/tags", timeout=5) as r:
+            return [m["name"] for m in json.load(r).get("models", [])]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+def ai_model(models=None):
+    """The model that answers: the one picked in Settings if it's still there, else the first one."""
+    models = ai_models() if models is None else models
+    chosen = get_discord().get("model")
+    return chosen if chosen in models else (models[0] if models else "")
+
+
+def ai_ask(messages):
+    """One answer from the AI on this server, which also sees what /status and /apps show: (answer, model)."""
+    model = ai_model()
+    if not model:
+        raise ApiError(503, "The AI isn't set up yet: install Ollama on the server and download a model "
+                            "(Settings → 💬 Discord has the commands).")
+    system = AI_SYSTEM + discord_status("The server right now") + "\n\n" + discord_apps()
+    body = {"model": model, "stream": False, "options": {"num_ctx": 8192},       # room for logs as well as the question
+            "messages": [{"role": "system", "content": system}] + messages}
+    req = urllib.request.Request(OLLAMA + "/api/chat", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            answer = json.load(r).get("message", {}).get("content", "")
+    except urllib.error.HTTPError as e:
+        raise ApiError(502, f"The AI had a problem: {e.read().decode(errors='replace')[:300]}")
+    except (OSError, ValueError) as e:
+        raise ApiError(502, f"Can't reach the AI (Ollama): {getattr(e, 'reason', e)}")
+    return re.sub(r"(?s)<think>.*?</think>", "", answer).strip() or "(no answer)", model
+
+
+def apps_named(text):
+    """Apps a question names: "jellyfin", or "immich" for immich_server. At most 2."""
+    words = set(re.findall(r"[\w.-]+", text.lower()))
+    return [a for a in list_apps() if {a["name"].lower(), re.split(r"[_-]", a["name"].lower())[0]} & words][:2]
+
+
+def ai_reply(i, question, history=(), apps=(), head=""):
+    """Answer in the message Discord shows as "thinking…", giving the AI the latest log lines of `apps`."""
+    for a in apps:
+        try:
+            question += f"\n\nLatest log lines of {a['name']}:\n" + app_logs(a["kind"], a["name"], 40)["text"][-3000:]
+        except ApiError:
+            pass
+    try:
+        answer, model = ai_ask(list(history) + [{"role": "user", "content": question}])
+    except ApiError as e:
+        discord_edit(i, {"content": f"{head}🤖 {e}"})
+        return ""
+    discord_edit(i, {"content": f"{head}🤖 {answer}"[:1900] + f"\n-# answered by {model}, on your server"})
+    return answer
+
+
+def explain_buttons(rows):
+    """Add the 🤖 Explain button, when the AI is set up."""
+    if ai_model():
+        rows = rows or [{"type": 1, "components": []}]
+        rows[0]["components"].append(EXPLAIN)
+    return rows
+
+
+def wazuh_summary(lines, since):
+    """Count Wazuh alerts (one JSON object a line) newer than `since`, as a Discord message."""
+    total, levels, rules, err = 0, [0, 0, 0], {}, ""
+    for line in lines:
+        try:
+            a = json.loads(line)
+            t = datetime.strptime(a["timestamp"], "%Y-%m-%dT%H:%M:%S.%f%z").timestamp()
+            level, desc = int(a["rule"]["level"]), str(a["rule"]["description"])
+        except (ValueError, KeyError, TypeError):
+            err = line.strip()[:200] or err
+            continue
+        if t >= since:
+            total += 1
+            levels[0 if level >= 12 else 1 if level >= 7 else 2] += 1
+            n, top = rules.get(desc, (0, 0))
+            rules[desc] = (n + 1, max(top, level))
+    if not total:
+        return "🛡️ **Security summary**\n" + (f"Couldn't read Wazuh's alerts: {err}" if err else
+                                              "No Wazuh alerts in the last 24 hours. If that seems wrong, "
+                                              "Wazuh may keep its alerts somewhere else.")
+    out = ["🛡️ **Security summary: the last 24 hours** (from Wazuh)",
+           f"{total} alerts: 🔴 {levels[0]} high · 🟠 {levels[1]} medium · ⚪ {levels[2]} low"]
+    worth = sorted(((lv, n, d) for d, (n, lv) in rules.items() if lv >= 10), reverse=True)[:5]
+    if worth:
+        out += ["**Worth a look:**"] + [f"• level {lv}: {md(d)} ({n}×)" for lv, n, d in worth]
+    common = sorted(rules.items(), key=lambda x: -x[1][0])[:5]
+    out += ["**Most common:**"] + [f"• {n}× {md(d)} (level {lv})" for d, (n, lv) in common]
+    return "\n".join(out)[:2000]
+
+
+def wazuh_report():
+    """The security summary, read from the Wazuh manager's container; "" when there's no Wazuh here."""
+    man = next((a for a in list_apps() if a["kind"] == "docker" and "wazuh-manager" in a.get("image", "")
+                and a["status"] == "active"), None)
+    if not man:
+        return ""
+    # alerts.json holds today's alerts; yesterday's were zipped at midnight into the newest .json.gz
+    sh = "cd /var/ossec/logs/alerts && zcat -f $(ls -t */*/ossec-alerts-*.json.gz 2>/dev/null | head -1) alerts.json"
+    with subprocess.Popen(["docker", "exec", man["name"], "sh", "-c", sh], stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace") as p:
+        return wazuh_summary(p.stdout, time.time() - 86400)
+
+
 def discord_hello(last, start, boot):
     """The bot's first message: a hello, or how long it was offline. `last` is when it was last seen running."""
     if not last or (start - last < 180 and boot < last):
@@ -1041,9 +1166,8 @@ def discord_watch(gen, channel):
             now = discord_alerts(notifications()["items"], list_apps(), watched)
             for k, (title, detail, app) in now.items():
                 if k not in shown:
-                    msg = {"content": f"**{title}**" + (f"\n{detail}" if detail else "")}
-                    if app:
-                        msg["components"] = discord_buttons(f"restart:{app['kind']}:{app['name']}")
+                    msg = {"content": f"**{title}**" + (f"\n{detail}" if detail else ""), "components": explain_buttons(
+                        discord_buttons(f"restart:{app['kind']}:{app['name']}") if app else [])}
                     shown[k] = (title, discord_post(channel, msg).get("id"))
             for k in [k for k in shown if k not in now]:
                 title, mid = shown[k]
@@ -1058,6 +1182,9 @@ def discord_watch(gen, channel):
             if hour in REPORTS and report != time.strftime("%Y-%m-%d %H"):
                 discord_post(channel, {"content": discord_status(REPORTS[hour])})
                 report = time.strftime("%Y-%m-%d %H")
+                security = wazuh_report() if hour == 8 else ""      # once a day, with the morning report
+                if security:
+                    discord_post(channel, {"content": security, "components": explain_buttons([])})
         except Exception as e:              # Discord or the network hiccuped: try again next minute
             print(f"Discord bot: {e}", flush=True)
         for _ in range(60):
@@ -1106,23 +1233,40 @@ def discord_interaction(i):
             return discord_reply(i, 4, {"content": f"▶️ Run this as **{md(terminal_info()['user'])}**?\n```\n{shown_cmd}\n```",
                                         "components": discord_buttons("run:" + key, "Run", "Cancel")})
         discord_reply(i, 5, {})                      # shows "thinking…" while the answer is put together
+        if cmd == "ask":
+            q = opts.get("question", "")
+            history = AI_CHAT["messages"] if time.time() - AI_CHAT["at"] < 1800 else []   # a new chat after 30 min
+            answer = ai_reply(i, q, history, apps_named(q), head=f"> {q[:300]}\n")
+            if answer:
+                AI_CHAT.update(at=time.time(), messages=(history + [{"role": "user", "content": q},
+                                                                    {"role": "assistant", "content": answer}])[-6:])
+            return
         if cmd == "status":
             text = discord_status()
         elif cmd == "apps":
             text = discord_apps()
+        elif cmd == "security":
+            text = wazuh_report() or "I can't find a running Wazuh manager container."
         else:
             try:
                 log = app_logs(a["kind"], a["name"], 40)["text"].replace("```", "'''")
                 text = f"📜 **{md(a['name'])}**, last lines:\n```\n{log[-1850:]}\n```"
             except ApiError as e:
                 text = f"Couldn't read the log of **{md(a['name'])}**: {e}"
-        discord_edit(i, {"content": text})
+        discord_edit(i, {"content": text, "components": explain_buttons([]) if cmd in ("logs", "security") else []})
     except Exception as e:
         print(f"Discord bot: {e}", flush=True)
 
 
 def discord_button(i, cid):
-    text = (i.get("message") or {}).get("content", "")[:1800]
+    full = (i.get("message") or {}).get("content", "")
+    text = full[:1800]
+    if cid == "explain":                             # the answer comes as a new message under this one
+        discord_reply(i, 5, {})
+        rows = (i.get("message") or {}).get("components", [])
+        app_alert = any(c.get("custom_id", "").startswith("restart:") for r in rows for c in r.get("components", []))
+        return ai_reply(i, "Explain this in plain English: what it means, whether I should worry, and what to do.\n\n"
+                        + full, apps=apps_named(full) if app_alert else ())
     if cid.startswith("run:"):
         cmd = RUNS.pop(cid[4:], None) if get_discord().get("run") else None
         if cmd is None:
@@ -1405,7 +1549,7 @@ APP_COMMANDS = [
         ("mc_players", "Who's playing", "Players online right now.", ["rcon-cli", "list"]),
         ("mc_save", "Save the world now", "Writes the world to disk right away. It also saves by itself every few minutes.", ["rcon-cli", "save-all"]),
         ("mc_whitelist", "Allowed players", "Players on the whitelist (if it's on, only they can join).", ["rcon-cli", "whitelist", "list"])]),
-    (r"^docker:(.*/)?ollama/ollama(:|@|$)", "Ollama", [
+    (r"^(docker:(.*/)?ollama/ollama(:|@|$)|service:ollama$)", "Ollama", [
         ("ol_models", "Downloaded models", "AI models on this server, and their size.", ["ollama", "list"]),
         ("ol_running", "Models in memory", "Models loaded right now, and whether they run on the graphics card or the processor.", ["ollama", "ps"])]),
     (r"^docker:(.*/)?gitea/gitea(:|@|$)", "Gitea", [
@@ -5469,7 +5613,7 @@ async function setDiscord(el){
   const on = d.status.startsWith('online');
   el.innerHTML = `<div class="card settings">
     <h3>💬 Discord</h3>
-    <p>Get alerts on your phone and run your server from a Discord channel: <b>/status</b>, <b>/apps</b>, <b>/logs</b>, <b>/restart</b> and <b>/run</b>.
+    <p>Get alerts on your phone and run your server from a Discord channel: <b>/status</b>, <b>/apps</b>, <b>/logs</b>, <b>/restart</b>, <b>/run</b>, <b>/security</b> and <b>/ask</b>.
       Only you can use it, and nothing is restarted or run until you tap the button.</p>
     <div class="trow"><span><b>Bot</b><span class="ms">${esc(d.status)}</span></span>
       <span class="status" style="background:${on?'#2ecc71':'#95a5a6'};color:#fff">${on?'on':'off'}</span></div>
@@ -5482,12 +5626,20 @@ async function setDiscord(el){
     ${d.has_token ? `<div class="trow"><span><b>Commands (/run)</b><span class="ms">${d.run ? `On · runs as <b>${esc(d.run_user)}</b>` : 'Off'}</span></span>
       <span class="status" style="background:${d.run?'#2ecc71':'#95a5a6'};color:#fff">${d.run?'on':'off'}</span></div>
     <div class="srow">${d.run ? '' : '<input type="password" class="find" id="drpw" placeholder="Your dashboard password" style="max-width:240px" autocomplete="current-password">'}
-      <button class="btn ${d.run?'red':'blue'}" id="drun">${d.run ? 'Turn off commands' : 'Turn on commands'}</button></div>` : ''}
+      <button class="btn ${d.run?'red':'blue'}" id="drun">${d.run ? 'Turn off commands' : 'Turn on commands'}</button></div>
+    <div class="trow"><span><b>AI (/ask, 🤖 Explain)</b><span class="ms">${d.ai_model ? `On · answers with <b>${esc(d.ai_model)}</b>, on this server` : 'Off · needs Ollama and a model on the server (see below)'}</span></span>
+      <span class="status" style="background:${d.ai_model?'#2ecc71':'#95a5a6'};color:#fff">${d.ai_model?'on':'off'}</span></div>
+    ${d.ai_models.length > 1 ? `<div class="srow"><span class="sl">Model</span><select id="dmodel" class="find" style="max-width:260px">${d.ai_models.map(m => `<option ${m===d.ai_model?'selected':''}>${esc(m)}</option>`).join('')}</select></div>` : ''}` : ''}
     <ul class="ms tips">
       <li>Make the bot at <b>discord.com/developers/applications</b>: New Application → Bot → Reset Token → Copy.</li>
       <li>To copy a channel ID, first turn on Developer Mode (Discord settings → Advanced). Then right-click the channel, or press and hold it on a phone.</li>
       <li><b>/run</b> runs a command you type, like <code>df -h</code>, after you tap Run. It uses the Terminal's account (Settings → 💻 Terminal), so <code>sudo</code> can't ask for your password there.
-        Anyone who gets into your Discord account could use it: turn on two-factor login in Discord.</li></ul></div>`;
+        Anyone who gets into your Discord account could use it: turn on two-factor login in Discord.</li>
+      <li><b>/ask</b> and <b>🤖 Explain</b> use a free AI that runs on this server (Ollama), not at an AI company. To set it up, on the server run
+        <code>curl -fsSL https://ollama.com/install.sh | sh</code> then <code>ollama pull gpt-oss:20b</code>. An NVIDIA graphics card needs its driver first:
+        <code>sudo apt install -y ubuntu-drivers-common &amp;&amp; sudo ubuntu-drivers install</code>, then restart the server.</li></ul></div>`;
+  if($('#dmodel')) $('#dmodel').onchange = async e => {
+    try { await call('api/discord', {model: e.target.value}); toast('AI model saved ✓'); setDiscord(el); } catch(err){ toast(err.message, true); } };
   $('#dsave').onclick = async () => {
     try { await call('api/discord', {token: $('#dtok').value.trim(), channel: $('#dch') ? $('#dch').value.trim() : ''});
       toast('Saved ✓'); setDiscord(el); setTimeout(() => location.hash === '#/settings/discord' && setDiscord(el), 4000); }

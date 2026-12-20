@@ -43,7 +43,10 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **💬 Discord bot:** the same alerts on your phone, plus a stopped Docker app asks "Restart it?" with a
   button. Type **/status**, **/apps**, **/logs**, **/restart** or **/run** (any command, once you turn it on) in your
   channel, and get a report at 8 am and 5 pm. After the server was down, it tells you for how long.
+  With Wazuh, **/security** and the 8 am report sum up the last day's security alerts.
   Nothing is restarted or run until you tap the button
+- **🤖 Local AI (optional):** with Ollama on the server, ask anything with **/ask** in Discord, or tap
+  **🤖 Explain** under an alert, log or security summary for a plain-English answer. It runs on your own server, so there's no AI bill
 - **Files:** browse, edit, upload (button or drag & drop), new file/folder, rename, delete to trash
 - **⚙ Settings:** choose what the home screen shows (clock, date, weather, CPU, memory, disk, temperature,
   up time, live info, search), clock style and size, 12/24-hour, seconds, icon size, which apps appear,
@@ -77,6 +80,16 @@ If the page won't load: `sudo ufw allow 8080/tcp`
 5. In Discord turn on Developer Mode (Settings → Advanced), then right-click the channel → **Copy Channel ID**.
    Paste it in the dashboard and **Save**. The bot says hi in the channel; try **/status**.
 
+## Local AI for the bot (optional)
+
+For an NVIDIA graphics card with 16 GB of memory. On the server:
+
+1. Graphics driver: `sudo apt install -y ubuntu-drivers-common && sudo ubuntu-drivers install`, then `sudo reboot`.
+   Afterwards `nvidia-smi` should show your card.
+2. Ollama: `curl -fsSL https://ollama.com/install.sh | sh`
+3. A model (about 14 GB): `ollama pull gpt-oss:20b`
+4. In Discord: **/ask** how is my server doing? **Settings → 💬 Discord** shows which model it uses.
+
 ## Other commands
 
 | Command | What it does |
@@ -106,3 +119,7 @@ your tap, and keeps its token in `/etc/server-gui/discord.json`, root only. It c
 **/run** is off until you turn it on with your dashboard password. It runs as the Terminal's account (not root
 unless you chose root there), shows the command and waits for your tap, and stops anything still running after 10 minutes.
 Since your Discord account can then run commands on the server, turn on two-factor login in Discord.
+The AI only answers: it can't run or change anything. It runs in Ollama on this server, so your questions,
+the server's status and app logs go to it and not to an AI company. Its answers show up in your Discord channel
+like the bot's other messages. It can be wrong, so check a command it suggests before you run it.
+**/security** only reads Wazuh's alert file.

@@ -1,7 +1,10 @@
 """Quick checks for the app-specific commands. Run: python3 -m unittest"""
+import io
+import json
 import os
 import re
 import tempfile
+import time
 import unittest
 
 import app
@@ -24,6 +27,7 @@ class AppCommands(unittest.TestCase):
             "docker:lscr.io/linuxserver/plex:latest": ["Plex"], "docker:prom/postgres-exporter": [],
             "service:ssh": ["SSH"], "service:sshd": ["SSH"], "service:wg-quick@wg0": ["WireGuard"],
             "docker:ghcr.io/home-assistant/home-assistant:stable": ["Home Assistant"],
+            "docker:ollama/ollama:latest": ["Ollama"], "service:ollama": ["Ollama"],
         }
         for target, want in cases.items():
             self.assertEqual(groups(target), want, target)
@@ -214,3 +218,82 @@ class DiscordBot(unittest.TestCase):
         msg = app.discord_hello(10_000, 10_100, 10_050)                          # the server itself rebooted
         self.assertIn("offline for 2 min", msg)
         self.assertIn("server restarted", msg)
+
+    def test_wazuh_summary(self):
+        now = 1_800_000_000
+
+        def alert(ago, level, desc):
+            ts = time.strftime("%Y-%m-%dT%H:%M:%S.000+0000", time.gmtime(now - ago))
+            return json.dumps({"timestamp": ts, "rule": {"level": level, "description": desc}}) + "\n"
+        lines = [alert(90_000, 13, "too old"), alert(600, 12, "Multiple authentication failures"),
+                 alert(500, 5, "sshd: authentication failed"), alert(400, 5, "sshd: authentication failed"),
+                 "gzip: old.json.gz: No such file or directory\n"]
+        text = app.wazuh_summary(lines, now - 86_400)
+        self.assertIn("3 alerts: 🔴 1 high · 🟠 0 medium · ⚪ 2 low", text)
+        self.assertIn("level 12: Multiple authentication failures", text)    # worth a look
+        self.assertIn("2× sshd: authentication failed", text)                 # most common
+        self.assertNotIn("too old", text)                                     # older than a day
+        self.assertIn("Couldn't read", app.wazuh_summary(["sh: zcat: not found\n"], 0))
+
+    def test_ask_and_explain(self):
+        sent, asked = [], []
+        orig = app.discord_api, app.ai_ask, app.list_apps, app.app_logs, app.ai_models
+        app.discord_api = lambda method, path, body=None, token=None: sent.append(body) or {}
+        app.ai_ask = lambda messages: asked.append(messages) or ("Your disk is fine.", "test-model")
+        app.list_apps = lambda: [{"kind": "docker", "name": "jellyfin", "status": "inactive", "image": "jellyfin/jellyfin"}]
+        app.app_logs = lambda kind, name, lines: {"text": "out of memory"}
+        app.DISCORD["owner"] = "111"
+        app.AI_CHAT.update(at=0, messages=[])
+        try:
+            ask = {"id": "1", "token": "t", "application_id": "9", "type": 2, "member": {"user": {"id": "111"}},
+                   "data": {"name": "ask", "options": [{"name": "question", "value": "why did jellyfin stop?"}]}}
+            app.discord_interaction(ask)
+            self.assertEqual(sent[0]["type"], 5)                              # "thinking…" first
+            self.assertIn("out of memory", asked[-1][-1]["content"])          # an app it names comes with its log
+            self.assertIn("Your disk is fine.", sent[-1]["content"])
+            self.assertIn("> why did jellyfin stop?", sent[-1]["content"])    # the question shows above the answer
+            app.discord_interaction(dict(ask, data={"name": "ask", "options": [{"name": "question", "value": "and now?"}]}))
+            self.assertEqual(len(asked[-1]), 3)                               # a follow-up remembers the last answer
+            tap = dict(ask, type=3, data={"custom_id": "explain"},
+                       message={"content": "**🛑 jellyfin stopped**\nRestart it?",
+                                "components": [{"type": 1, "components": [{"custom_id": "restart:docker:jellyfin"}]}]})
+            app.discord_interaction(tap)
+            self.assertIn("Explain this", asked[-1][-1]["content"])
+            self.assertIn("out of memory", asked[-1][-1]["content"])          # an app alert comes with its log
+            self.assertEqual(len(asked[-1]), 1)                               # and isn't part of the /ask chat
+            app.ai_ask, app.ai_models = orig[1], lambda: []
+            app.discord_interaction(ask)
+            self.assertIn("isn't set up yet", sent[-1]["content"])            # no Ollama: says how to set it up
+        finally:
+            app.discord_api, app.ai_ask, app.list_apps, app.app_logs, app.ai_models = orig
+            app.DISCORD["owner"] = ""
+            app.AI_CHAT.update(at=0, messages=[])
+
+
+    def test_ai_request(self):
+        seen = {}
+
+        class Reply(io.BytesIO):
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            if isinstance(req, str):                                          # the list of downloaded models
+                return Reply(b'{"models": [{"name": "gpt-oss:20b"}, {"name": "qwen3:14b"}]}')
+            seen.update(url=req.full_url, body=json.loads(req.data))
+            return Reply(b'{"message": {"content": "<think>hmm</think>All good."}}')
+        orig = app.urllib.request.urlopen, app.CONFIG_PATH
+        with tempfile.TemporaryDirectory() as d:
+            app.CONFIG_PATH = os.path.join(d, "config.json")
+            app.urllib.request.urlopen = fake_urlopen
+            try:
+                self.assertEqual(app.ai_ask([{"role": "user", "content": "hi"}]), ("All good.", "gpt-oss:20b"))
+                self.assertEqual(seen["url"], "http://127.0.0.1:11434/api/chat")
+                self.assertIn("doesn't code", seen["body"]["messages"][0]["content"])  # plain-English instructions
+                self.assertIn("The server right now", seen["body"]["messages"][0]["content"])  # and the live status
+                app.save_discord({"model": "qwen3:14b"})
+                self.assertEqual(app.ai_model(), "qwen3:14b")                 # the one picked in Settings
+                app.save_discord({"model": "gone:1b"})
+                self.assertEqual(app.ai_model(), "gpt-oss:20b")               # deleted since: the first one
+            finally:
+                app.urllib.request.urlopen, app.CONFIG_PATH = orig
