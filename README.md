@@ -41,8 +41,9 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **Remote access:** Tailscale status and one-click HTTPS (`tailscale serve`), so it installs as a phone app
 - **🔔 Notifications:** updates waiting, restart required, failed apps, disk almost full, running hot
 - **💬 Discord bot:** the same alerts on your phone, plus a stopped Docker app asks "Restart it?" with a
-  button. Type **/status**, **/apps**, **/logs** or **/restart** in your channel, and get a report every morning at 8.
-  Nothing is restarted until you tap the button
+  button. Type **/status**, **/apps**, **/logs**, **/restart** or **/run** (any command, once you turn it on) in your
+  channel, and get a report at 8 am and 5 pm. After the server was down, it tells you for how long.
+  Nothing is restarted or run until you tap the button
 - **Files:** browse, edit, upload (button or drag & drop), new file/folder, rename, delete to trash
 - **⚙ Settings:** choose what the home screen shows (clock, date, weather, CPU, memory, disk, temperature,
   up time, live info, search), clock style and size, 12/24-hour, seconds, icon size, which apps appear,
@@ -102,3 +103,6 @@ With Tailscale, you can reach the dashboard from your phone anywhere without ope
 The terminal downloads xterm.js once from registry.npmjs.org and checks it against a fixed checksum before using it.
 The Discord bot only obeys the person who made it (anyone else gets a polite no), restarts nothing without
 your tap, and keeps its token in `/etc/server-gui/discord.json`, root only. It connects out to Discord, so no port is opened.
+**/run** is off until you turn it on with your dashboard password. It runs as the Terminal's account (not root
+unless you chose root there), shows the command and waits for your tap, and stops anything still running after 10 minutes.
+Since your Discord account can then run commands on the server, turn on two-factor login in Discord.

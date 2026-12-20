@@ -153,3 +153,64 @@ class DiscordBot(unittest.TestCase):
     def test_newer(self):
         self.assertTrue(app.newer("0.10.0", "0.9.9"))
         self.assertFalse(app.newer("0.8.4", "0.9.0"))               # main is older than this test version: no alert
+
+    def test_run_command(self):
+        out, code = app.discord_run("echo hello; exit 3")     # really runs, as the Terminal's account
+        self.assertIn("hello", out)
+        self.assertEqual(code, 3)
+        out, _ = app.discord_run("yes | head -c 100000")
+        self.assertLessEqual(len(out), 8000)                    # huge output only keeps its end
+
+    def test_run_flow(self):
+        sent = []
+        orig = app.discord_api, app.discord_run, app.CONFIG_PATH
+        app.discord_api = lambda method, path, body=None, token=None: sent.append(body) or {}
+        app.discord_run = lambda text: (f"ran {text}", 0)
+        app.DISCORD["owner"] = "111"
+        with tempfile.TemporaryDirectory() as d:
+            app.CONFIG_PATH = os.path.join(d, "config.json")
+            try:
+                ask = {"id": "1", "token": "t", "application_id": "9", "type": 2, "member": {"user": {"id": "111"}},
+                       "data": {"name": "run", "options": [{"name": "command", "value": "df -h"}]}}
+                app.discord_interaction(ask)
+                self.assertIn("Commands are off", sent[-1]["data"]["content"])   # off until turned on in Settings
+                app.save_discord({"run": True})
+                app.discord_interaction(ask)
+                self.assertIn("df -h", sent[-1]["data"]["content"])              # shows what will run, then waits
+                cid = sent[-1]["data"]["components"][0]["components"][0]["custom_id"]
+                tap = dict(ask, type=3, data={"custom_id": cid}, message={"content": sent[-1]["data"]["content"]})
+                app.discord_interaction(tap)
+                self.assertIn("ran df -h", sent[-1]["content"])
+                self.assertIn("✅ Done", sent[-1]["content"])
+                app.discord_interaction(tap)
+                self.assertIn("Not run", sent[-1]["data"]["content"])            # each Run button works once
+            finally:
+                app.discord_api, app.discord_run, app.CONFIG_PATH = orig
+                app.DISCORD["owner"] = ""
+
+    def test_run_needs_password(self):
+        orig, config = (app.CONFIG_PATH, app.check_login), dict(app.CONFIG)
+        with tempfile.TemporaryDirectory() as d:
+            app.CONFIG_PATH = os.path.join(d, "config.json")
+            app.CONFIG["hash"] = "set"
+            app.check_login = lambda user, pw: pw == "right"
+            try:
+                with self.assertRaises(app.ApiError):
+                    app.set_discord({"run": True, "password": "wrong"})
+                self.assertFalse(app.get_discord().get("run"))
+                app.set_discord({"run": True, "password": "right"})
+                self.assertTrue(app.get_discord().get("run"))
+                app.set_discord({"run": False})                     # switching it off needs no password
+                self.assertFalse(app.get_discord().get("run"))
+            finally:
+                app.CONFIG_PATH, app.check_login = orig
+                app.CONFIG.clear()
+                app.CONFIG.update(config)
+
+    def test_hello(self):
+        self.assertIn("I'm online", app.discord_hello(0, 1000, 0))               # first start ever
+        self.assertIn("I'm online", app.discord_hello(10_000, 10_060, 5_000))    # a quick dashboard restart
+        self.assertIn("offline for 30 min", app.discord_hello(10_000, 11_800, 5_000))
+        msg = app.discord_hello(10_000, 10_100, 10_050)                          # the server itself rebooted
+        self.assertIn("offline for 2 min", msg)
+        self.assertIn("server restarted", msg)

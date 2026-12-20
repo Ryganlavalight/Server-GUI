@@ -48,7 +48,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -700,8 +700,13 @@ DISCORD_COMMANDS = [
     {"name": "apps", "description": "Your Docker apps and whether they're running"},
     {"name": "logs", "description": "The last lines of an app's log", "options": APP_OPTION},
     {"name": "restart", "description": "Restart an app (asks you first)", "options": APP_OPTION},
+    {"name": "run", "description": "Run a command on the server, like df -h (asks you first)",
+     "options": [{"type": 3, "name": "command", "description": "The command to run", "required": True,
+                  "max_length": 1000}]},
 ]
 QUIET = {"parse": []}      # a log line saying @everyone must not ping anyone
+RUNS = {}                  # typed commands waiting for their Run button: {random key: command}
+REPORTS = {8: "☀️ Good morning! Here's how the server is doing", 17: "🌆 End of the day: here's how the server is doing"}
 
 
 def md(text):
@@ -709,8 +714,8 @@ def md(text):
     return re.sub(r"([\\*_~`|>])", r"\\\1", text)
 
 
-def discord_path():
-    return os.path.join(os.path.dirname(CONFIG_PATH), "discord.json")
+def discord_path(name="discord.json"):
+    return os.path.join(os.path.dirname(CONFIG_PATH), name)
 
 
 def get_discord():
@@ -727,10 +732,15 @@ def discord_public():
     invite = (f"https://discord.com/oauth2/authorize?client_id={d['app_id']}&scope=bot+applications.commands"
               "&permissions=3072") if d.get("app_id") else ""          # 3072 = see channels + send messages
     return {"has_token": bool(d.get("token")), "bot": d.get("bot", ""), "channel": d.get("channel", ""),
-            "invite": invite, "status": DISCORD["status"]}
+            "invite": invite, "status": DISCORD["status"], "run": bool(d.get("run")), "run_user": terminal_info()["user"]}
 
 
 def set_discord(body):
+    if "run" in body:                    # letting the bot run typed commands takes your password, like the Terminal
+        if body["run"]:
+            confirm_password(body)
+        save_discord({**get_discord(), "run": bool(body["run"])})
+        return discord_public()
     if body.get("off"):
         if os.path.exists(discord_path()):
             os.remove(discord_path())
@@ -762,12 +772,16 @@ def set_discord(body):
             raise ApiError(400, "Your bot can't see that channel. Add it to your server with the invite button, "
                                 "then check the channel ID.")
     d["channel"] = channel
+    save_discord(d)
+    discord_start()
+    return discord_public()
+
+
+def save_discord(d):
     os.makedirs(os.path.dirname(discord_path()), exist_ok=True)
     fd = os.open(discord_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # holds the bot token: owner only
     with os.fdopen(fd, "w") as f:
         json.dump(d, f)
-    discord_start()
-    return discord_public()
 
 
 def discord_api(method, path, body=None, token=None):
@@ -936,9 +950,8 @@ def discord_edit(i, data):
                 {**data, "allowed_mentions": QUIET})
 
 
-def discord_buttons(a, yes="Restart", no="Ignore"):
-    cid = f"restart:{a['kind']}:{a['name']}"
-    if len(cid) > 100:        # Discord's limit; names this long are rare
+def discord_buttons(cid, yes="Restart", no="Ignore"):
+    if len(cid) > 100:        # Discord's limit; app names this long are rare
         return []
     return [{"type": 1, "components": [{"type": 2, "style": 3, "label": yes, "custom_id": cid},
                                        {"type": 2, "style": 2, "label": no, "custom_id": "no"}]}]
@@ -961,7 +974,9 @@ def discord_status(title="📊 How the server is doing"):
     if s["temps"]:
         lines.append(f"🌡️ Hottest part: {max(t['c'] for t in s['temps']):.0f}°C")
     if dock:
-        lines.append(f"🐳 {sum(a['status'] == 'active' for a in dock)} of {len(dock)} Docker apps running")
+        off = [md(a["name"]) for a in dock if a["status"] != "active"]
+        lines.append(f"🐳 {len(dock) - len(off)} of {len(dock)} Docker apps running"
+                     + (f" (stopped: {', '.join(off)})" if off else ""))
     lines += [f"{x['icon']} {x['title']}" for x in notifications()["items"]] or ["✅ Nothing needs you"]
     return "\n".join(lines)[:2000]
 
@@ -993,7 +1008,25 @@ def discord_alerts(items, apps, watched):
     return now
 
 
+def discord_hello(last, start, boot):
+    """The bot's first message: a hello, or how long it was offline. `last` is when it was last seen running."""
+    if not last or (start - last < 180 and boot < last):
+        return "👋 I'm online. I'll post here when something needs you. Try **/status**."
+    t = lambda x: time.strftime("%a %-I:%M %p", time.localtime(x))
+    mins = max(1, round((start - last) / 60))
+    gone = f"{mins // 60} h {mins % 60} min" if mins >= 60 else f"{mins} min"
+    why = f" The server restarted at {t(boot)}." if boot > last else ""
+    return f"⚠️ I was offline for {gone} ({t(last)} to {t(start)}).{why}"
+
+
 def discord_watch(gen, channel):
+    alive = discord_path("discord-alive")    # touched every minute: after a restart it says when the bot was last up
+    try:
+        last = os.path.getmtime(alive)
+    except OSError:
+        last = 0
+    start = time.time()
+    boot = start - float(read("/proc/uptime", "0").split()[0])
     while DISCORD["ready"] != gen:            # Discord wants a bot connected before it posts anything
         if DISCORD["gen"] != gen:
             return
@@ -1001,16 +1034,16 @@ def discord_watch(gen, channel):
     watched, shown, hello, report = set(), {}, False, ""
     while DISCORD["gen"] == gen:
         try:
+            open(alive, "w").close()
             if not hello:
-                discord_post(channel, {"content": "👋 I'm online. I'll post here when something needs you. "
-                                                  "Try **/status**."})
+                discord_post(channel, {"content": discord_hello(last, start, boot)})
                 hello = True
             now = discord_alerts(notifications()["items"], list_apps(), watched)
             for k, (title, detail, app) in now.items():
                 if k not in shown:
                     msg = {"content": f"**{title}**" + (f"\n{detail}" if detail else "")}
                     if app:
-                        msg["components"] = discord_buttons(app)
+                        msg["components"] = discord_buttons(f"restart:{app['kind']}:{app['name']}")
                     shown[k] = (title, discord_post(channel, msg).get("id"))
             for k in [k for k in shown if k not in now]:
                 title, mid = shown[k]
@@ -1021,9 +1054,10 @@ def discord_watch(gen, channel):
                         discord_api("PATCH", f"/channels/{channel}/messages/{mid}", {"components": []})
                     except ApiError:
                         pass
-            if time.localtime().tm_hour == 8 and report != time.strftime("%Y-%m-%d"):
-                discord_post(channel, {"content": discord_status("☀️ Good morning! Here's your daily report")})
-                report = time.strftime("%Y-%m-%d")
+            hour = time.localtime().tm_hour
+            if hour in REPORTS and report != time.strftime("%Y-%m-%d %H"):
+                discord_post(channel, {"content": discord_status(REPORTS[hour])})
+                report = time.strftime("%Y-%m-%d %H")
         except Exception as e:              # Discord or the network hiccuped: try again next minute
             print(f"Discord bot: {e}", flush=True)
         for _ in range(60):
@@ -1058,7 +1092,19 @@ def discord_interaction(i):
                                                        "Try **/apps**.", "flags": 64})
         if cmd == "restart":
             return discord_reply(i, 4, {"content": f"🔄 Restart **{md(a['name'])}**?",
-                                        "components": discord_buttons(a, "Yes, restart", "No")})
+                                        "components": discord_buttons(f"restart:{a['kind']}:{a['name']}",
+                                                                      "Yes, restart", "No")})
+        if cmd == "run":
+            if not get_discord().get("run"):
+                return discord_reply(i, 4, {"content": "Commands are off. Turn them on in the dashboard: "
+                                                       "Settings → 💬 Discord.", "flags": 64})
+            key = secrets.token_hex(6)
+            RUNS[key] = opts.get("command", "")
+            for old in list(RUNS)[:-20]:             # forget old requests nobody tapped
+                RUNS.pop(old, None)
+            shown_cmd = RUNS[key].replace("```", "'''")
+            return discord_reply(i, 4, {"content": f"▶️ Run this as **{md(terminal_info()['user'])}**?\n```\n{shown_cmd}\n```",
+                                        "components": discord_buttons("run:" + key, "Run", "Cancel")})
         discord_reply(i, 5, {})                      # shows "thinking…" while the answer is put together
         if cmd == "status":
             text = discord_status()
@@ -1077,6 +1123,17 @@ def discord_interaction(i):
 
 def discord_button(i, cid):
     text = (i.get("message") or {}).get("content", "")[:1800]
+    if cid.startswith("run:"):
+        cmd = RUNS.pop(cid[4:], None) if get_discord().get("run") else None
+        if cmd is None:
+            return discord_reply(i, 7, {"content": text + "\n⌛ Not run: commands were turned off, or the dashboard "
+                                                          "restarted since. Send it again.", "components": []})
+        discord_reply(i, 7, {"content": text + "\n⏳ Running…", "components": []})
+        out, code = discord_run(cmd)
+        out = out.replace("```", "'''").strip() or "(no output)"
+        end = "✅ Done" if code == 0 else "⏱️ Stopped: it ran for 10 minutes" if code == 124 else f"❌ Exit code {code}"
+        room = 1900 - len(text) - len(end)          # Discord's 2000-character limit: keep the end of the output
+        return discord_edit(i, {"content": f"{text}\n```\n{out[max(0, len(out) - room):]}\n```\n{end}"})
     m = re.fullmatch(r"restart:(docker|service):(.+)", cid)
     if not m:                                        # "No" or "Ignore"
         return discord_reply(i, 7, {"content": text + "\n➖ Left alone.", "components": []})
@@ -1088,6 +1145,19 @@ def discord_button(i, cid):
     except ApiError as e:
         done = f"\n❌ Couldn't restart **{md(name)}**: {e}"
     discord_edit(i, {"content": text + done})
+
+
+def discord_run(text):
+    """Run a typed command like a short SSH session, as the Terminal's account: (end of its output, exit code).
+    `timeout` stops it and everything it started after 10 minutes, inside Discord's 15 minutes to answer."""
+    line = "timeout -k 5 600 bash -c " + shlex.quote(text)
+    cmd = ["su", "-l", terminal_info()["user"], "-c", line] if os.geteuid() == 0 else ["bash", "-lc", line]
+    out = b""
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
+        # shortcut: a command that detaches (setsid) and keeps the output open leaves the reply at Running…; add a deadline if seen
+        for chunk in iter(lambda: p.stdout.read1(65536), b""):
+            out = (out + chunk)[-8000:]            # only the end is shown, so endless output can't fill the memory
+    return out.decode(errors="replace"), p.returncode
 
 
 # ---------------------------------------------------------------- file actions
@@ -3267,12 +3337,17 @@ def save_config():
         json.dump(CONFIG, f)
 
 
-def set_terminal(body):
+def confirm_password(body):
+    """Ways to run commands (Terminal, Discord /run) take the dashboard password again to switch on."""
     if not CONFIG.get("hash"):
         raise ApiError(400, "Set up a dashboard login first (sudo python3 app.py --setup).")
     if not check_login(CONFIG.get("username", ""), str(body.get("password", ""))):
         time.sleep(1)
         raise ApiError(403, "Wrong password.")
+
+
+def set_terminal(body):
+    confirm_password(body)
     on = bool(body.get("on"))
     if on and body.get("user"):
         if body["user"] not in login_users():
@@ -5394,8 +5469,8 @@ async function setDiscord(el){
   const on = d.status.startsWith('online');
   el.innerHTML = `<div class="card settings">
     <h3>💬 Discord</h3>
-    <p>Get alerts on your phone and run your server from a Discord channel: <b>/status</b>, <b>/apps</b>, <b>/logs</b> and <b>/restart</b>.
-      Only you can use it, and nothing is restarted until you tap the button.</p>
+    <p>Get alerts on your phone and run your server from a Discord channel: <b>/status</b>, <b>/apps</b>, <b>/logs</b>, <b>/restart</b> and <b>/run</b>.
+      Only you can use it, and nothing is restarted or run until you tap the button.</p>
     <div class="trow"><span><b>Bot</b><span class="ms">${esc(d.status)}</span></span>
       <span class="status" style="background:${on?'#2ecc71':'#95a5a6'};color:#fff">${on?'on':'off'}</span></div>
     <div class="srow"><span class="sl">1. Bot token</span><input type="password" class="find" id="dtok" style="max-width:320px" autocomplete="off"
@@ -5404,14 +5479,23 @@ async function setDiscord(el){
     ${d.has_token ? `<div class="srow"><span class="sl">3. Channel ID</span><input class="find" id="dch" style="max-width:240px" inputmode="numeric"
       placeholder="Copy Channel ID in Discord" value="${esc(d.channel)}"></div>` : ''}
     <div class="srow"><button class="btn blue" id="dsave">Save</button>${d.has_token ? '<button class="btn red" id="doff">Turn off</button>' : ''}</div>
+    ${d.has_token ? `<div class="trow"><span><b>Commands (/run)</b><span class="ms">${d.run ? `On · runs as <b>${esc(d.run_user)}</b>` : 'Off'}</span></span>
+      <span class="status" style="background:${d.run?'#2ecc71':'#95a5a6'};color:#fff">${d.run?'on':'off'}</span></div>
+    <div class="srow">${d.run ? '' : '<input type="password" class="find" id="drpw" placeholder="Your dashboard password" style="max-width:240px" autocomplete="current-password">'}
+      <button class="btn ${d.run?'red':'blue'}" id="drun">${d.run ? 'Turn off commands' : 'Turn on commands'}</button></div>` : ''}
     <ul class="ms tips">
       <li>Make the bot at <b>discord.com/developers/applications</b>: New Application → Bot → Reset Token → Copy.</li>
-      <li>To copy a channel ID, first turn on Developer Mode (Discord settings → Advanced). Then right-click the channel, or press and hold it on a phone.</li></ul></div>`;
+      <li>To copy a channel ID, first turn on Developer Mode (Discord settings → Advanced). Then right-click the channel, or press and hold it on a phone.</li>
+      <li><b>/run</b> runs a command you type, like <code>df -h</code>, after you tap Run. It uses the Terminal's account (Settings → 💻 Terminal), so <code>sudo</code> can't ask for your password there.
+        Anyone who gets into your Discord account could use it: turn on two-factor login in Discord.</li></ul></div>`;
   $('#dsave').onclick = async () => {
     try { await call('api/discord', {token: $('#dtok').value.trim(), channel: $('#dch') ? $('#dch').value.trim() : ''});
       toast('Saved ✓'); setDiscord(el); setTimeout(() => location.hash === '#/settings/discord' && setDiscord(el), 4000); }
     catch(e){ toast(e.message, true); }
   };
+  if($('#drun')) $('#drun').onclick = async () => {
+    try { await call('api/discord', {run: !d.run, password: $('#drpw') ? $('#drpw').value : ''});
+      toast(d.run ? 'Commands turned off' : 'Commands turned on ✓'); setDiscord(el); } catch(e){ toast(e.message, true); } };
   if($('#doff')) $('#doff').onclick = async () => {
     try { await call('api/discord', {off:true}); toast('Turned off. Its token was deleted from this server.'); setDiscord(el); } catch(e){ toast(e.message, true); } };
 }
