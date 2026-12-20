@@ -1,4 +1,5 @@
 """Quick checks for the app-specific commands. Run: python3 -m unittest"""
+import contextlib
 import io
 import json
 import os
@@ -92,9 +93,59 @@ class ReviewFixes(unittest.TestCase):
         finally:
             app.TRASH_DIR = old
 
+    def test_update_keeps_the_old_file_when_saving_fails(self):
+        def body(path):
+            with open(path, "rb") as fh:
+                return fh.read()
 
-if __name__ == "__main__":
-    unittest.main()
+        def full_disk(src, dst):
+            raise OSError(28, "No space left on device")
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "app.py")
+            with open(f, "wb") as fh:
+                fh.write(b"old")
+            orig = app.urllib.request.urlopen, app.__file__, app.SERVICE_FILE, app.need_root, app.os.replace
+            app.urllib.request.urlopen = lambda url, timeout=None: io.BytesIO(b'VERSION = "9.9.9"\n')
+            app.__file__, app.SERVICE_FILE, app.need_root = f, os.path.join(d, "none"), lambda what: None
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    app.os.replace = full_disk
+                    with self.assertRaises(SystemExit):
+                        app.self_update()
+                    self.assertEqual(body(f), b"old")                     # the dashboard that works stays
+                    self.assertEqual(os.listdir(d), ["app.py"])           # and no half copy is left behind
+                    app.os.replace = orig[4]
+                    app.self_update()
+                self.assertEqual(body(f), b'VERSION = "9.9.9"\n')
+                self.assertEqual(os.listdir(d), ["app.py"])
+            finally:
+                app.urllib.request.urlopen, app.__file__, app.SERVICE_FILE, app.need_root, app.os.replace = orig
+
+    def test_failed_upload_leaves_no_half_file(self):
+        h = app.Handler.__new__(app.Handler)                     # just the upload code, no web server
+
+        def full_disk(length, f):
+            f.write(b"half")
+            raise OSError(28, "No space left on device")
+        h.copy_body = full_disk
+        with tempfile.TemporaryDirectory() as d:
+            old, app.ROOT = app.ROOT, d
+            try:
+                with self.assertRaises(OSError):
+                    h.receive_upload("/movie.mp4", False, 10)
+                self.assertEqual(os.listdir(d), [])
+            finally:
+                app.ROOT = old
+
+    def test_sign_in_with_an_accent(self):
+        salt, h = app.hash_pw("right password")
+        old, app.CONFIG = app.CONFIG, {"username": "admin", "salt": salt, "hash": h}
+        try:
+            self.assertTrue(app.check_login("admin", "right password"))
+            self.assertFalse(app.check_login("admín", "right password"))    # just a wrong name, not a crash
+            self.assertFalse(app.check_login("admin", "wrong password"))
+        finally:
+            app.CONFIG = old
 
 
 class DiscordBot(unittest.TestCase):
@@ -240,8 +291,9 @@ class DiscordBot(unittest.TestCase):
         orig = app.discord_api, app.ai_ask, app.list_apps, app.app_logs, app.ai_models
         app.discord_api = lambda method, path, body=None, token=None: sent.append(body) or {}
         app.ai_ask = lambda messages: asked.append(messages) or ("Your disk is fine.", "test-model")
-        app.list_apps = lambda: [{"kind": "docker", "name": "jellyfin", "status": "inactive", "image": "jellyfin/jellyfin"}]
-        app.app_logs = lambda kind, name, lines: {"text": "out of memory"}
+        app.list_apps = lambda: [{"kind": "docker", "name": n, "status": "inactive", "image": ""} for n in
+                                 ("immich_machine_learning", "immich_postgres", "immich_redis", "immich_server", "jellyfin")]
+        app.app_logs = lambda kind, name, lines: {"text": f"{name}: out of memory"}
         app.DISCORD["owner"] = "111"
         app.AI_CHAT.update(at=0, messages=[])
         try:
@@ -254,13 +306,22 @@ class DiscordBot(unittest.TestCase):
             self.assertIn("> why did jellyfin stop?", sent[-1]["content"])    # the question shows above the answer
             app.discord_interaction(dict(ask, data={"name": "ask", "options": [{"name": "question", "value": "and now?"}]}))
             self.assertEqual(len(asked[-1]), 3)                               # a follow-up remembers the last answer
+            app.discord_interaction(dict(ask, data={"name": "ask", "options": [{"name": "question",
+                                                                                "value": "why is immich slow?"}]}))
+            for name in ("immich_machine_learning", "immich_postgres", "immich_redis", "immich_server"):
+                self.assertIn(name + ": out of memory", asked[-1][-1]["content"])   # all of Immich's containers
             tap = dict(ask, type=3, data={"custom_id": "explain"},
-                       message={"content": "**🛑 jellyfin stopped**\nRestart it?",
-                                "components": [{"type": 1, "components": [{"custom_id": "restart:docker:jellyfin"}]}]})
+                       message={"content": "**🛑 immich\\_server stopped**\nRestart it?",
+                                "components": [{"type": 1, "components": [{"custom_id": "restart:docker:immich_server"}]}]})
             app.discord_interaction(tap)
             self.assertIn("Explain this", asked[-1][-1]["content"])
-            self.assertIn("out of memory", asked[-1][-1]["content"])          # an app alert comes with its log
+            self.assertIn("immich_server: out of memory", asked[-1][-1]["content"])   # an app alert comes with its log
+            self.assertNotIn("immich_postgres", asked[-1][-1]["content"])            # and only that app's
             self.assertEqual(len(asked[-1]), 1)                               # and isn't part of the /ask chat
+            app.ai_ask = lambda messages: ("word " * 1000, "test-model")
+            app.discord_interaction(ask)
+            self.assertTrue(sent[-1]["content"].endswith("…\n-# answered by test-model, on your server"))
+            self.assertLessEqual(len(sent[-1]["content"]), 2000)              # a long answer is cut, and says so
             app.ai_ask, app.ai_models = orig[1], lambda: []
             app.discord_interaction(ask)
             self.assertIn("isn't set up yet", sent[-1]["content"])            # no Ollama: says how to set it up
@@ -297,3 +358,7 @@ class DiscordBot(unittest.TestCase):
                 self.assertEqual(app.ai_model(), "gpt-oss:20b")               # deleted since: the first one
             finally:
                 app.urllib.request.urlopen, app.CONFIG_PATH = orig
+
+
+if __name__ == "__main__":
+    unittest.main()
