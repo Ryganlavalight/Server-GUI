@@ -91,3 +91,65 @@ class ReviewFixes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DiscordBot(unittest.TestCase):
+    def test_frames(self):
+        import io
+        # what we send Discord is masked; the dashboard's own reader (made for masked browser frames) decodes it
+        body = b'{"op":1}' * 40
+        self.assertEqual(app.ws_read_frame(io.BytesIO(app.ws_frame(1, body, mask=True))), (1, body))
+        buf = bytearray(app.ws_frame(1, b"hi") + app.ws_frame(1, b"x" * 300))
+        self.assertEqual(app.ws_take(buf), (0x80, 1, b"hi"))
+        self.assertIsNone(app.ws_take(bytearray(buf[:50])))         # half a frame: wait for the rest
+        self.assertEqual(app.ws_take(buf), (0x80, 1, b"x" * 300))
+        self.assertEqual(buf, bytearray())
+
+    def test_alerts(self):
+        watched = set()
+        jelly = {"kind": "docker", "name": "jellyfin", "status": "active"}
+        old = {"kind": "docker", "name": "old_thing", "status": "inactive"}
+        ssh = {"kind": "service", "name": "ssh", "status": "failed"}
+        disk = {"key": "disk:/", "icon": "💾", "title": "Disk / is 95% full", "detail": "5 GB free"}
+        failed = {"key": "failed", "icon": "⛔", "title": "1 app failed", "detail": "ssh"}
+        now = app.discord_alerts([disk, failed], [jelly, old, ssh], watched)
+        self.assertEqual(set(now), {"disk:/", "app:service:ssh"})    # a container already stopped is no news
+        now = app.discord_alerts([], [dict(jelly, status="inactive"), old], watched)
+        self.assertEqual(set(now), {"app:docker:jellyfin"})         # it was running and then stopped: a crash
+        self.assertEqual(now["app:docker:jellyfin"][0], "🛑 jellyfin stopped")
+        app.discord_alerts([], [], watched)
+        self.assertEqual(watched, set())                            # removed apps are forgotten
+
+    def test_only_owner(self):
+        sent, acted = [], []
+        orig = app.discord_api, app.app_action
+        app.discord_api = lambda method, path, body=None, token=None: sent.append(body) or {}
+        app.app_action = lambda *a: acted.append(a)
+        app.DISCORD["owner"] = "111"
+        try:
+            tap = {"id": "1", "token": "t", "application_id": "9", "type": 3,
+                   "data": {"custom_id": "restart:docker:jellyfin"}, "message": {"content": "**🛑 jellyfin stopped**"}}
+            app.discord_interaction(dict(tap, member={"user": {"id": "222"}}))
+            self.assertEqual(acted, [])                             # a stranger's tap does nothing
+            self.assertIn("only take orders", sent[-1]["data"]["content"])
+            app.discord_interaction(dict(tap, member={"user": {"id": "111"}}))
+            self.assertEqual(acted, [("docker", "jellyfin", "restart")])
+            self.assertIn("Restarted", sent[-1]["content"])
+        finally:
+            app.discord_api, app.app_action = orig
+            app.DISCORD["owner"] = ""
+
+    def test_settings_refuse_bad_input(self):
+        orig = app.CONFIG_PATH
+        with tempfile.TemporaryDirectory() as d:
+            app.CONFIG_PATH = os.path.join(d, "config.json")
+            try:
+                for body in ({"token": "my password"}, {"channel": "123"}):
+                    with self.assertRaises(app.ApiError):
+                        app.set_discord(body)                       # refused before anything is sent to Discord
+            finally:
+                app.CONFIG_PATH = orig
+
+    def test_newer(self):
+        self.assertTrue(app.newer("0.10.0", "0.9.9"))
+        self.assertFalse(app.newer("0.8.4", "0.9.0"))               # main is older than this test version: no alert

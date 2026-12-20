@@ -29,6 +29,7 @@ import mimetypes
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -47,7 +48,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.8.4"
+VERSION = "0.9.0"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -642,6 +643,11 @@ def update_loop():
         time.sleep(6 * 3600)
 
 
+def newer(a, b):
+    """Is version a newer than version b? Compared as numbers, so 0.10.0 beats 0.9.9."""
+    return tuple(map(int, re.findall(r"\d+", a))) > tuple(map(int, re.findall(r"\d+", b)))
+
+
 def notifications():
     items = []
     n = len(UPD["packages"])
@@ -650,31 +656,438 @@ def notifications():
         items.append({"level": "warn" if sec else "info", "icon": "⬆️",
                       "title": f"{n} system update{'s' if n != 1 else ''} available",
                       "detail": f"{sec} security update{'s' if sec != 1 else ''}" if sec else "Click to review and install",
-                      "link": "#/updates"})
+                      "link": "#/updates", "key": "updates"})
     if os.path.exists("/var/run/reboot-required"):
         items.append({"level": "warn", "icon": "🔁", "title": "Restart required",
-                      "detail": "Updates were installed that need the server to reboot.", "link": "#/updates"})
-    if UPD["gui_latest"] and UPD["gui_latest"] != VERSION:
+                      "detail": "Updates were installed that need the server to reboot.", "link": "#/updates",
+                      "key": "reboot"})
+    if UPD["gui_latest"] and newer(UPD["gui_latest"], VERSION):
         items.append({"level": "info", "icon": "✨", "title": f"Server GUI {UPD['gui_latest']} is out",
-                      "detail": "On the server run:  sudo python3 /opt/server-gui/app.py --update", "link": ""})
+                      "detail": "On the server run:  sudo python3 /opt/server-gui/app.py --update", "link": "",
+                      "key": "gui:" + UPD["gui_latest"]})
     failed = [a["name"] for a in list_apps() if a["status"] == "failed"]
     if failed:
         items.append({"level": "bad", "icon": "⛔", "title": f"{len(failed)} app{'s' if len(failed) != 1 else ''} failed",
-                      "detail": ", ".join(failed[:6]) + ("…" if len(failed) > 6 else ""), "link": "#/apps?failed"})
+                      "detail": ", ".join(failed[:6]) + ("…" if len(failed) > 6 else ""), "link": "#/apps?failed",
+                      "key": "failed"})
     s = system_info()
     for m in s["mounts"]:
         if m["total"] and m["used"] / m["total"] > 0.9:
             items.append({"level": "bad", "icon": "💾", "title": f"Disk {m['mount']} is {m['used'] * 100 // m['total']}% full",
-                          "detail": f"{human_bytes(m['total'] - m['used'])} free", "link": "#/monitor"})
+                          "detail": f"{human_bytes(m['total'] - m['used'])} free", "link": "#/monitor",
+                          "key": "disk:" + m["mount"]})
     hot = [t for t in s["temps"] if t["c"] >= (t["high"] - 5 if t["high"] else 85)]
     if hot:
         t = max(hot, key=lambda x: x["c"])
         items.append({"level": "bad", "icon": "🌡️", "title": f"Running hot: {t['c']:.0f}°C",
-                      "detail": f"{t['chip']} {t['label']}", "link": "#/monitor"})
+                      "detail": f"{t['chip']} {t['label']}", "link": "#/monitor", "key": "hot"})
     if s["mem_total"] and s["mem_used"] / s["mem_total"] > 0.92:
         items.append({"level": "warn", "icon": "🧠", "title": "Memory almost full",
-                      "detail": f"{human_bytes(s['mem_used'])} of {human_bytes(s['mem_total'])} used", "link": "#/monitor"})
+                      "detail": f"{human_bytes(s['mem_used'])} of {human_bytes(s['mem_total'])} used", "link": "#/monitor",
+                      "key": "memory"})
     return {"items": items, "checked": UPD["checked"]}
+
+
+# ---------------------------------------------------------------- Discord bot
+# Alerts and commands in a Discord channel. It only obeys the person who made the bot, and it never
+# restarts anything until they tap a button. A small websocket client keeps it online: nothing to install.
+
+DISCORD_API = "https://discord.com/api/v10"
+DISCORD = {"gen": 0, "status": "off", "owner": "", "ready": -1, "sock": None}
+APP_OPTION = [{"type": 3, "name": "app", "description": "Which app", "required": True, "autocomplete": True}]
+DISCORD_COMMANDS = [
+    {"name": "status", "description": "How the server is doing right now"},
+    {"name": "apps", "description": "Your Docker apps and whether they're running"},
+    {"name": "logs", "description": "The last lines of an app's log", "options": APP_OPTION},
+    {"name": "restart", "description": "Restart an app (asks you first)", "options": APP_OPTION},
+]
+QUIET = {"parse": []}      # a log line saying @everyone must not ping anyone
+
+
+def md(text):
+    """Show names like immich_server as typed, not as Discord formatting."""
+    return re.sub(r"([\\*_~`|>])", r"\\\1", text)
+
+
+def discord_path():
+    return os.path.join(os.path.dirname(CONFIG_PATH), "discord.json")
+
+
+def get_discord():
+    try:
+        with open(discord_path()) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def discord_public():
+    d = get_discord()
+    invite = (f"https://discord.com/oauth2/authorize?client_id={d['app_id']}&scope=bot+applications.commands"
+              "&permissions=3072") if d.get("app_id") else ""          # 3072 = see channels + send messages
+    return {"has_token": bool(d.get("token")), "bot": d.get("bot", ""), "channel": d.get("channel", ""),
+            "invite": invite, "status": DISCORD["status"]}
+
+
+def set_discord(body):
+    if body.get("off"):
+        if os.path.exists(discord_path()):
+            os.remove(discord_path())
+        discord_start()
+        return discord_public()
+    d = get_discord()
+    token = str(body.get("token") or "").strip()
+    if token:
+        if not re.fullmatch(r"[\w-]{20,}\.[\w-]{4,}\.[\w-]{20,}", token):
+            raise ApiError(400, "That isn't a bot token. On Discord's developer site: Bot → Reset Token → Copy.")
+        try:
+            me = discord_api("GET", "/oauth2/applications/@me", token=token)
+        except ApiError as e:
+            if e.code == 401:
+                raise ApiError(400, "Discord didn't accept that token. Copy it again (Bot → Reset Token).")
+            raise
+        d.update(token=token, app_id=str(me.get("id", "")), bot=str(me.get("name", ""))[:80])
+    if not d.get("token"):
+        raise ApiError(400, "Paste your bot's token first.")
+    channel = str(body.get("channel") or "").strip()
+    if channel:
+        if not re.fullmatch(r"\d{17,20}", channel):
+            raise ApiError(400, "A channel ID is a long number: right-click the channel → Copy Channel ID.")
+        try:
+            discord_api("GET", f"/channels/{channel}", token=d["token"])
+        except ApiError as e:
+            if e.code not in (403, 404):
+                raise
+            raise ApiError(400, "Your bot can't see that channel. Add it to your server with the invite button, "
+                                "then check the channel ID.")
+    d["channel"] = channel
+    os.makedirs(os.path.dirname(discord_path()), exist_ok=True)
+    fd = os.open(discord_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # holds the bot token: owner only
+    with os.fdopen(fd, "w") as f:
+        json.dump(d, f)
+    discord_start()
+    return discord_public()
+
+
+def discord_api(method, path, body=None, token=None):
+    req = urllib.request.Request(DISCORD_API + path, method=method,
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": "Bot " + (token or get_discord().get("token", "")),
+                                          "Content-Type": "application/json",
+                                          "User-Agent": f"DiscordBot (https://github.com/Ryganlavalight/server-gui, {VERSION})"})
+    for attempt in (0, 1):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            try:
+                info = json.loads(e.read() or b"{}")
+            except ValueError:
+                info = {}
+            if e.code == 429 and not attempt:      # too fast: wait as long as Discord asks, once
+                time.sleep(min(float(info.get("retry_after", 1)), 30))
+                continue
+            raise ApiError(e.code, f"Discord says: {info.get('message') or e.reason}")
+        except OSError as e:
+            raise ApiError(502, f"Can't reach Discord ({getattr(e, 'reason', e)})")
+
+
+def discord_start():
+    """(Re)start the bot with the saved settings. Older bot threads see the new number and stop."""
+    DISCORD["gen"] += 1
+    gen, cfg = DISCORD["gen"], get_discord()
+    old, DISCORD["sock"] = DISCORD["sock"], None
+    if old:
+        try:
+            old.shutdown(socket.SHUT_RDWR)           # wakes the old connection so it quits right away
+        except OSError:
+            pass
+    if not (cfg.get("token") and cfg.get("channel")):
+        DISCORD["status"] = "waiting for a channel ID" if cfg.get("token") else "off"
+        return
+    DISCORD["status"] = "connecting…"
+    threading.Thread(target=discord_gateway, args=(gen, cfg), daemon=True).start()
+    threading.Thread(target=discord_watch, args=(gen, cfg["channel"]), daemon=True).start()
+
+
+def discord_gateway(gen, cfg):
+    delay, registered = 5, False
+    while DISCORD["gen"] == gen:
+        started = time.time()
+        try:
+            me = discord_api("GET", "/oauth2/applications/@me", token=cfg["token"])
+            DISCORD["owner"] = str((me.get("team") or {}).get("owner_user_id") or (me.get("owner") or {}).get("id", ""))
+            if not registered:      # the slash commands, in your server only, so they show up right away
+                guild = discord_api("GET", f"/channels/{cfg['channel']}", token=cfg["token"]).get("guild_id")
+                if guild:
+                    discord_api("PUT", f"/applications/{me['id']}/guilds/{guild}/commands", DISCORD_COMMANDS,
+                                token=cfg["token"])
+                registered = True
+            discord_session(gen, cfg["token"])
+        except ApiError as e:
+            if e.code in (401, 403, 404):            # wrong token or no access: trying again won't help
+                if DISCORD["gen"] == gen:
+                    DISCORD["status"] = ("Discord rejected the bot token. Paste a new one." if e.code == 401
+                                         else f"{e} (is the bot still in your server?)")
+                return
+            if DISCORD["gen"] == gen:
+                DISCORD["status"] = f"reconnecting… ({e})"
+        except Exception as e:
+            if DISCORD["gen"] == gen:
+                DISCORD["status"] = f"reconnecting… ({type(e).__name__}: {e})"
+        delay = 5 if time.time() - started > 60 else min(delay * 2, 300)
+        for _ in range(delay):
+            if DISCORD["gen"] != gen:
+                return
+            time.sleep(1)
+
+
+def discord_session(gen, token):
+    """One connection to Discord's gateway: stay online with heartbeats and hand each button tap or
+    command to discord_interaction. Returns or raises when the connection ends."""
+    host = "gateway.discord.gg"
+    raw = socket.create_connection((host, 443), timeout=30)
+    DISCORD["sock"] = raw
+    with ssl.create_default_context().wrap_socket(raw, server_hostname=host) as s:
+        key = base64.b64encode(os.urandom(16)).decode()
+        s.sendall((f"GET /?v=10&encoding=json HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n"
+                   f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk or len(buf) > 65536:
+                raise OSError("no websocket answer from Discord")
+            buf += chunk
+        head, _, rest = bytes(buf).partition(b"\r\n\r\n")
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest())
+        if not (head.startswith(b"HTTP/1.1 101")
+                and re.search(rb"(?im)^sec-websocket-accept:\s*" + re.escape(accept) + rb"\s*$", head)):
+            raise OSError("Discord refused the websocket")
+        buf = bytearray(rest)
+
+        def send(obj):
+            s.sendall(ws_frame(1, json.dumps(obj).encode(), mask=True))
+
+        # one thread reads and writes, so the encrypted connection is never used from two threads at once
+        every, beat, acked, seq, msg = 41.25, None, True, None, b""
+        while DISCORD["gen"] == gen:
+            frame = ws_take(buf)
+            if frame is None:
+                if beat is not None and time.monotonic() >= beat:
+                    if not acked:
+                        raise OSError("Discord stopped answering")      # a dead connection: start over
+                    send({"op": 1, "d": seq})
+                    acked, beat = False, beat + every
+                wait = max(0.0, beat - time.monotonic()) if beat is not None else 30
+                if s.pending() or select.select([s], [], [], wait)[0]:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        raise OSError("Discord closed the connection")
+                    buf += chunk
+                continue
+            fin, wop, data = frame
+            if wop == 8:
+                code = struct.unpack(">H", data[:2])[0] if len(data) >= 2 else 0
+                if code == 4004:
+                    raise ApiError(401, "Discord rejected the bot token.")
+                raise OSError(f"Discord closed the connection ({code})")
+            if wop == 9:
+                s.sendall(ws_frame(10, data, mask=True))                # ping → pong
+            if wop not in (0, 1):
+                continue
+            msg += data
+            if not fin:
+                continue
+            ev, msg = json.loads(msg), b""
+            op, d = ev.get("op"), ev.get("d")
+            if ev.get("s") is not None:
+                seq = ev["s"]
+            if op == 10:                                 # hello: say who we are, then heartbeat on time
+                every = d["heartbeat_interval"] / 1000
+                beat = time.monotonic() + every * secrets.randbelow(1000) / 1000
+                send({"op": 2, "d": {"token": token, "intents": 0,
+                                     "properties": {"os": "linux", "browser": "server-gui", "device": "server-gui"}}})
+            elif op == 11:
+                acked = True
+            elif op == 1:
+                send({"op": 1, "d": seq})
+            elif op in (7, 9):                           # Discord asks us to reconnect
+                return
+            elif op == 0 and ev.get("t") == "READY":
+                DISCORD["status"] = "online as " + d["user"]["username"]
+                DISCORD["ready"] = gen
+            elif op == 0 and ev.get("t") == "INTERACTION_CREATE":
+                threading.Thread(target=discord_interaction, args=(d,), daemon=True).start()
+
+
+def discord_post(channel, msg):
+    return discord_api("POST", f"/channels/{channel}/messages", {**msg, "allowed_mentions": QUIET})
+
+
+def discord_reply(i, kind, data):
+    if kind in (4, 7):        # a message (not "thinking…" or a list of suggestions)
+        data = {**data, "allowed_mentions": QUIET}
+    discord_api("POST", f"/interactions/{i['id']}/{i['token']}/callback", {"type": kind, "data": data})
+
+
+def discord_edit(i, data):
+    discord_api("PATCH", f"/webhooks/{i['application_id']}/{i['token']}/messages/@original",
+                {**data, "allowed_mentions": QUIET})
+
+
+def discord_buttons(a, yes="Restart", no="Ignore"):
+    cid = f"restart:{a['kind']}:{a['name']}"
+    if len(cid) > 100:        # Discord's limit; names this long are rare
+        return []
+    return [{"type": 1, "components": [{"type": 2, "style": 3, "label": yes, "custom_id": cid},
+                                       {"type": 2, "style": 2, "label": no, "custom_id": "no"}]}]
+
+
+def discord_find(value):
+    apps = list_apps()       # Docker apps come first, so a typed "jellyfin" means the container
+    return (next((a for a in apps if f"{a['kind']}:{a['name']}" == value), None)
+            or next((a for a in apps if a["name"].lower() == value.lower()), None))
+
+
+def discord_status(title="📊 How the server is doing"):
+    s, apps = system_info(), list_apps()
+    dock = [a for a in apps if a["kind"] == "docker"]
+    up = int(s["uptime"])
+    lines = [f"**{title}**",
+             f"⏱️ Up {up // 86400}d {up % 86400 // 3600}h · 🖥️ CPU {s['cpu']:.0f}% · "
+             f"🧠 Memory {s['mem_used'] * 100 // max(s['mem_total'], 1)}%",
+             "💾 " + " · ".join(f"{m['mount']} {m['used'] * 100 // m['total']}% full" for m in s["mounts"] if m["total"])]
+    if s["temps"]:
+        lines.append(f"🌡️ Hottest part: {max(t['c'] for t in s['temps']):.0f}°C")
+    if dock:
+        lines.append(f"🐳 {sum(a['status'] == 'active' for a in dock)} of {len(dock)} Docker apps running")
+    lines += [f"{x['icon']} {x['title']}" for x in notifications()["items"]] or ["✅ Nothing needs you"]
+    return "\n".join(lines)[:2000]
+
+
+def discord_apps():
+    apps, dot = list_apps(), {"active": "🟢", "failed": "🔴"}
+    lines = ["**🐳 Docker apps**"] + ([f"{dot.get(a['status'], '⚪')} {md(a['name'])}" for a in apps
+                                     if a["kind"] == "docker"] or ["(none found)"])
+    bad = [md(a["name"]) for a in apps if a["kind"] == "service" and a["status"] == "failed"]
+    if bad:
+        lines += ["**⛔ Failed system services**"] + [f"🔴 {n}" for n in bad]
+    return "\n".join(lines)[:2000]
+
+
+def discord_alerts(items, apps, watched):
+    """What needs the owner right now: {key: (title, detail, app or None)}. `watched` holds the Docker apps
+    seen running, because a crashed container shows as stopped, not failed: one that stops is news."""
+    now = {x["key"]: (f"{x['icon']} {x['title']}", x["detail"], None)
+           for x in items if x.get("key") and x["key"] != "failed"}       # failed apps get their own alert below
+    for a in apps:
+        k = (a["kind"], a["name"])
+        if a["status"] == "active":
+            if a["kind"] == "docker":
+                watched.add(k)
+        elif a["status"] == "failed" or k in watched:
+            title = f"⛔ {md(a['name'])} failed" if a["status"] == "failed" else f"🛑 {md(a['name'])} stopped"
+            now[f"app:{a['kind']}:{a['name']}"] = (title, "Restart it?", a)
+    watched.intersection_update((a["kind"], a["name"]) for a in apps)     # forget apps that were removed
+    return now
+
+
+def discord_watch(gen, channel):
+    while DISCORD["ready"] != gen:            # Discord wants a bot connected before it posts anything
+        if DISCORD["gen"] != gen:
+            return
+        time.sleep(1)
+    watched, shown, hello, report = set(), {}, False, ""
+    while DISCORD["gen"] == gen:
+        try:
+            if not hello:
+                discord_post(channel, {"content": "👋 I'm online. I'll post here when something needs you. "
+                                                  "Try **/status**."})
+                hello = True
+            now = discord_alerts(notifications()["items"], list_apps(), watched)
+            for k, (title, detail, app) in now.items():
+                if k not in shown:
+                    msg = {"content": f"**{title}**" + (f"\n{detail}" if detail else "")}
+                    if app:
+                        msg["components"] = discord_buttons(app)
+                    shown[k] = (title, discord_post(channel, msg).get("id"))
+            for k in [k for k in shown if k not in now]:
+                title, mid = shown[k]
+                discord_post(channel, {"content": f"✅ Cleared: {title}"})
+                del shown[k]
+                if mid:                      # take the buttons off the old alert
+                    try:
+                        discord_api("PATCH", f"/channels/{channel}/messages/{mid}", {"components": []})
+                    except ApiError:
+                        pass
+            if time.localtime().tm_hour == 8 and report != time.strftime("%Y-%m-%d"):
+                discord_post(channel, {"content": discord_status("☀️ Good morning! Here's your daily report")})
+                report = time.strftime("%Y-%m-%d")
+        except Exception as e:              # Discord or the network hiccuped: try again next minute
+            print(f"Discord bot: {e}", flush=True)
+        for _ in range(60):
+            if DISCORD["gen"] != gen:
+                return
+            time.sleep(1)
+
+
+def discord_interaction(i):
+    """A slash command, a tap on a button, or a request for app-name suggestions."""
+    try:
+        data = i.get("data") or {}
+        user = (i.get("member") or {}).get("user") or i.get("user") or {}
+        mine = bool(DISCORD["owner"]) and user.get("id") == DISCORD["owner"]
+        opts = {o["name"]: str(o.get("value", "")) for o in data.get("options", [])}
+        if i.get("type") == 4:                       # typing an app name: suggest matching apps
+            q = opts.get("app", "").lower()
+            choices = [{"name": f"{a['name']} ({'Docker' if a['kind'] == 'docker' else 'service'})"[:100],
+                        "value": f"{a['kind']}:{a['name']}"[:100]}
+                       for a in (list_apps() if mine else []) if q in a["name"].lower()]
+            return discord_reply(i, 8, {"choices": choices[:25]})
+        if not mine:
+            return discord_reply(i, 4, {"content": "Sorry, I only take orders from the person who set me up.",
+                                        "flags": 64})
+        if i.get("type") == 3:
+            return discord_button(i, data.get("custom_id", ""))
+        cmd, a = data.get("name"), None
+        if cmd in ("logs", "restart"):
+            a = discord_find(opts.get("app", ""))
+            if not a:
+                return discord_reply(i, 4, {"content": f"I can't find an app called **{md(opts.get('app', ''))}**. "
+                                                       "Try **/apps**.", "flags": 64})
+        if cmd == "restart":
+            return discord_reply(i, 4, {"content": f"🔄 Restart **{md(a['name'])}**?",
+                                        "components": discord_buttons(a, "Yes, restart", "No")})
+        discord_reply(i, 5, {})                      # shows "thinking…" while the answer is put together
+        if cmd == "status":
+            text = discord_status()
+        elif cmd == "apps":
+            text = discord_apps()
+        else:
+            try:
+                log = app_logs(a["kind"], a["name"], 40)["text"].replace("```", "'''")
+                text = f"📜 **{md(a['name'])}**, last lines:\n```\n{log[-1850:]}\n```"
+            except ApiError as e:
+                text = f"Couldn't read the log of **{md(a['name'])}**: {e}"
+        discord_edit(i, {"content": text})
+    except Exception as e:
+        print(f"Discord bot: {e}", flush=True)
+
+
+def discord_button(i, cid):
+    text = (i.get("message") or {}).get("content", "")[:1800]
+    m = re.fullmatch(r"restart:(docker|service):(.+)", cid)
+    if not m:                                        # "No" or "Ignore"
+        return discord_reply(i, 7, {"content": text + "\n➖ Left alone.", "components": []})
+    kind, name = m.groups()
+    discord_reply(i, 7, {"content": text + f"\n🔄 Restarting **{md(name)}**…", "components": []})
+    try:
+        app_action(kind, name, "restart")
+        done = f"\n✅ Restarted **{md(name)}**."
+    except ApiError as e:
+        done = f"\n❌ Couldn't restart **{md(name)}**: {e}"
+    discord_edit(i, {"content": text + done})
 
 
 # ---------------------------------------------------------------- file actions
@@ -2958,12 +3371,36 @@ def ws_read_frame(rf):
             return op0, data
 
 
-def ws_frame(op, payload):
-    n = len(payload)
-    head = bytes([0x80 | op]) + (bytes([n]) if n < 126 else
-                                  bytes([126]) + struct.pack(">H", n) if n < 65536 else
-                                  bytes([127]) + struct.pack(">Q", n))
-    return head + payload
+def ws_frame(op, payload, mask=False):
+    n, m = len(payload), 0x80 if mask else 0      # we mask only as a client (talking to Discord)
+    head = bytes([0x80 | op]) + (bytes([m | n]) if n < 126 else
+                                  bytes([m | 126]) + struct.pack(">H", n) if n < 65536 else
+                                  bytes([m | 127]) + struct.pack(">Q", n))
+    if not mask:
+        return head + payload
+    key = os.urandom(4)
+    return head + key + bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+
+
+def ws_take(buf):
+    """Cut one whole frame from a server off the front of buf (a bytearray): (fin, opcode, payload),
+    or None while more bytes are still on their way."""
+    if len(buf) < 2:
+        return None
+    n, i = buf[1] & 0x7F, 2
+    if n == 126:
+        n, i = (struct.unpack(">H", buf[2:4])[0], 4) if len(buf) >= 4 else (None, 0)
+    elif n == 127:
+        n, i = (struct.unpack(">Q", buf[2:10])[0], 10) if len(buf) >= 10 else (None, 0)
+    if n is None:
+        return None
+    if buf[1] & 0x80 or n > 8_000_000:
+        raise OSError("bad frame from the server")
+    if len(buf) < i + n:
+        return None
+    frame = (buf[0] & 0x80, buf[0] & 0x0F, bytes(buf[i:i + n]))
+    del buf[:i + n]
+    return frame
 
 
 # ---------------------------------------------------------------- control panel
@@ -4727,7 +5164,7 @@ function clockText(n){ const c = P().clock;
 
 /* ---------- settings ---------- */
 const ACCENTS = ['#3b6ef5','#8854d0','#eb3b5a','#fd9644','#f7b731','#20bf6b','#0fb9b1','#2d3436'];
-const SET_TABS = [['profile','👤','Profile'],['home','🏠','Home screen'],['apps','📱','Apps shown'],['look','🎨','Look'],['weather','🌤️','Weather'],['terminal','💻','Terminal']];
+const SET_TABS = [['profile','👤','Profile'],['home','🏠','Home screen'],['apps','📱','Apps shown'],['look','🎨','Look'],['weather','🌤️','Weather'],['terminal','💻','Terminal'],['discord','💬','Discord']];
 const tgl = (id, on, label, sub) => `<label class="trow"><span><b>${label}</b>${sub?`<span class="ms">${sub}</span>`:''}</span>
   <input type="checkbox" class="tgl" id="${id}" ${on?'checked':''}></label>`;
 function seg(name, opts, cur){ return `<div class="segs" data-seg="${name}">${opts.map(([v,l,style]) =>
@@ -4737,7 +5174,7 @@ async function openSettings(tab){
   $('#vSet').innerHTML = `<div class="subtabs">${SET_TABS.map(([k,i,l]) => `<button class="pill ${k===tab?'on':''}" data-set="${k}">${i} ${l}</button>`).join('')}</div>
     <div id="setBody"><div class="empty" style="color:#ccc">Loading…</div></div>`;
   $('#vSet').querySelectorAll('[data-set]').forEach(b => b.onclick = () => go('#/settings/' + b.dataset.set));
-  ({profile:setProfile, home:setHome, apps:setApps, look:setLook, weather:setWeather, terminal:setTerminal})[tab]($('#setBody'));
+  ({profile:setProfile, home:setHome, apps:setApps, look:setLook, weather:setWeather, terminal:setTerminal, discord:setDiscord})[tab]($('#setBody'));
 }
 async function setProfile(el){
   let a; try { a = await call('api/appearance'); } catch(e){ return toast(e.message, true); }
@@ -4950,6 +5387,33 @@ async function setTerminal(el){
     catch(e){ toast(e.message, true); }
   };
   $('#tgo').onclick = go_; $('#tpw').onkeydown = e => { if(e.key==='Enter') go_(); };
+}
+
+async function setDiscord(el){
+  let d; try { d = await call('api/discord'); } catch(e){ return toast(e.message, true); }
+  const on = d.status.startsWith('online');
+  el.innerHTML = `<div class="card settings">
+    <h3>💬 Discord</h3>
+    <p>Get alerts on your phone and run your server from a Discord channel: <b>/status</b>, <b>/apps</b>, <b>/logs</b> and <b>/restart</b>.
+      Only you can use it, and nothing is restarted until you tap the button.</p>
+    <div class="trow"><span><b>Bot</b><span class="ms">${esc(d.status)}</span></span>
+      <span class="status" style="background:${on?'#2ecc71':'#95a5a6'};color:#fff">${on?'on':'off'}</span></div>
+    <div class="srow"><span class="sl">1. Bot token</span><input type="password" class="find" id="dtok" style="max-width:320px" autocomplete="off"
+      placeholder="${d.has_token ? 'Saved ✓ (paste a new one to change it)' : 'Paste it from Discord'}"></div>
+    ${d.invite ? `<div class="srow"><span class="sl">2. Invite</span><a class="btn" href="${esc(d.invite)}" target="_blank" rel="noopener">Add ${esc(d.bot || 'the bot')} to your Discord server ↗</a></div>` : ''}
+    ${d.has_token ? `<div class="srow"><span class="sl">3. Channel ID</span><input class="find" id="dch" style="max-width:240px" inputmode="numeric"
+      placeholder="Copy Channel ID in Discord" value="${esc(d.channel)}"></div>` : ''}
+    <div class="srow"><button class="btn blue" id="dsave">Save</button>${d.has_token ? '<button class="btn red" id="doff">Turn off</button>' : ''}</div>
+    <ul class="ms tips">
+      <li>Make the bot at <b>discord.com/developers/applications</b>: New Application → Bot → Reset Token → Copy.</li>
+      <li>To copy a channel ID, first turn on Developer Mode (Discord settings → Advanced). Then right-click the channel, or press and hold it on a phone.</li></ul></div>`;
+  $('#dsave').onclick = async () => {
+    try { await call('api/discord', {token: $('#dtok').value.trim(), channel: $('#dch') ? $('#dch').value.trim() : ''});
+      toast('Saved ✓'); setDiscord(el); setTimeout(() => location.hash === '#/settings/discord' && setDiscord(el), 4000); }
+    catch(e){ toast(e.message, true); }
+  };
+  if($('#doff')) $('#doff').onclick = async () => {
+    try { await call('api/discord', {off:true}); toast('Turned off. Its token was deleted from this server.'); setDiscord(el); } catch(e){ toast(e.message, true); } };
 }
 
 
@@ -5833,6 +6297,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(live_info())
         elif url.path == "/api/widgets":
             self.send_json({"widgets": widgets_public(), "types": WIDGET_TYPES})
+        elif url.path == "/api/discord":
+            self.send_json(discord_public())
         elif url.path == "/api/schedule":
             self.send_json(schedule_public())
         elif url.path == "/api/tailscale":
@@ -5974,6 +6440,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(fn(body))
         elif path == "/api/terminal":
             self.send_json(set_terminal(body))
+        elif path == "/api/discord":
+            self.send_json(set_discord(body))
         elif path == "/api/schedule":
             self.send_json(save_schedule(body))
         elif path == "/api/schedule/run":
@@ -6083,6 +6551,7 @@ def main():
         print("No login set up yet, so it only works on this machine. Run:  sudo python3 app.py --setup")
     threading.Thread(target=update_loop, daemon=True).start()
     threading.Thread(target=schedule_loop, daemon=True).start()
+    discord_start()
     ThreadingHTTPServer((host, a.port), Handler).serve_forever()
 
 

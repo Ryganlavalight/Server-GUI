@@ -40,6 +40,9 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   or schedule automatic OS + Docker app updates on the days and time you choose
 - **Remote access:** Tailscale status and one-click HTTPS (`tailscale serve`), so it installs as a phone app
 - **🔔 Notifications:** updates waiting, restart required, failed apps, disk almost full, running hot
+- **💬 Discord bot:** the same alerts on your phone, plus a stopped Docker app asks "Restart it?" with a
+  button. Type **/status**, **/apps**, **/logs** or **/restart** in your channel, and get a report every morning at 8.
+  Nothing is restarted until you tap the button
 - **Files:** browse, edit, upload (button or drag & drop), new file/folder, rename, delete to trash
 - **⚙ Settings:** choose what the home screen shows (clock, date, weather, CPU, memory, disk, temperature,
   up time, live info, search), clock style and size, 12/24-hour, seconds, icon size, which apps appear,
@@ -63,6 +66,15 @@ sudo python3 app.py --install
 It asks for your name, a username and a password, then prints the address to open.
 
 If the page won't load: `sudo ufw allow 8080/tcp`
+
+## Discord bot (optional)
+
+1. Make a private Discord server (or use yours) with a channel for the bot.
+2. At discord.com/developers/applications: **New Application** → **Bot** → **Reset Token** → **Copy**.
+3. In the dashboard: **Settings → 💬 Discord**, paste the token, **Save**.
+4. Press **Add … to your Discord server** and pick your server.
+5. In Discord turn on Developer Mode (Settings → Advanced), then right-click the channel → **Copy Channel ID**.
+   Paste it in the dashboard and **Save**. The bot says hi in the channel; try **/status**.
 
 ## Other commands
 
@@ -88,3 +100,5 @@ Control Panel changes use fixed commands with checked input, never a typed shell
 let you remove, lock or demote the last working admin account. Live-info API keys are kept in `/etc/server-gui/widgets.json`, also root only.
 With Tailscale, you can reach the dashboard from your phone anywhere without opening any ports.
 The terminal downloads xterm.js once from registry.npmjs.org and checks it against a fixed checksum before using it.
+The Discord bot only obeys the person who made it (anyone else gets a polite no), restarts nothing without
+your tap, and keeps its token in `/etc/server-gui/discord.json`, root only. It connects out to Discord, so no port is opened.
