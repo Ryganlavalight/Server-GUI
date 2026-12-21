@@ -80,10 +80,12 @@ class ApiError(Exception):
 
 # ---------------------------------------------------------------- helpers
 
-def run_full(cmd, timeout=15):
+def run_full(cmd, timeout=15, merge=False):
+    """(exit code, output, errors). merge: errors go in the output, in the order they were written."""
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return p.returncode, p.stdout, p.stderr
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge else subprocess.PIPE,
+                           text=True, errors="replace", timeout=timeout)
+        return p.returncode, p.stdout, p.stderr or ""
     except FileNotFoundError:
         return 127, "", f"{cmd[0]} is not installed"
     except subprocess.TimeoutExpired:
@@ -254,10 +256,9 @@ def app_logs(kind, name, lines):
     if kind == "service":
         code, out, err = run_full(["journalctl", "-u", name + ".service", "-n", str(lines),
                                    "--no-pager", "-o", "short-iso"])
-    else:
-        code, out, err = run_full(["docker", "logs", "--tail", str(lines), "--timestamps", name])
-        out = out + err          # docker writes app stderr to our stderr
-        err = "" if code == 0 else err
+    else:      # an app's error lines come on a second stream: one pipe keeps them in time order
+        code, out, err = run_full(["docker", "logs", "--tail", str(lines), "--timestamps", name], merge=True)
+        err = out if code else ""
     if code != 0:
         raise ApiError(500, (err or "could not read logs").strip())
     return {"text": out or "(no log lines)"}
@@ -356,7 +357,7 @@ def download_headers(full):
 PREV = {"t": 0, "cpu": {}, "net": {}, "disk": {}, "proc": {}}
 MON_LOCK = threading.Lock()
 FS_TYPES = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "vfat", "exfat", "ntfs", "ntfs3",
-            "fuseblk", "f2fs", "jfs", "reiserfs", "nfs", "nfs4", "cifs"}
+            "fuseblk", "f2fs", "jfs", "reiserfs"}   # no network shares: one from a machine that's off can hang forever
 
 
 def read(path, default=""):
@@ -638,7 +639,7 @@ def install_updates():
             env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
             p = subprocess.Popen(["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef",
                                   "-o", "Dpkg::Options::=--force-confold", "upgrade"],
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
             for line in p.stdout:
                 UPD["log"] = (UPD["log"] + line)[-60_000:]
             p.wait()
@@ -1868,7 +1869,8 @@ def start_job(actions, action_id, param):
                     text, code = step(param) if a["param"] else step()
                     job["output"] += text.rstrip() + "\n"
                 else:
-                    p = subprocess.Popen(step, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+                    p = subprocess.Popen(step, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                         errors="replace", env=env)
                     for line in p.stdout:
                         job["output"] = (job["output"] + line)[-200_000:]
                     code = p.wait()
@@ -2291,19 +2293,24 @@ def avatar_file(look=None):
     return p if look.get("avatar") and os.path.isfile(p) else None
 
 
-def save_avatar(data):
+def save_picture(data, base):
+    """Keep an uploaded picture next to the settings as <base>.png/.jpg/...; returns its file name."""
     kind = next((v for k, v in IMAGE_TYPES.items() if data.startswith(k)), None)
     if not kind or (kind == "webp" and data[8:12] != b"WEBP"):
         raise ApiError(415, "please pick a PNG, JPG, GIF or WebP picture")
     d = os.path.dirname(CONFIG_PATH)
     os.makedirs(d, exist_ok=True)
-    for old in glob.glob(os.path.join(d, "avatar.*")):
+    for old in glob.glob(os.path.join(d, base + ".*")):
         os.remove(old)
-    name = f"avatar.{kind}"
+    name = f"{base}.{kind}"
     with open(os.path.join(d, name), "wb") as f:
         f.write(data)
+    return name
+
+
+def save_avatar(data):
     look = get_look()
-    look["avatar"] = name
+    look["avatar"] = save_picture(data, "avatar")
     save_file(look_path(), json.dumps(look))
     return look
 
@@ -2335,17 +2342,7 @@ def wallpaper_file(look=None):
 
 
 def save_wallpaper(data):
-    kind = next((v for k, v in IMAGE_TYPES.items() if data.startswith(k)), None)
-    if not kind or (kind == "webp" and data[8:12] != b"WEBP"):
-        raise ApiError(415, "please pick a PNG, JPG, GIF or WebP picture")
-    d = os.path.dirname(CONFIG_PATH)
-    os.makedirs(d, exist_ok=True)
-    for old in glob.glob(os.path.join(d, "wallpaper.*")):
-        os.remove(old)
-    name = f"wallpaper.{kind}"
-    with open(os.path.join(d, name), "wb") as f:
-        f.write(data)
-    return save_look({"wallpaper": "image"}, image=name)
+    return save_look({"wallpaper": "image"}, image=save_picture(data, "wallpaper"))
 
 
 def theme_css(look, allow_image=True):
@@ -3316,7 +3313,7 @@ def docker_update_steps():
     cc = compose_cmd()
     steps = []
     for s in list_stacks():
-        if cc and s["editable"]:
+        if cc and s["editable"] and s["running"]:      # "up" would start an app you stopped or removed
             base = compose_base(cc, s)
             steps += [base + ["pull"], base + ["up", "-d", "--remove-orphans"]]
     return steps
@@ -3347,7 +3344,8 @@ def run_scheduled(manual=False):
             for st in steps:
                 say("\n$ " + " ".join(shlex.quote(x) for x in st) + "\n")
                 try:
-                    p = subprocess.Popen(st, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+                    p = subprocess.Popen(st, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                         errors="replace", env=env)
                     for line in p.stdout:
                         say(line)
                     if p.wait() != 0:
@@ -3875,6 +3873,7 @@ def cp_time(b):
         if tz not in run(["timedatectl", "list-timezones"]).split():
             raise ApiError(400, "unknown time zone")
         run_ok(["timedatectl", "set-timezone", tz])
+        time.tzset()        # this running dashboard too, not only programs started from now on
         return {"ok": True, "msg": f"Time zone set to {tz}"}
     if b.get("op") == "ntp":
         run_ok(["timedatectl", "set-ntp", "true" if b.get("on") else "false"])

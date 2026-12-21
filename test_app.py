@@ -218,6 +218,31 @@ class ReviewFixes(unittest.TestCase):
         finally:
             app.ICON_DIR, urllib.request.urlopen = old
 
+    def test_updates_leave_stopped_apps_alone(self):
+        stacks = [{"name": "on", "files": ["/a/compose.yaml"], "dir": "/a", "editable": True, "running": 1},
+                  {"name": "off", "files": ["/b/compose.yaml"], "dir": "/b", "editable": True, "running": 0}]
+        old = app.list_stacks, app.compose_cmd
+        app.list_stacks, app.compose_cmd = (lambda: stacks), (lambda: ["docker", "compose"])
+        try:
+            names = {step[step.index("-p") + 1] for step in app.docker_update_steps()}
+        finally:
+            app.list_stacks, app.compose_cmd = old
+        self.assertEqual(names, {"on"})            # "up" would start an app you stopped or removed
+
+    def test_docker_logs_in_order_with_odd_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "docker")       # an app that writes a line, an error line, then an old-style "é"
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\necho "1 start"\necho "2 error" >&2\nprintf "3 Am\\351lie\\n"\n')
+            os.chmod(fake, 0o755)
+            old = os.environ["PATH"]
+            os.environ["PATH"] = d + os.pathsep + old
+            try:
+                text = app.app_logs("docker", "jellyfin", 10)["text"]
+            finally:
+                os.environ["PATH"] = old
+        self.assertEqual(text.splitlines(), ["1 start", "2 error", "3 Am\ufffdlie"])
+
 
 class DiscordBot(unittest.TestCase):
     def test_frames(self):
