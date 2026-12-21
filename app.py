@@ -4150,7 +4150,7 @@ PAGE = r"""<!DOCTYPE html>
        background:rgba(255,255,255,.15);color:#fff;font-size:14px;outline:none}
   .search::placeholder{color:#ccc}
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:24px 12px}
-  .app{text-align:center;font-size:12px;cursor:pointer;border-radius:14px;padding:6px 2px}
+  .app{text-align:center;font-size:12px;cursor:pointer;border-radius:14px;padding:6px 2px;min-width:0}  /* a long name gets … instead of widening its column */
   .app:hover{background:rgba(255,255,255,.08)}
   .icon{width:64px;height:64px;border-radius:var(--icon-radius);margin:0 auto 6px;display:flex;
        align-items:center;justify-content:center;font-size:28px;font-weight:700;position:relative;
@@ -4172,7 +4172,7 @@ PAGE = r"""<!DOCTYPE html>
   .row .s{width:90px;text-align:right;color:#888}
   .empty{padding:24px;text-align:center;color:#888}
   .apphead{display:flex;align-items:center;gap:18px;margin:0 0 20px}
-  .apphead h2{margin:0;font-size:24px}.apphead p{margin:4px 0 0;color:#ccd;font-size:14px}
+  .apphead h2{margin:0;font-size:24px}.apphead p{margin:4px 0 0;color:#ccd;font-size:14px;overflow-wrap:anywhere}  /* image names with @sha256:… */
   .apphead .acts{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
   .status{display:inline-block;font-size:12px;padding:2px 10px;border-radius:999px;margin-left:8px;vertical-align:middle}
   .subtabs{margin:0 0 14px}.subtabs .pill{margin:0 8px 0 0}
@@ -4277,10 +4277,11 @@ PAGE = r"""<!DOCTYPE html>
   .agroup{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:#c8cbe0;margin:18px 0 10px;font-weight:600}
   .agroup:first-child{margin-top:0}
   .agrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
-  .acard{background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px 16px;display:flex;flex-direction:column;gap:8px}
+  .acard{background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px 16px;display:flex;flex-direction:column;gap:8px;
+         overflow-wrap:anywhere}  /* long commands and image names wrap instead of making the card wider than a phone */
   .acard.danger{border:2px solid #eb3b5a}
   .at{font-weight:600;font-size:15px}.ad{font-size:13px;color:#555;flex:1}
-  .acmd{font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#1b1d28;color:#9fd3a6;border-radius:8px;padding:7px 10px;overflow-x:auto;white-space:nowrap}
+  .acmd{font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#1b1d28;color:#9fd3a6;border-radius:8px;padding:7px 10px}
   .arow{display:flex;gap:8px;align-items:center;justify-content:space-between}
   .arow .find{max-width:180px}
   .console{max-width:900px!important;height:75vh!important}
