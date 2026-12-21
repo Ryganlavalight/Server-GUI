@@ -1937,16 +1937,17 @@ def get_icon(name):
                 return f.read()
         if os.path.exists(miss) and time.time() - os.path.getmtime(miss) < 7 * 86400:
             continue
-        data = None
+        data, answered = None, False
         for src in ICON_SOURCES:
             try:
                 with urllib.request.urlopen(src.format(cand), timeout=8) as r:
                     data = r.read(500_000)
                     if b"<svg" in data[:2000]:
                         break
-                    data = None
+                    data, answered = None, True
             except urllib.error.HTTPError as e:
                 if e.code == 404:
+                    answered = True
                     break           # not in the collection; no need to ask the mirror
             except Exception:
                 continue
@@ -1954,7 +1955,8 @@ def get_icon(name):
             with open(path, "wb") as f:
                 f.write(data)
             return data
-        open(miss, "w").close()
+        if answered:                # offline is no reason to give up on a logo for a week
+            open(miss, "w").close()
     return None
 
 
@@ -3126,7 +3128,8 @@ def new_container(v):
     if vols:
         y += ["    volumes:"] + [f"      - {q(p)}" for p in vols]
     if envs:
-        y += ["    environment:"] + [f"      {e.split('=', 1)[0]}: {q(e.split('=', 1)[1])}" for e in envs]
+        # compose reads $word as one of its own variables: $$ keeps a $ you typed
+        y += ["    environment:"] + [f"      {e.split('=', 1)[0]}: {q(e.split('=', 1)[1].replace('$', '$$'))}" for e in envs]
     y.append(f"    restart: {restart}")
     return "\n".join(y) + "\n"
 
@@ -4434,7 +4437,6 @@ PAGE = r"""<!DOCTYPE html>
        gap:5px;padding:9px;align-content:start;font-size:0}
   .icon.folder .icon{width:100%;height:auto;aspect-ratio:1;margin:0;border-radius:calc(var(--icon-radius) / 3);font-size:9px;box-shadow:none}
   .icon.folder .icon .dot,.icon.folder .icon .fav{display:none}
-  .icon.folder.add{display:flex;align-items:center;justify-content:center;font-size:30px;color:#fff}
   .tile{touch-action:manipulation;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;position:relative}
   .tile img{pointer-events:none;-webkit-user-drag:none}
   .editing .tile{touch-action:none;animation:jiggle .3s infinite alternate ease-in-out}
@@ -4745,13 +4747,8 @@ function drawGrid(){
   const g = $('#grid');
   g.classList.toggle('editing', EDIT && !flat);
   g.innerHTML = keys.length ? keys.map(k => tileHTML(k, byKey)).join('') : '<div class="empty" style="color:#ccc">No apps here</div>';
-  if(EDIT && !flat) g.insertAdjacentHTML('beforeend', `<div class="app tile newfolder" id="newFolder"><div class="icon folder add">＋</div><span>New folder</span></div>`);
   g.querySelectorAll('.tile[data-k]').forEach(el => wireTile(el, flat ? null : g));
   paintBadges();
-  const nf = $('#newFolder'); if(nf) nf.onclick = () => {
-    const name = prompt('Folder name:', 'Folder'); if(!name) return;
-    const id = 'f' + Date.now().toString(36); HOME.folders[id] = {name, items:[]}; HOME.order.push('folder:'+id);
-    toast('Folder made. Drag apps onto it.'); saveHome(); drawGrid(); };
 }
 $('#search').oninput = drawGrid;
 function drawDockerPanel(){

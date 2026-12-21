@@ -7,6 +7,8 @@ import re
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 
 import app
 
@@ -192,6 +194,29 @@ class ReviewFixes(unittest.TestCase):
             app.rename_path(os.path.join(d, "links", "movies"), "films")
             self.assertTrue(os.path.isdir(os.path.join(d, "movies")))            # the real folder stays where it was
             self.assertTrue(os.path.islink(os.path.join(d, "links", "films")))   # only the link got the new name
+
+    def test_new_container_keeps_a_dollar_sign(self):
+        y = app.new_container({"name": "web", "image": "nginx:latest", "env": "PASSWORD=pa$sword"})
+        self.assertIn('PASSWORD: "pa$$sword"', y)        # a lone $sword would be read as a variable: password "pa"
+
+    def test_logo_tried_again_after_being_offline(self):
+        def offline(url, timeout):
+            raise urllib.error.URLError("no internet")
+
+        def not_found(url, timeout):
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+        old = app.ICON_DIR, urllib.request.urlopen
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                app.ICON_DIR = d
+                urllib.request.urlopen = offline
+                self.assertIsNone(app.get_icon("jellyfin"))
+                self.assertEqual(os.listdir(d), [])                          # no "no logo" note: it tries again later
+                urllib.request.urlopen = not_found
+                self.assertIsNone(app.get_icon("jellyfin"))
+                self.assertEqual(os.listdir(d), ["jellyfin.svg.missing"])    # a real "not found" is noted for a week
+        finally:
+            app.ICON_DIR, urllib.request.urlopen = old
 
 
 class DiscordBot(unittest.TestCase):
