@@ -447,7 +447,7 @@ class DiscordBot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             fake = os.path.join(d, "nvidia-smi")             # the graphics card isn't in /sys, only nvidia-smi knows
             with open(fake, "w") as f:
-                f.write("#!/bin/sh\necho 45\n")
+                f.write("#!/bin/sh\necho 38.34\n")
             os.chmod(fake, 0o755)
             old = os.environ["PATH"], app.temperatures
             os.environ["PATH"], app.temperatures = d + os.pathsep + old[0], lambda: [dict(t, high=None) for t in temps]
@@ -455,7 +455,7 @@ class DiscordBot(unittest.TestCase):
                 text = app.discord_status()
             finally:
                 os.environ["PATH"], app.temperatures = old
-        self.assertIn("🌡️ Hottest part: CPU 66°C · others: drive Samsung SSD 990 PRO 2TB 58°C, graphics card 45°C", text)
+        self.assertIn("🌡️ Hottest part: CPU 66°C · others: drive Samsung SSD 990 PRO 2TB 58°C, graphics card 38°C", text)
 
     def test_ai_request(self):
         seen = {}

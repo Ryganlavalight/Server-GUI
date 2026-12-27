@@ -427,7 +427,8 @@ def gpu_temps():
     shortcut: only the Discord reports and the AI see these, because nvidia-smi is too slow for the live dashboard's
     every-2-seconds refresh; read them in temperatures() with a cache if the dashboard should show them too."""
     code, out, _ = run_full(["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"], timeout=10)
-    return [{"part": "graphics card", "c": float(x)} for x in out.split() if code == 0 and x.isdigit()]
+    return [{"part": "graphics card", "c": float(x)} for x in out.split()       # newer drivers say 38.34, not 38
+            if code == 0 and re.fullmatch(r"\d+(\.\d+)?", x)]
 
 
 def disk_models():
