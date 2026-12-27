@@ -4860,6 +4860,7 @@ PAGE = r"""<!DOCTYPE html>
   table.temps td{padding:7px 0;border:0;width:auto;word-break:normal;color:#222}
   table.temps td:first-child{width:auto}
   table.temps td:not(:last-child){padding-right:10px}
+  table.temps td:nth-child(2){white-space:nowrap}
   table.temps th{text-align:left;font-size:12px;color:#666;padding:12px 0 2px;border-bottom:1px solid #eee}
   table.temps tr.off td,table.temps tr.off b{color:#767676;font-weight:400}
   table.temps .pa{text-align:right;white-space:nowrap}
