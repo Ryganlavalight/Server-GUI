@@ -26,8 +26,8 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **Tools:** everyday server commands: health check, failed services, kernel warnings, disk health,
   biggest folders, cleanup, IP addresses, open ports, ping, firewall, who's logged in, restart/shut down.
   Every button shows the real Linux command it runs, so you learn them as you go.
-- **Monitor:** a Task Manager: CPU (per core), memory, network, disks, storage, temperatures
-  with live graphs; a Processes tab where you can end tasks (hold Shift to force kill)
+- **Monitor:** a Task Manager: CPU (per core), memory, network, disks, storage with live graphs,
+  every temperature sensor and every fan (**✎ Name** a fan, or mute its alert); a Processes tab where you can end tasks (hold Shift to force kill)
 - **💻 Terminal:** a real shell in the browser (like SSH), with extra keys on the phone (Esc, Tab, Ctrl, arrows).
   Off until you turn it on in Settings with your password; logs in as your normal account
 - **🛍️ App Store:** 25 popular self-hosted apps (Jellyfin, Plex, Pi-hole, Nextcloud, Immich, Syncthing,
@@ -104,8 +104,20 @@ For an NVIDIA graphics card with 16 GB of memory. On the server:
 | `sudo python3 app.py` | Run it by hand (Ctrl+C to stop) |
 
 Deleted files go to `/root/.server-gui-trash/` and every edited file keeps its old version in
-`/root/.server-gui-backups/`, so mistakes can be undone. For more temperature sensors on a
-physical machine: `sudo apt install lm-sensors && sudo sensors-detect`.
+`/root/.server-gui-backups/`, so mistakes can be undone.
+
+Case fans don't show up? On most ASUS boards this turns the motherboard's sensors on, now and at every start:
+`sudo modprobe nct6775` and `echo nct6775 | sudo tee /etc/modules-load.d/nct6775.conf`.
+
+## Heat and fan alerts
+
+With the Discord bot on, it looks once a minute and posts when:
+
+- a fan it has seen spinning stops (a graphics card's fan only while the card is hot);
+- a part stays within 15°C of its limit, or climbs 15°C or more within 10 minutes and gets close to that.
+
+The alert says what's hot, how fast the fans spin, what's working the server hardest and what to do. The local AI adds
+its own advice if it's running. **Restart** and **Shut down** only happen when you tap them, and Shut down asks again first.
 
 ## Safety
 
