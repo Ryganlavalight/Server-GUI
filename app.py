@@ -4858,7 +4858,7 @@ PAGE = r"""<!DOCTYPE html>
   .meter.lt{background:#eef1f7;margin:6px 0 4px}
   .mount{margin:10px 0}.mrow{display:flex;justify-content:space-between;font-size:14px}.mrow span{color:#666;font-size:13px}
   table.temps td{padding:7px 0;border:0;width:auto;word-break:normal;color:#222}
-  table.temps td:first-child{width:auto}
+  table.temps td:first-child{width:auto;overflow-wrap:anywhere}
   table.temps td:not(:last-child){padding-right:10px}
   table.temps td:nth-child(2){white-space:nowrap}
   table.temps th{text-align:left;font-size:12px;color:#666;padding:12px 0 2px;border-bottom:1px solid #eee}
