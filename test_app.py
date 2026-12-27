@@ -439,6 +439,24 @@ class DiscordBot(unittest.TestCase):
             app.AI_CHAT.update(at=0, messages=[])
 
 
+    def test_report_names_the_hottest_part(self):
+        self.assertEqual([app.temp_part(c) for c in ("k10temp", "nvme", "iwlwifi_1", "acpitz", "odd_chip")],
+                         ["CPU", "drive", "Wi-Fi card", "motherboard", "odd_chip"])
+        temps = [{"part": "drive Samsung SSD 990 PRO 2TB", "c": 48.0}, {"part": "CPU", "c": 66.2},
+                 {"part": "drive Samsung SSD 990 PRO 2TB", "c": 58.0}]
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "nvidia-smi")             # the graphics card isn't in /sys, only nvidia-smi knows
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\necho 45\n")
+            os.chmod(fake, 0o755)
+            old = os.environ["PATH"], app.temperatures
+            os.environ["PATH"], app.temperatures = d + os.pathsep + old[0], lambda: [dict(t, high=None) for t in temps]
+            try:
+                text = app.discord_status()
+            finally:
+                os.environ["PATH"], app.temperatures = old
+        self.assertIn("🌡️ Hottest part: CPU 66°C · others: drive Samsung SSD 990 PRO 2TB 58°C, graphics card 45°C", text)
+
     def test_ai_request(self):
         seen = {}
 

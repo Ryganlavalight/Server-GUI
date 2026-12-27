@@ -379,10 +379,23 @@ def cpu_times():
     return out
 
 
+TEMP_PARTS = ((r"k10temp|coretemp|zenpower|cpu|soc", "CPU"), (r"nvme|drivetemp", "drive"),
+              (r"amdgpu|radeon|nouveau|i915", "graphics card"), (r"iwlwifi|wifi", "Wi-Fi card"),
+              (r"acpitz|nct6|it87|asus", "motherboard"))
+
+
+def temp_part(name):
+    """The part a sensor's chip or zone name stands for, in words ("CPU", "drive"…), else the name itself."""
+    return next((part for rx, part in TEMP_PARTS if re.search(rx, name.lower())), name)
+
+
 def temperatures():
     temps, seen = [], set()
     for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         chip = read(hw + "/name").strip() or os.path.basename(hw)
+        part = temp_part(chip)
+        if part == "drive":                                   # which one: a server often has several
+            part = f"drive {read(hw + '/device/model').strip()}".strip()
         for f in sorted(glob.glob(hw + "/temp*_input")):
             try:
                 c = int(read(f).strip()) / 1000
@@ -394,7 +407,7 @@ def temperatures():
             if key in seen or c <= 0:
                 continue
             seen.add(key)
-            temps.append({"chip": chip, "label": label, "c": round(c, 1),
+            temps.append({"chip": chip, "label": label, "c": round(c, 1), "part": part,
                           "high": round(int(high) / 1000) if high.isdigit() and int(high) > 0 else None})
     if not temps:   # fall back to thermal zones (e.g. Raspberry Pi)
         for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
@@ -403,8 +416,17 @@ def temperatures():
             except ValueError:
                 continue
             if c > 0:
-                temps.append({"chip": "thermal", "label": read(z + "/type").strip(), "c": round(c, 1), "high": None})
+                label = read(z + "/type").strip()
+                temps.append({"chip": "thermal", "label": label, "c": round(c, 1), "high": None, "part": temp_part(label)})
     return temps
+
+
+def gpu_temps():
+    """NVIDIA graphics cards' temperatures: their driver doesn't put them where temperatures() reads.
+    shortcut: only the Discord reports and the AI see these, because nvidia-smi is too slow for the live dashboard's
+    every-2-seconds refresh; read them in temperatures() with a cache if the dashboard should show them too."""
+    code, out, _ = run_full(["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"], timeout=10)
+    return [{"part": "graphics card", "c": float(x)} for x in out.split() if code == 0 and x.isdigit()]
 
 
 def disk_models():
@@ -697,7 +719,7 @@ def notifications():
     if hot:
         t = max(hot, key=lambda x: x["c"])
         items.append({"level": "bad", "icon": "🌡️", "title": f"Running hot: {t['c']:.0f}°C",
-                      "detail": f"{t['chip']} {t['label']}", "link": "#/monitor", "key": "hot"})
+                      "detail": t["part"], "link": "#/monitor", "key": "hot"})
     if s["mem_total"] and s["mem_used"] / s["mem_total"] > 0.92:
         items.append({"level": "warn", "icon": "🧠", "title": "Memory almost full",
                       "detail": f"{human_bytes(s['mem_used'])} of {human_bytes(s['mem_total'])} used", "link": "#/monitor",
@@ -1007,8 +1029,12 @@ def discord_status(title="📊 How the server is doing"):
              f"⏱️ Up {up // 86400}d {up % 86400 // 3600}h · 🖥️ CPU {s['cpu']:.0f}% · "
              f"🧠 Memory {s['mem_used'] * 100 // max(s['mem_total'], 1)}%",
              "💾 " + " · ".join(f"{m['mount']} {m['used'] * 100 // m['total']}% full" for m in s["mounts"] if m["total"])]
-    if s["temps"]:
-        lines.append(f"🌡️ Hottest part: {max(t['c'] for t in s['temps']):.0f}°C")
+    hot = {}
+    for t in sorted(s["temps"] + gpu_temps(), key=lambda t: -t["c"]):
+        hot.setdefault(t["part"], t["c"])                     # each part's hottest sensor, hottest part first
+    named = [f"{md(part)} {c:.0f}°C" for part, c in hot.items()]
+    if named:
+        lines.append(f"🌡️ Hottest part: {named[0]}" + (f" · others: {', '.join(named[1:])}" if named[1:] else ""))
     if dock:
         off = [md(a["name"]) for a in dock if a["status"] != "active"]
         lines.append(f"🐳 {len(dock) - len(off)} of {len(dock)} Docker apps running"
