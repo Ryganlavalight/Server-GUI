@@ -404,7 +404,8 @@ def temperatures():
             label = read(f.replace("_input", "_label")).strip() or chip
             high = read(f.replace("_input", "_crit")).strip() or read(f.replace("_input", "_max")).strip()
             key = (chip, label, round(c))
-            if key in seen or c <= 0:
+            # the motherboard chip's unused AUXTIN inputs, and anything 120°C or more, are junk readings
+            if key in seen or not 0 < c < 120 or label.startswith("AUXTIN"):
                 continue
             seen.add(key)
             temps.append({"chip": chip, "label": label, "c": round(c, 1), "part": part,
