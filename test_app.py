@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import tempfile
 import time
 import unittest
@@ -447,7 +448,7 @@ class DiscordBot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             fake = os.path.join(d, "nvidia-smi")             # the graphics card isn't in /sys, only nvidia-smi knows
             with open(fake, "w") as f:
-                f.write("#!/bin/sh\necho 38.34\n")
+                f.write("#!/bin/sh\necho 38.34, 0, 5, NVIDIA GeForce RTX 4080 SUPER\n")
             os.chmod(fake, 0o755)
             old = os.environ["PATH"], app.temperatures
             os.environ["PATH"], app.temperatures = d + os.pathsep + old[0], lambda: [dict(t, high=None) for t in temps]
@@ -455,6 +456,7 @@ class DiscordBot(unittest.TestCase):
                 text = app.discord_status()
             finally:
                 os.environ["PATH"], app.temperatures = old
+                app.GPU.update(tried=0, read=0, cards=[])
         self.assertIn("🌡️ Hottest part: CPU 66°C · others: drive Samsung SSD 990 PRO 2TB 58°C, graphics card 38°C", text)
 
     def test_ai_request(self):
@@ -521,6 +523,248 @@ class DiscordBot(unittest.TestCase):
         self.assertIn("chat page", seen["messages"][0]["content"])
         self.assertNotIn("Discord cuts", seen["messages"][0]["content"])      # long answers are fine here
         self.assertIn("jellyfin: disk full", seen["messages"][1]["content"])  # an app it names comes with its log
+
+
+# Betron's server when idle: chip, linked device, {file: value}
+IDLE = [("k10temp", "0000:00:18.3", {"temp1": (36, "Tctl"), "temp3": (28, "Tccd1"), "temp4": (30, "Tccd2")}),
+        ("nvme", "nvme0", {"temp1": (36, "Composite", 84.85), "temp2": (36, "Sensor 1", 65261.85), "temp3": (40, "Sensor 2", 65261.85)}),
+        ("nvme", "nvme1", {"temp1": (42, "Composite", 84.85), "temp2": (42, "Sensor 1"), "temp3": (54, "Sensor 2")}),
+        ("iwlwifi_1", "phy0", {"temp1": (35, "")}),
+        ("nct6798", "nct6775.656", {
+            "temp1": (29, "SYSTIN", 80), "temp2": (31, "CPUTIN", 80), "temp3": (88, "AUXTIN0"), "temp4": (29, "AUXTIN1"),
+            "temp5": (29, "AUXTIN2"), "temp6": (93, "AUXTIN3"), "temp7": (29, "AUXTIN4"),
+            "temp8": (30, "PECI Agent 0 Calibration"), "temp9": (0, "PCH_CHIP_CPU_MAX_TEMP"), "temp10": (0, "PCH_CHIP_TEMP"),
+            "temp13": (36, "TSI0_TEMP"), "fan1": 490, "fan2": 0, "fan3": 0, "fan4": 512, "fan5": 2288})]
+
+
+class Heat(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.old = app.HWMON, app.CONFIG, app.CONFIG_PATH
+        app.HWMON, app.CONFIG, app.CONFIG_PATH = d + "/hw/hwmon*", {}, d + "/config.json"
+        for i, (chip, dev, inputs) in enumerate(IDLE):
+            os.makedirs(f"{d}/dev{i}/{dev}")
+            os.makedirs(f"{d}/hw/hwmon{i}")
+            os.symlink(f"{d}/dev{i}/{dev}", f"{d}/hw/hwmon{i}/device")
+            self.put(f"hw/hwmon{i}/name", chip)
+            self.put(f"dev{i}/{dev}/model", "Samsung SSD 990 PRO 2TB" if chip == "nvme" else "")
+            for name, v in inputs.items():
+                if name.startswith("fan"):
+                    self.put(f"hw/hwmon{i}/{name}_input", v)
+                    continue
+                self.put(f"hw/hwmon{i}/{name}_input", v[0] * 1000)
+                self.put(f"hw/hwmon{i}/{name}_label", v[1])
+                if len(v) > 2:
+                    self.put(f"hw/hwmon{i}/{name}_max", round(v[2] * 1000))
+        app.GPU.update(tried=time.time() + 999, read=time.time() + 999, cards=[])
+        self.card(38.34)
+        self.st = {"temps": {}, "fans": {}, "spun": {}, "open": {}, "why": {}, "slow": []}
+        self.now = 1000
+
+    def tearDown(self):
+        app.HWMON, app.CONFIG, app.CONFIG_PATH = self.old
+        app.GPU.update(tried=0, read=0, cards=[])
+        self.tmp.cleanup()
+
+    def put(self, path, value):
+        with open(os.path.join(self.tmp.name, path), "w") as f:
+            f.write(f"{value}\n")
+
+    def card(self, c, fan=0.0):
+        app.GPU["cards"] = [{"part": "graphics card", "c": c, "fan": fan, "use": 5.0, "name": "RTX 4080 SUPER", "high": 90}]
+
+    def cpu(self, c):
+        for n, less in ((1, 0), (3, 8), (4, 6)):
+            self.put(f"hw/hwmon0/temp{n}_input", (c - less) * 1000)
+
+    def look(self):
+        """What the bot's loop sees a minute later: the alerts' keys."""
+        self.now += 60
+        self.out = app.heat_watch(app.temperatures() + app.gpu_temps(), app.fan_speeds(), self.st, self.now)
+        return set(self.out)
+
+    def test_every_sensor_and_fan(self):
+        s = app.system_info()
+        off = {t["label"]: t["off"] for t in s["temps_off"]}
+        self.assertEqual(off["AUXTIN3"], "nothing connected")
+        self.assertEqual(off["PCH_CHIP_TEMP"], "not reporting")
+        self.assertEqual(len(off), 7)
+        parts = {t["part"]: t for t in s["temps"]}
+        self.assertEqual(set(parts), {"CPU", "drive Samsung SSD 990 PRO 2TB (nvme0)", "drive Samsung SSD 990 PRO 2TB (nvme1)",
+                                      "Wi-Fi card", "motherboard", "graphics card"})
+        self.assertEqual(max(t["c"] for t in s["temps"]), 54)           # never the junk 88 and 93
+        self.assertEqual({t["high"] for t in s["temps"] if t["chip"] == "nvme"}, {85, None})     # not 65262
+        self.assertEqual([f["speed"] for f in s["fans"]], [490, 0, 0, 512, 2288, 0.0])
+
+    def test_name_and_mute_a_fan(self):
+        app.set_fan({"key": "nct6798:fan5", "name": " CPU_FAN\n"})
+        app.set_fan({"key": "nct6798:fan5", "mute": True})
+        with open(app.CONFIG_PATH) as f:
+            self.assertEqual(json.load(f)["fans"], {"nct6798:fan5": {"name": "CPU_FAN", "mute": True}})
+        fan = app.fan_speeds()[4]
+        self.assertEqual((fan["name"], fan["label"], fan["mute"]), ("CPU_FAN", "fan5", True))
+        with self.assertRaises(app.ApiError):
+            app.set_fan({"key": "made:up", "name": "x"})
+
+    def test_idle_and_junk_sensors_are_quiet(self):
+        for junk in (88, 40, 119, 125, 0, 93):                           # AUXTIN jumping around means nothing
+            self.put("hw/hwmon4/temp6_input", junk * 1000)
+            self.assertEqual(self.look(), set())
+
+    def test_fan_stopped(self):
+        self.look()
+        self.put("hw/hwmon4/fan5_input", 0)
+        self.assertEqual(self.look(), {"fan:nct6798:fan5"})              # fan2 and fan3 were never spinning
+        self.assertEqual(self.out["fan:nct6798:fan5"][0], "🌀 fan5 stopped")
+        app.set_fan({"key": "nct6798:fan5", "mute": True})
+        self.assertEqual(self.look(), set())
+        app.set_fan({"key": "nct6798:fan5", "mute": False})
+        self.put("hw/hwmon4/fan5_input", 2200)
+        self.assertEqual(self.look(), set())                             # spinning again: cleared
+
+    def test_graphics_card_fan_may_stop_when_cool(self):
+        self.card(50, 40.0)
+        self.look()
+        self.card(45, 0.0)
+        self.assertEqual(self.look(), set())
+        self.card(76, 0.0)
+        self.assertIn("fan:graphics card", self.look())
+
+    def test_warning_level(self):
+        for c in (60, 64, 66, 69, 72):                                   # slowly warmer, up to 90 - 15 = 75
+            self.cpu(c)
+            for _ in range(11):                                          # over 10 minutes each, so never a fast climb
+                self.assertEqual(self.look(), set(), c)
+        self.cpu(76)
+        self.assertEqual(self.look(), set())                             # one hot minute is no news
+        self.assertEqual(self.look(), {"heat:CPU"})                      # and one warning for the part, not per sensor
+        self.cpu(72)
+        self.assertEqual(self.look(), {"heat:CPU"})                      # a bit cooler: no back and forth
+        self.cpu(69)
+        self.assertEqual(self.look(), set())
+
+    def test_fast_climb(self):
+        for c in (36, 62, 60, 55, 45, 36):                               # a short burst of work
+            self.cpu(c)
+            self.assertEqual(self.look(), set(), c)
+        for c, want in ((66, set()), (70, {"heat:CPU"}), (70, {"heat:CPU"}), (40, set()), (41, set())):
+            self.cpu(c)
+            self.assertEqual(self.look(), want, c)
+        self.assertEqual(self.st["why"], {})
+
+    def test_glitch(self):
+        self.look()
+        self.put("hw/hwmon0/temp1_input", 80_000)                        # Tctl alone; the two CCDs stay cool
+        self.look()
+        self.assertEqual(self.look(), {"heat:CPU"})
+        self.assertIn("Tctl jumped", self.st["why"]["CPU"]["glitch"])
+        self.put("hw/hwmon0/temp1_input", 200_000)
+        self.look()
+        self.assertIn("can't really be 200", self.st["why"]["CPU"]["glitch"])
+
+    def test_real_load_is_no_glitch_and_nears_the_limit(self):
+        for c in (36, 78, 84):
+            self.cpu(c)
+            self.look()
+        self.assertEqual(self.st["why"]["CPU"], {"glitch": "", "near": False, "c": 84})
+        self.cpu(87)
+        self.look()
+        self.assertTrue(self.st["why"]["CPU"]["near"])
+
+    def test_advice(self):
+        busy = {"cpu": [("jellyfin-ffmpeg", 12.0, ("docker", "jellyfin"))], "disk": [], "docker": [], "gpu": []}
+        idle = {"cpu": [("bash", 0.1, None)], "disk": [], "docker": [], "gpu": []}
+        jelly = {"kind": "docker", "name": "jellyfin"}
+        text, app_, off = app.heat_advice("CPU", {}, [], busy, None, [jelly])
+        self.assertIn("jellyfin) is working the CPU hard: 12.0 of", text)
+        self.assertEqual((app_, off), (jelly, False))
+        self.assertIn("Check the fan", app.heat_advice("CPU", {}, ["CPU_FAN has stopped"], idle, None, [])[0])
+        self.assertIn("glitch", app.heat_advice("CPU", {"glitch": "Tctl jumped"}, [], idle, None, [])[0])
+        self.assertIn("closer look", app.heat_advice("CPU", {}, [], idle, None, [])[0])
+        self.assertTrue(app.heat_advice("CPU", {"near": True}, [], idle, None, [])[2])
+        self.assertIn("92% busy", app.heat_advice("graphics card", {}, [], dict(idle, gpu=[("ollama", None)]), 92.0, [])[0])
+
+    def test_graphics_card_limit(self):
+        self.assertEqual(app.gpu_limit("    GPU Current Temp                  : 38 C\n    GPU T.Limit Temp                  : 52 C\n"
+                                       "    GPU Slowdown T.Limit Temp         : -2 C\n"), 90)
+        self.assertEqual(app.gpu_limit("    GPU Current Temp                  : 38 C\n    GPU T.Limit Temp                  : N/A\n"
+                                       "    GPU Slowdown Temp                 : 95 C\n"), 95)
+        self.assertIsNone(app.gpu_limit("    GPU Slowdown Temp                 : N/A\n"))
+
+    def test_busiest_names_a_busy_program(self):
+        p = subprocess.Popen(["sh", "-c", "while :; do :; done"])
+        try:
+            time.sleep(0.2)
+            name, cores, _ = app.busiest()["cpu"][0]
+        finally:
+            p.kill()
+            p.wait()
+        self.assertIn(name, ("sh", "dash", "bash"))
+        self.assertGreater(cores, 0.4)
+
+    def test_shut_down_asks_first(self):
+        sent, ran = [], []
+        orig = app.discord_api, app.run_full
+        app.discord_api = lambda method, path, body=None, token=None: sent.append(body) or {}
+        app.run_full = lambda cmd, **k: ran.append(cmd) or (0, "", "")
+        app.DISCORD["owner"] = "111"
+        tap = lambda cid: app.discord_interaction({"id": "1", "token": "t", "application_id": "9", "type": 3,
+                                                   "member": {"user": {"id": "111"}}, "data": {"custom_id": cid},
+                                                   "message": {"content": "x"}})
+        try:
+            tap("poweroff")
+            self.assertEqual(ran, [])
+            yes = sent[-1]["data"]["components"][0]["components"][0]["custom_id"]
+            tap(yes)
+            self.assertEqual(ran, [["systemctl", "poweroff"]])
+            tap(yes)                                                    # the old button, after the server is back on
+            self.assertEqual(len(ran), 1)
+        finally:
+            app.discord_api, app.run_full = orig
+            app.DISCORD["owner"] = ""
+
+    def test_the_bot_posts_it(self):
+        """The real loop, three minutes long: a stopped fan and a hot CPU, then both fine again."""
+        posts, asked = [], []
+        names = ("discord_api", "gpu_read", "list_apps", "ai_ask", "ai_model", "busiest", "wazuh_report", "REPORTS")
+        orig, sleep = {n: getattr(app, n) for n in names}, time.sleep
+        app.discord_api = lambda method, path, body=None, token=None: posts.append(body) or {"id": "5"}
+        app.gpu_read, app.REPORTS, app.ai_model = lambda: None, {}, lambda models=None: ""
+        app.list_apps = lambda: [{"kind": "docker", "name": "jellyfin", "status": "active", "image": ""}]
+        app.busiest = lambda: {"cpu": [("ffmpeg", 12.0, ("docker", "jellyfin"))], "disk": [], "docker": [], "gpu": []}
+        app.ai_ask = lambda messages: asked.append(messages) or ("Restart Jellyfin.", "test-model")
+        steps, ticks = [lambda: self.cpu(78), lambda: (self.cpu(87), self.put("hw/hwmon4/fan5_input", 0)),
+                        lambda: (self.cpu(36), self.put("hw/hwmon4/fan5_input", 2200))], []
+
+        def fake_sleep(seconds):
+            ticks.append(1)
+            if len(ticks) % 60 == 0:
+                sleep(0.1)                                              # let the AI's thread post
+                if steps:
+                    steps.pop(0)()
+                elif len(ticks) >= 240:
+                    app.DISCORD["gen"] = -1
+        gen = app.DISCORD["gen"]
+        app.DISCORD.update(gen=7, ready=7)
+        app.time.sleep = fake_sleep
+        try:
+            app.discord_watch(7, "1")
+        finally:
+            app.time.sleep = sleep
+            app.DISCORD.update(gen=gen, ready=-1)
+            for n, v in orig.items():
+                setattr(app, n, v)
+        text = "\n".join(p.get("content", "") for p in posts)
+        hot = next(p for p in posts if "Running hot: 87°C" in p.get("content", ""))
+        ids = [c["custom_id"] for c in hot["components"][0]["components"]]
+        self.assertEqual(ids, ["restart:docker:jellyfin", "no", "poweroff"])
+        self.assertIn("12.0 cores", hot["content"])
+        self.assertIn("🌀 fan5 stopped", text)
+        self.assertIn("🤖 **About: 🌡️ Running hot", text)
+        self.assertIn("ffmpeg", asked[0][0]["content"])
+        self.assertIn("✅ Cleared: 🌀 fan5 stopped", text)
+        self.assertIn("✅ Cleared: 🌡️ Running hot", text)
 
 
 if __name__ == "__main__":

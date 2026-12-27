@@ -50,7 +50,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.8"
+VERSION = "0.9.9"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -379,6 +379,7 @@ def cpu_times():
     return out
 
 
+HWMON = "/sys/class/hwmon/hwmon*"          # where Linux keeps the temperature and fan sensors
 TEMP_PARTS = ((r"k10temp|coretemp|zenpower|cpu|soc", "CPU"), (r"nvme|drivetemp", "drive"),
               (r"amdgpu|radeon|nouveau|i915", "graphics card"), (r"iwlwifi|wifi", "Wi-Fi card"),
               (r"acpitz|nct6|it87|asus", "motherboard"))
@@ -389,46 +390,132 @@ def temp_part(name):
     return next((part for rx, part in TEMP_PARTS if re.search(rx, name.lower())), name)
 
 
+def hw_inputs(hw, kind):
+    """A sensor chip's readings of one kind ("temp" or "fan"), in number order: (its name like fan1, value, label)."""
+    for f in sorted(glob.glob(f"{hw}/{kind}*_input"), key=lambda f: int(re.search(r"(\d+)_input$", f).group(1))):
+        try:
+            yield os.path.basename(f)[:-6], int(read(f).strip()), read(f[:-5] + "label").strip()
+        except ValueError:                   # a sleeping device gives no number
+            continue
+
+
 def temperatures():
-    temps, seen = [], set()
-    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+    """Every temperature sensor. `off` says why a reading is no real temperature (then it's only shown, never used)."""
+    temps, models = [], {}
+    for hw in sorted(glob.glob(HWMON), key=lambda h: int(h.rsplit("hwmon", 1)[1])):
         chip = read(hw + "/name").strip() or os.path.basename(hw)
-        part = temp_part(chip)
-        if part == "drive":                                   # which one: a server often has several
-            part = f"drive {read(hw + '/device/model').strip()}".strip()
-        for f in sorted(glob.glob(hw + "/temp*_input")):
-            try:
-                c = int(read(f).strip()) / 1000
-            except ValueError:
-                continue
-            label = read(f.replace("_input", "_label")).strip() or chip
-            high = read(f.replace("_input", "_crit")).strip() or read(f.replace("_input", "_max")).strip()
-            key = (chip, label, round(c))
-            # the motherboard chip's unused AUXTIN inputs, and anything 120°C or more, are junk readings
-            if key in seen or not 0 < c < 120 or label.startswith("AUXTIN"):
-                continue
-            seen.add(key)
-            temps.append({"chip": chip, "label": label, "c": round(c, 1), "part": part,
-                          "high": round(int(high) / 1000) if high.isdigit() and int(high) > 0 else None})
-    if not temps:   # fall back to thermal zones (e.g. Raspberry Pi)
+        chip_part, dev = temp_part(chip), os.path.basename(os.path.realpath(hw + "/device"))
+        if chip_part == "drive":                              # which one: a server often has several
+            chip_part = f"drive {read(hw + '/device/model').strip()}".strip()
+            models.setdefault(chip_part, set()).add(dev)
+        for n, milli, label in hw_inputs(hw, "temp"):
+            c, part, label = milli / 1000, chip_part, label or chip
+            high = read(f"{hw}/{n}_crit").strip() or read(f"{hw}/{n}_max").strip()
+            high = int(high) / 1000 if high.isdigit() else 0
+            if part == "motherboard" and re.search("CPU|TSI|PECI", label):
+                part, high = "CPU", 0        # the board's view of the CPU; its limit is a preset, not the CPU's own
+            temps.append({"id": f"{hw}/{n}", "chip": chip, "dev": dev, "label": label, "c": round(c, 1), "part": part,
+                          "high": round(high) if 40 <= high <= 125 else None,     # some drives claim a 65262°C limit
+                          "off": "nothing connected" if label.startswith("AUXTIN") else
+                          "not reporting" if c <= 0 else "impossible reading" if c >= 120 else ""})
+    for t in temps:                          # two drives of the same model: add nvme0, nvme1
+        if len(models.get(t["part"], ())) > 1:
+            t["part"] += f" ({t['dev']})"
+    if all(t["off"] for t in temps):         # fall back to thermal zones (e.g. Raspberry Pi)
         for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
             try:
                 c = int(read(z + "/temp").strip()) / 1000
             except ValueError:
                 continue
-            if c > 0:
-                label = read(z + "/type").strip()
-                temps.append({"chip": "thermal", "label": label, "c": round(c, 1), "high": None, "part": temp_part(label)})
+            label = read(z + "/type").strip()
+            temps.append({"id": z, "chip": "thermal", "dev": "", "label": label, "c": round(c, 1), "high": None,
+                          "part": temp_part(label), "off": "not reporting" if c <= 0 else ""})
     return temps
 
 
+def temp_limit(t):
+    """How hot a sensor may get: its own limit, else what's usual for the part. None: it's shown but not judged."""
+    if t["high"]:
+        return t["high"]
+    if t.get("chip") == "nvme" and t["label"] != "Composite":
+        return None            # extra sensors inside the drive run hotter; Composite is the one its maker sets limits for
+    return 85 if t["part"].startswith("drive") else 90
+
+
+GPU = {"tried": 0, "read": 0, "cards": []}    # what nvidia-smi said last: it's too slow for every 2-second refresh
+
+
+def gpu_limit(text):
+    """A graphics card's slowdown temperature, from its part of `nvidia-smi -q -d TEMPERATURE`."""
+    def num(label):
+        m = re.search(r"^\s*" + re.escape(label) + r"\s*:\s*(-?\d+(?:\.\d+)?) C", text, re.M)
+        return float(m.group(1)) if m else None
+    limit, now, left = num("GPU Slowdown Temp"), num("GPU Current Temp"), num("GPU T.Limit Temp")
+    if limit is None and None not in (now, left):      # newer drivers only say how many degrees are left
+        limit = now + left
+    return round(limit) if limit and 60 <= limit <= 125 else None
+
+
+def gpu_read():
+    """Ask nvidia-smi about the graphics cards now (takes up to a second or so)."""
+    GPU["tried"] = time.time()
+    code, out, _ = run_full(["nvidia-smi", "--query-gpu=temperature.gpu,fan.speed,utilization.gpu,name",
+                             "--format=csv,noheader,nounits"], timeout=10)
+    rows = [[x.strip() for x in line.split(",", 3)] for line in out.splitlines()] if code == 0 else []
+    limits = re.split(r"(?m)^GPU [0-9A-Fa-f]+:", run_full(["nvidia-smi", "-q", "-d", "TEMPERATURE"], timeout=10)[1])[1:] \
+        if rows else []
+    num = lambda x: float(x) if re.fullmatch(r"\d+(\.\d+)?", x) else None        # newer drivers say 38.34; "[N/A]" is None
+    GPU["cards"] = [{"part": "graphics card" + (f" {n + 1}" if len(rows) > 1 else ""), "c": num(r[0]), "fan": num(r[1]),
+                     "use": num(r[2]), "name": r[3], "high": gpu_limit(limits[n]) if n < len(limits) else None}
+                    for n, r in enumerate(rows) if len(r) == 4]
+    GPU["read"] = time.time()
+
+
+def gpu_cards():
+    """The NVIDIA cards as last read. Never waits: an old reading is refreshed in the background, every 15 seconds."""
+    if time.time() - GPU["tried"] > 15 and shutil.which("nvidia-smi"):
+        GPU["tried"] = time.time()
+        threading.Thread(target=gpu_read, daemon=True).start()
+    return GPU["cards"] if time.time() - GPU["read"] < 90 else []
+
+
 def gpu_temps():
-    """NVIDIA graphics cards' temperatures: their driver doesn't put them where temperatures() reads.
-    shortcut: only the Discord reports and the AI see these, because nvidia-smi is too slow for the live dashboard's
-    every-2-seconds refresh; read them in temperatures() with a cache if the dashboard should show them too."""
-    code, out, _ = run_full(["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"], timeout=10)
-    return [{"part": "graphics card", "c": float(x)} for x in out.split()       # newer drivers say 38.34, not 38
-            if code == 0 and re.fullmatch(r"\d+(\.\d+)?", x)]
+    return [{"id": c["part"], "chip": c["name"], "dev": "", "label": c["name"], "c": c["c"], "part": c["part"],
+             "high": c["high"], "off": ""} for c in gpu_cards() if c["c"] is not None]
+
+
+def fan_speeds():
+    """Every fan: speed in RPM, or in % for an NVIDIA card. The name and mute you saved are kept under its key."""
+    fans, seen, saved = [], set(), CONFIG.get("fans", {})
+    for hw in sorted(glob.glob(HWMON)):
+        chip = read(hw + "/name").strip() or os.path.basename(hw)
+        for n, rpm, label in hw_inputs(hw, "fan"):
+            key = f"{chip}:{n}"
+            while key in seen:               # a second chip of the same kind
+                key += "+"
+            seen.add(key)
+            fans.append({"key": key, "label": label or n, "speed": rpm, "unit": "RPM", "part": temp_part(chip)})
+    fans += [{"key": c["part"], "label": c["part"] + " fan", "speed": c["fan"], "unit": "%", "part": c["part"]}
+             for c in gpu_cards() if c["fan"] is not None]
+    for f in fans:
+        mine = saved.get(f["key"], {})
+        f.update(name=mine.get("name") or f["label"], mute=bool(mine.get("mute")))
+    return fans
+
+
+def set_fan(body):
+    """Your own name for a fan, or no alerts for it."""
+    key = body.get("key")
+    if key not in [f["key"] for f in fan_speeds()]:
+        raise ApiError(404, "fan not found")
+    fans = CONFIG.setdefault("fans", {})
+    mine = fans.setdefault(key, {})
+    if "name" in body:
+        mine["name"] = clean_text(str(body["name"] or ""), 40)
+    if "mute" in body:
+        mine["mute"] = bool(body["mute"])
+    save_config()
+    return {"ok": True}
 
 
 def disk_models():
@@ -575,6 +662,7 @@ def system_info(with_procs=False):
     model = info.get("model name") or info.get("hardware") or info.get("model", "")
     if model.isdigit():          # some ARM boards only give a number here
         model = ""
+    temps = temperatures() + gpu_temps()
     load = [float(x) for x in read("/proc/loadavg", "0 0 0").split()[:3]]
     root_mount = next((m for m in mounts if m["mount"] == "/"), mounts[0])
     out = {
@@ -586,7 +674,9 @@ def system_info(with_procs=False):
         "mem_cached": mi.get("Cached", 0) + mi.get("Buffers", 0),
         "swap_total": mi.get("SwapTotal", 0), "swap_used": mi.get("SwapTotal", 0) - mi.get("SwapFree", 0),
         "disk_total": root_mount["total"], "disk_used": root_mount["used"],
-        "net": nets, "disks": disks, "mounts": mounts, "temps": temperatures(),
+        "net": nets, "disks": disks, "mounts": mounts,
+        "temps": [t for t in temps if not t.get("off")], "temps_off": [t for t in temps if t.get("off")],
+        "fans": fan_speeds(),
     }
     if procs is not None:
         out["procs"] = sorted(procs, key=lambda p: (-p["cpu"], -p["mem"]))[:150]
@@ -717,7 +807,7 @@ def notifications():
             items.append({"level": "bad", "icon": "💾", "title": f"Disk {m['mount']} is {m['used'] * 100 // m['total']}% full",
                           "detail": f"{human_bytes(m['total'] - m['used'])} free", "link": "#/monitor",
                           "key": "disk:" + m["mount"]})
-    hot = [t for t in s["temps"] if t["c"] >= (t["high"] - 5 if t["high"] else 85)]
+    hot = [t for t in s["temps"] if t["c"] >= (temp_limit(t) or 999) - 5]
     if hot:
         t = max(hot, key=lambda x: x["c"])
         items.append({"level": "bad", "icon": "🌡️", "title": f"Running hot: {t['c']:.0f}°C",
@@ -764,6 +854,7 @@ AI_DISCORD = ("You're answering in Discord: keep it short, under 150 words, or u
               "before doing anything.\n\n")
 AI_PAGE = ("You're answering in the AI chat page of the owner's server dashboard. There each app has a page with "
            "Start, Stop, Restart and Logs buttons, and the Terminal page runs commands.\n\n")
+SHUTDOWN = {"type": 2, "style": 4, "label": "Shut down", "custom_id": "poweroff"}
 EXPLAIN = {"type": 2, "style": 1, "label": "🤖 Explain", "custom_id": "explain"}
 
 
@@ -1024,6 +1115,7 @@ def discord_find(value):
 
 
 def discord_status(title="📊 How the server is doing"):
+    gpu_read()                                                # a fresh reading, not the dashboard's last one
     s, apps = system_info(), list_apps()
     dock = [a for a in apps if a["kind"] == "docker"]
     up = int(s["uptime"])
@@ -1032,7 +1124,7 @@ def discord_status(title="📊 How the server is doing"):
              f"🧠 Memory {s['mem_used'] * 100 // max(s['mem_total'], 1)}%",
              "💾 " + " · ".join(f"{m['mount']} {m['used'] * 100 // m['total']}% full" for m in s["mounts"] if m["total"])]
     hot = {}
-    for t in sorted(s["temps"] + gpu_temps(), key=lambda t: -t["c"]):
+    for t in sorted(s["temps"], key=lambda t: -t["c"]):
         hot.setdefault(t["part"], t["c"])                     # each part's hottest sensor, hottest part first
     named = [f"{md(part)} {c:.0f}°C" for part, c in hot.items()]
     if named:
@@ -1211,6 +1303,172 @@ def discord_hello(last, start, boot):
     return f"⚠️ I was offline for {gone} ({t(last)} to {t(start)}).{why}"
 
 
+def heat_watch(temps, fans, st, now):
+    """One look a minute at every temperature and fan: {key: (title, detail, None)} for stopped fans and parts heating
+    up. `st` remembers the last 10 minutes, which fans were seen spinning, and the warnings still open."""
+    out, near, st["why"], st["slow"] = {}, set(), {}, []
+    for t in temps:                                   # an impossible jump isn't stored, or it would count as a climb
+        h = st["temps"].setdefault(t["id"], [])
+        if t["off"] == "impossible reading" and h:
+            out["heat:" + t["part"]] = (f"🌡️ {md(t['part'])}: odd reading of {t['c']:.0f}°C", "", None)
+            st["why"][t["part"]] = {"glitch": f"{md(t['label'])} can't really be {t['c']:.0f}°C",
+                                      "near": False, "c": 0}
+        elif not t["off"]:
+            h[:] = [x for x in h if now - x[0] <= 600] + [(now, t["c"])]
+    good = [t for t in temps if not t["off"]]
+    for t in good:
+        limit, h, part, c = temp_limit(t), st["temps"][t["id"]], t["part"], t["c"]
+        if not limit:
+            continue
+        warn, prev, rose = limit - 15, h[-2][1] if len(h) > 1 else c, c - min(x[1] for x in h)
+        if c >= warn:
+            near.add(part)
+        mine = st["open"].get(t["id"])
+        if mine and c < mine["until"]:                # cooled down: start over, so the climb before it doesn't count again
+            del st["open"][t["id"]], h[:-1]
+            continue
+        # two looks in a row, so a short burst of work is no news; a fast climb only counts in the last 10° below the warning
+        climbing = len(h) > 1 and rose >= 15 and c > prev >= warn - 10
+        if not mine and (min(c, prev) >= warn or climbing):
+            mine = st["open"][t["id"]] = {
+                "until": min(c, warn) - 5, "quiet": c >= limit - 5,       # that hot, "Running hot" already says it
+                "title": f"🌡️ {md(part)} is heating up: {c:.0f}°C",
+                "detail": f"{f'Up {rose:.0f}°C in the last 10 minutes. ' if rose >= 5 else ''}Its limit is about {limit}°C."}
+        jump = lambda x: x["c"] - next(v for at, v in st["temps"][x["id"]] if now - at <= 200)
+        others = [o for o in good if o["part"] == part and o["id"] != t["id"]]
+        why = {"glitch": f"{md(t['label'])} jumped, but the part's other sensors didn't follow" if others and jump(t) >= 20 and all(jump(o) < 5 for o in others) else "",
+               "near": c >= limit - 5 and c > prev, "c": c}
+        old = st["why"].get(part)                     # a part is judged by its hottest sensor, first of all one near its limit
+        if (mine or c >= limit - 5) and (not old or (why["near"], c) > (old["near"], old["c"])):
+            st["why"][part] = why
+        if mine and not mine["quiet"]:
+            out.setdefault("heat:" + part, (mine["title"], mine["detail"], None))
+    st["open"] = {k: v for k, v in st["open"].items() if k in {t["id"] for t in good}}
+    for f in fans:
+        h = st["fans"].setdefault(f["key"], [])
+        if f["speed"]:
+            st["spun"][f["key"]] = f["speed"]
+        h.append((now, f["speed"]))
+        h[:] = [x for x in h if now - x[0] <= 600]
+        card = f["part"].startswith("graphics card")          # its fans stop on purpose while it's cool
+        name = md(f["name"])
+        if f["mute"]:
+            continue
+        if not f["speed"] and (f["part"] in near if card else f["key"] in st["spun"]):
+            st["slow"].append(f"{name} has stopped")
+            was = st["spun"].get(f["key"])
+            out["fan:" + f["key"]] = (f"🌀 {name}{'' if 'fan' in name.lower() else ' fan'} stopped",
+                                      (f"It was spinning at {was:.0f} {f['unit']}. " if was else "")
+                                      + "Check that nothing blocks it and that its cable is plugged in."
+                                      + (" The graphics card is hot, so it should be spinning." if card else
+                                         " If you set it to stop when cool, mute it on the dashboard's Monitor page."), None)
+        elif f["speed"] and not card and f["speed"] < max(x[1] for x in h) / 2:
+            st["slow"].append(f"{name} is slow ({f['speed']:.0f} {f['unit']}, it was {max(x[1] for x in h):.0f})")
+    return out
+
+
+def busiest():
+    """What works the server hardest, measured over one second. The owner is the app a program belongs to, as
+    (kind, name), or None: {"cpu": [(program, cores, owner)], "disk": [(program, bytes a second)],
+    "docker": [(app, cores)], "gpu": [(program, owner)]}."""
+    def disk_io():
+        return {pid: sum(int(x) for x in re.findall(r"^(?:read|write)_bytes: (\d+)", read(f"/proc/{pid}/io"), re.M))
+                for pid in os.listdir("/proc") if pid.isdigit()}
+
+    def owner(pid):
+        cg = read(f"/proc/{pid}/cgroup")
+        m = re.search(r"docker[-/]([0-9a-f]{12})", cg)
+        if m:
+            return ("docker", names[m.group(1)]) if m.group(1) in names else None
+        m = re.search(r"/system\.slice/([\w@.:-]+)\.service", cg)
+        return ("service", m.group(1)) if m and m.group(1) != "server-gui" else None
+    clk, start = os.sysconf("SC_CLK_TCK"), time.time()
+    _, before = processes(0, {}, clk)
+    io = disk_io()
+    time.sleep(1)
+    procs, _ = processes(time.time() - start, before, clk)
+    io2, cpu, disk = disk_io(), {}, {}
+    for p in sorted(procs, key=lambda p: -p["cpu"]):     # 32 copies of one program count together, under the busiest one
+        pid, name = str(p["pid"]), p["name"]
+        cpu.setdefault(name, [0, pid])[0] += p["cpu"] / 100
+        disk[name] = disk.get(name, 0) + max(0, io2.get(pid, 0) - io.get(pid, io2.get(pid, 0)))
+    stats = [line.split("\t") for line in run(["docker", "stats", "--no-stream", "--format",
+                                               "{{.ID}}\t{{.Name}}\t{{.CPUPerc}}"]).splitlines()]
+    stats = [x for x in stats if len(x) == 3 and re.fullmatch(r"[\d.]+%", x[2])]
+    names = {x[0][:12]: x[1] for x in stats}
+    gpu = [line.split(",", 1) for line in run(["nvidia-smi", "--query-compute-apps=pid,process_name",
+                                               "--format=csv,noheader"]).splitlines()]
+    return {"cpu": [(n, c, owner(pid)) for n, (c, pid) in sorted(cpu.items(), key=lambda x: -x[1][0])[:3] if c >= 0.05],
+            "disk": [(n, b) for n, b in sorted(disk.items(), key=lambda x: -x[1])[:3] if b > 1e6],
+            "docker": sorted(((x[1], float(x[2][:-1]) / 100) for x in stats), key=lambda x: -x[1])[:3],
+            "gpu": [(os.path.basename(x[1].strip()), owner(x[0].strip())) for x in gpu if len(x) == 2]}
+
+
+def heat_advice(part, why, slow, busy, use, apps):
+    """What to do about a hot part, in one line, from the facts: (advice, app to offer a restart for, offer shutdown)."""
+    if why.get("glitch"):
+        return (f"This looks like a sensor glitch: {why['glitch']}. I'll keep watching.", None, False)
+    hog, app = "", None
+    find = lambda who: next((a for a in apps if (a["kind"], a["name"]) == who), None)
+    if part.startswith("graphics card"):
+        if use and use >= 50:
+            names = ", ".join(dict.fromkeys(md(n) for n, _ in busy["gpu"][:3]))
+            hog = f"The graphics card is {use:.0f}% busy" + (f", used by {names}" if names else "")
+            app = next((find(who) for _, who in busy["gpu"] if who), None)
+    elif part.startswith("drive"):
+        if busy["disk"] and busy["disk"][0][1] >= 50e6:
+            hog = f"{md(busy['disk'][0][0])} is reading and writing {human_bytes(busy['disk'][0][1])} a second"
+    elif busy["cpu"] and busy["cpu"][0][1] >= 0.8:                # at least most of one core
+        name, cores, who = busy["cpu"][0]
+        app = find(who)
+        hog = (f"{md(name)}" + (f" (part of {md(who[1])})" if who and who[1] != name else "")
+               + f" is working the CPU hard: {cores:.1f} of {os.cpu_count()} cores")
+    if why.get("near"):
+        return (f"It's close to its limit and still climbing{f'. {hog}' if hog else ''}. I'd shut the server down now, "
+                "unless you can stop what's heating it.", app, True)
+    if slow:
+        return (f"{' and '.join(slow)} while this heats up. Check the fan, and shut the server down if it keeps climbing.",
+                app, False)
+    if hog:
+        return (f"{hog}. " + ("Restart it if it shouldn't be." if app else "If that isn't something you started, look at "
+                              "Monitor → Processes on the dashboard."), app, False)
+    return ("Nothing I can see explains it, so it needs a closer look. First check for dust and that every fan spins, "
+            "then how warm the room is.", None, False)
+
+
+def heat_report(part, st, temps, fans):
+    """The facts and advice under a heat alert: (text, app or None, offer shutdown)."""
+    busy, why = busiest(), st["why"].get(part, {})
+    use = next((c["use"] for c in gpu_cards() if c["part"] == part), None)
+    now = [f"{md(t['label'])} {t['c']:.0f}°C" for t in temps if t["part"] == part and not t["off"]]
+    spin = [f"{md(f['name'])} {f['speed']:.0f} {f['unit']}" for f in fans if f["speed"] or f["key"] in st["spun"]]
+    lines = [f"🌡️ {', '.join(now)}", "🌀 " + (", ".join(spin) or "no fan speeds found")]
+    if busy["cpu"]:
+        lines.append("🖥️ Busiest: " + ", ".join(f"{md(n)} {c:.1f} cores" for n, c, _ in busy["cpu"]))
+    if busy["docker"]:
+        lines.append("🐳 Apps: " + ", ".join(f"{md(n)} {c:.1f} cores" for n, c in busy["docker"]))
+    if busy["disk"]:
+        lines.append("💾 Drives: " + ", ".join(f"{md(n)} {human_bytes(b)}/s" for n, b in busy["disk"]))
+    if use is not None:
+        lines.append(f"🎮 Graphics card {use:.0f}% busy")
+    advice, app, off = heat_advice(part, why, st["slow"], busy, use, list_apps())
+    return "\n".join(lines)[:1200] + f"\n➡️ {advice}", app, off
+
+
+def heat_ai(channel, title, text):
+    """The local AI's own look at a heat alert, posted under it. Without the AI, the alert's own line has to do."""
+    try:
+        answer, model = ai_ask([{"role": "user", "content": (
+            "The server sent this heat warning. Say what to do in 2 to 4 short sentences, picking the one that fits the "
+            "facts: something is working the server hard (name it and how much it uses); a fan stopped or is slow (check "
+            "it, shut down if it keeps climbing); it looks like a sensor glitch (keep watching); nothing explains it (say "
+            "what to check first); or it's close to the limit and still climbing (shut down). The last line is the "
+            f"dashboard's own quick guess. Don't make up facts.\n\n{title}\n{text}")}])
+        discord_post(channel, {"content": f"🤖 **About: {title}**\n{answer[:1700]}\n-# answered by {model[:60]}, on your server"})
+    except Exception as e:
+        print(f"Discord bot: no AI advice: {e}", flush=True)
+
+
 def discord_watch(gen, channel):
     alive = discord_path("discord-alive")    # touched every minute: after a restart it says when the bot was last up
     try:
@@ -1224,18 +1482,31 @@ def discord_watch(gen, channel):
             return
         time.sleep(1)
     watched, shown, hello, report = set(), {}, False, ""
+    heat = {"temps": {}, "fans": {}, "spun": {}, "open": {}, "why": {}, "slow": []}
     while DISCORD["gen"] == gen:
         try:
             open(alive, "w").close()
+            gpu_read()
+            temps, fans = temperatures() + gpu_temps(), fan_speeds()
+            warm = heat_watch(temps, fans, heat, time.time())
             if not hello:
                 discord_post(channel, {"content": discord_hello(last, start, boot)})
                 hello = True
-            now = discord_alerts(notifications()["items"], list_apps(), watched)
+            now = {**warm, **discord_alerts(notifications()["items"], list_apps(), watched)}
             for k, (title, detail, app) in now.items():
                 if k not in shown:
-                    msg = {"content": f"**{title}**" + (f"\n{detail}" if detail else ""), "components": explain_buttons(
-                        discord_buttons(f"restart:{app['kind']}:{app['name']}") if app else [])}
+                    part, off = k[5:] if k.startswith("heat:") else detail if k == "hot" else "", False
+                    if part:
+                        facts, app, off = heat_report(part, heat, temps, fans)
+                        detail = f"{detail}\n{facts}".strip()
+                    rows = discord_buttons(f"restart:{app['kind']}:{app['name']}") if app else []
+                    if off:
+                        rows = rows or [{"type": 1, "components": []}]
+                        rows[0]["components"].append(SHUTDOWN)
+                    msg = {"content": f"**{title}**" + (f"\n{detail}" if detail else ""), "components": explain_buttons(rows)}
                     shown[k] = (title, discord_post(channel, msg).get("id"))
+                    if part and not (off and part.startswith("graphics card")):    # the AI would heat that card even more
+                        threading.Thread(target=heat_ai, args=(channel, title, detail), daemon=True).start()
             for k in [k for k in shown if k not in now]:
                 title, mid = shown[k]
                 discord_post(channel, {"content": f"✅ Cleared: {title}"})
@@ -1335,6 +1606,19 @@ def discord_button(i, cid):
         apps = [dict(zip(("kind", "name"), x.split(":", 2)[1:])) for x in ids if x.startswith("restart:")]  # its own app
         return ai_reply(i, "Explain this in plain English: what it means, whether I should worry, and what to do.\n\n"
                         + full, apps=apps)
+    if cid == "poweroff":                            # asks again, because someone has to press the power button after it
+        key = secrets.token_hex(6)
+        RUNS[key] = "poweroff"
+        return discord_reply(i, 4, {"content": "⏻ Really shut the server down? You'll have to press its power button to turn "
+                                               "it back on.", "components": discord_buttons("off:" + key, "Yes, shut down", "No")})
+    if cid.startswith("off:"):
+        if RUNS.pop(cid[4:], None) != "poweroff":    # an old button, from before a restart
+            return discord_reply(i, 7, {"content": text + "\n⌛ Too old, nothing done.", "components": []})
+        discord_reply(i, 7, {"content": text + "\n⏻ Shutting down…", "components": []})
+        code, out, err = run_full(["systemctl", "poweroff"])
+        if code:
+            discord_edit(i, {"content": text + f"\n❌ Couldn't shut down: {(err or out).strip()[:300]}"})
+        return
     if cid.startswith("run:"):
         cmd = RUNS.pop(cid[4:], None) if get_discord().get("run") else None
         if cmd is None:
@@ -4574,7 +4858,13 @@ PAGE = r"""<!DOCTYPE html>
   .meter.lt{background:#eef1f7;margin:6px 0 4px}
   .mount{margin:10px 0}.mrow{display:flex;justify-content:space-between;font-size:14px}.mrow span{color:#666;font-size:13px}
   table.temps td{padding:7px 0;border:0;width:auto;word-break:normal;color:#222}
-  table.temps td:first-child{width:auto}
+  table.temps td:first-child{width:auto;overflow-wrap:anywhere}
+  table.temps td:not(:last-child){padding-right:10px}
+  table.temps td:nth-child(2){white-space:nowrap}
+  table.temps th{text-align:left;font-size:12px;color:#666;padding:12px 0 2px;border-bottom:1px solid #eee}
+  table.temps tr.off td,table.temps tr.off b{color:#767676;font-weight:400}
+  table.temps .pa{text-align:right;white-space:nowrap}
+  .cmds{background:#f2f4f8;color:#222;padding:8px 10px;border-radius:8px;white-space:pre-wrap;word-break:break-word;user-select:all}
   .ptable th{text-align:left;font-size:12px;color:#777;font-weight:600;padding:8px 16px;border-bottom:1px solid #eee;cursor:pointer;user-select:none;white-space:nowrap}
   .ptable th.on{color:#222}
   .ptable td{padding:7px 16px;font-size:13px;width:auto;color:#222;word-break:normal}
@@ -5581,7 +5871,7 @@ async function loadMonitor(){
   s.disks.forEach(d => { push('rd:'+d.name, d.read_rate); push('wr:'+d.name, d.write_rate); });
   const cards = [];
   CHARTS.cpu = {series:[{key:'cpu',label:'CPU',color:C1}], fmt:pctf};
-  const cpuTemp = s.temps.find(t => /coretemp|k10temp|cpu|zenpower|soc/i.test(t.chip+t.label));
+  const cpuTemp = s.temps.find(t => t.part==='CPU' && !/^(nct|it87)/.test(t.chip));
   cards.push(`<div class="mcard"><div class="mh"><h3>CPU</h3><span class="big">${pctf(s.cpu)}</span></div>
     <div class="ms">${esc(s.cpu_model||'')} · ${s.cores.length} core${s.cores.length!==1?'s':''}${cpuTemp?` · ${cpuTemp.c.toFixed(0)}°C`:''}</div>
     ${chart('cpu', CHARTS.cpu.series, 100, pctf)}
@@ -5603,9 +5893,9 @@ async function loadMonitor(){
   s.disks.forEach(d => {
     const id = 'disk:'+d.name, max = Math.max(1024*1024, ...(HIST['rd:'+d.name]||[]), ...(HIST['wr:'+d.name]||[])) * 1.15;
     CHARTS[id] = {series:[{key:'rd:'+d.name,label:'Read',color:C1},{key:'wr:'+d.name,label:'Write',color:C2}], fmt:rate};
-    const dt = s.temps.find(t => /nvme|drivetemp/i.test(t.chip));
+    const dt = s.temps.find(t => t.chip==='nvme' && d.name.startsWith(t.dev + 'n'));
     cards.push(`<div class="mcard"><div class="mh"><h3>Disk · ${esc(d.name)}</h3><span class="ms">${d.busy.toFixed(0)}% busy</span></div>
-      <div class="ms">${esc(d.model)} · ${size(d.size)} · ${d.ssd?'SSD':'HDD'}${dt && d.name.startsWith('nvme')?` · ${dt.c.toFixed(0)}°C`:''}</div>
+      <div class="ms">${esc(d.model)} · ${size(d.size)} · ${d.ssd?'SSD':'HDD'}${dt?` · ${dt.c.toFixed(0)}°C`:''}</div>
       ${legend([[C1,'Read',rate(d.read_rate)],[C2,'Write',rate(d.write_rate)]])}
       ${chart(id, CHARTS[id].series, max, rate)}</div>`);
   });
@@ -5613,9 +5903,19 @@ async function loadMonitor(){
     const c = p>90?'#d63031':p>75?'#c77c02':C1;
     return `<div class="mount"><div class="mrow"><b>${esc(m.mount)}</b><span>${size(m.total-m.used)} free of ${size(m.total)}</span></div>
       <div class="meter lt"><div style="width:${p}%;background:${c}"></div></div><div class="ms">${esc(m.dev)} · ${esc(m.fs)} · ${pctf(p)} used${p>90?' · ▲ almost full':''}</div></div>`; }).join('')}</div>`);
-  cards.push(`<div class="mcard"><div class="mh"><h3>Temperatures</h3></div>${s.temps.length ? `<table class="temps">${s.temps.map(t => { const [,c,l] = tempState(t);
-    return `<tr><td>${esc(t.chip)} <span class="ms">${esc(t.label!==t.chip?t.label:'')}</span></td><td><b>${t.c.toFixed(0)}°C</b></td><td style="color:${c}">${l}</td></tr>`; }).join('')}</table>`
-    : '<div class="ms" style="padding:8px 0">No temperature sensors found. On a physical machine, <code>sudo apt install lm-sensors && sudo sensors-detect</code> can enable more.</div>'}</div>`);
+  const all = [...s.temps, ...s.temps_off], cap = p => esc(p[0].toUpperCase() + p.slice(1));
+  cards.push(`<div class="mcard"><div class="mh"><h3>Temperatures</h3></div>${all.length ? `<table class="temps">${[...new Set(all.map(t => t.part))].map(p =>
+    `<tr><th colspan="3">${cap(p)}</th></tr>` + all.filter(t => t.part===p).map(t => { const [,c,l] = tempState(t);
+      return t.off ? `<tr class="off"><td>${esc(t.label)}</td><td>${t.c.toFixed(0)}°C</td><td>${esc(t.off)}</td></tr>`
+        : `<tr><td>${esc(t.label)}</td><td><b>${t.c.toFixed(0)}°C</b>${t.high?` <span class="ms">limit ${t.high}°</span>`:''}</td><td style="color:${c}">${l}</td></tr>`; }).join('')).join('')}</table>`
+    : '<div class="ms" style="padding:8px 0">No temperature sensors found.</div>'}</div>`);
+  cards.push(`<div class="mcard"><div class="mh"><h3>Fans</h3></div>${s.fans.length ? `<table class="temps">${s.fans.map(f =>
+    `<tr class="${f.speed?'':'off'}"><td>${esc(f.name)}${f.name!==f.label?` <span class="ms">${esc(f.label)}</span>`:''}</td>
+      <td><b>${f.speed.toFixed(0)} ${f.unit}</b>${f.speed?'':'<div class="ms">not spinning</div>'}</td>
+      <td class="pa"><button class="btn sm" data-fan="${esc(f.key)}" data-n="${esc(f.name)}" aria-label="Name ${esc(f.name)}">✎ Name</button>
+        <button class="btn sm" data-mute="${esc(f.key)}" data-on="${f.mute?1:''}" title="${f.mute?'Alerts are off for this fan':'You get an alert if this fan stops'}">${f.mute?'🔕 Muted':'🔔 Alerts'}</button></td></tr>`).join('')}</table>` : ''}
+    ${s.fans.some(f => f.unit==='RPM') ? '' : `<div class="ms" style="padding:8px 0">No case fans found. On most ASUS boards, these two commands turn on the motherboard's sensors, now and at every start:
+      <pre class="cmds">sudo modprobe nct6775\necho nct6775 | sudo tee /etc/modules-load.d/nct6775.conf</pre></div>`}</div>`);
   if($('#monCards')){ $('#monCards').innerHTML = cards.join(''); wireCharts($('#monCards')); }
   if($('#procs')) drawProcs(s); else LASTSYS = s;
 }
@@ -5650,6 +5950,12 @@ function openMonitor(tab){
     : `<div class="card"><div class="bar"><b style="flex:1">Processes <span class="ms" id="procCount"></span></b>
       <input class="find" id="pFind" placeholder="Search processes…" style="max-width:260px"></div><div id="procs"><div class="empty">Loading…</div></div></div>`);
   $('#vMon').querySelectorAll('[data-mt]').forEach(b => b.onclick = () => go('#/monitor' + (b.dataset.mt==='processes' ? '/processes' : '')));
+  if($('#monCards')) $('#monCards').onclick = async e => {       // the cards are redrawn every 2 seconds, so listen here
+    const b = e.target.closest('[data-fan],[data-mute]'); if(!b) return;
+    const body = b.dataset.mute ? {key:b.dataset.mute, mute:!b.dataset.on} : {key:b.dataset.fan, name:prompt('Name for this fan (for example CPU_FAN). Leave empty for its own name:', b.dataset.n)};
+    if(body.name === null) return;
+    try { await call('api/fan', body); loadMonitor(); } catch(err){ toast(err.message, true); }
+  };
   if($('#pFind')) $('#pFind').oninput = () => LASTSYS && drawProcs(LASTSYS);
   loadMonitor(); clearInterval(MONTIMER); MONTIMER = setInterval(() => { if(!document.hidden && VIEW==='monitor') loadMonitor(); }, 2000);
 }
@@ -7111,6 +7417,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(fn(body))
         elif path == "/api/terminal":
             self.send_json(set_terminal(body))
+        elif path == "/api/fan":
+            self.send_json(set_fan(body))
         elif path == "/api/discord":
             self.send_json(set_discord(body))
         elif path == "/api/ai/chat":
