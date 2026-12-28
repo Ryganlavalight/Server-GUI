@@ -1,5 +1,6 @@
 """Quick checks for the app-specific commands. Run: python3 -m unittest"""
 import contextlib
+import fnmatch
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 import app
 
@@ -199,6 +201,17 @@ class ReviewFixes(unittest.TestCase):
             self.assertEqual(os.listdir(d), ["config.json"])         # and no half copy is left behind
             self.assertEqual(os.stat(f).st_mode & 0o777, 0o600)       # settings hold passwords and tokens
 
+    def test_delete_the_uploaded_wallpaper(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(app, "CONFIG_PATH", d + "/config.json"):
+            app.save_avatar(b"\x89PNG me")
+            self.assertEqual(app.save_wallpaper(b"\x89PNG hills")["wallpaper"], "image")
+            look = app.save_look({"image": ""})
+            self.assertEqual((look["wallpaper"], look["image"]), ("night", ""))      # it was in use, so back to the default
+            self.assertEqual(sorted(os.listdir(d)), ["appearance.json", "avatar.png"])      # and only that picture is gone
+            app.save_wallpaper(b"\x89PNG hills")
+            app.save_look({"wallpaper": "ocean"})
+            self.assertEqual(app.save_look({"image": ""})["wallpaper"], "ocean")     # not in use: the look stays
+
     def test_rename_a_link_not_its_folder(self):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, "movies"))
@@ -255,6 +268,32 @@ class ReviewFixes(unittest.TestCase):
             finally:
                 os.environ["PATH"] = old
         self.assertEqual(text.splitlines(), ["1 start", "2 error", "3 Am\ufffdlie"])
+
+
+class NetworkBoxes(unittest.TestCase):
+    def test_a_docker_card_goes_by_its_app(self):
+        """Docker makes up a new veth name whenever an app restarts, so a hidden box has to go by the app's name."""
+        docker = {"network": "5d6e7f8a9b0c\tmedia_default\n0a0a0a0a0a0a\tbridge\n", "ps": "aa\nbb\ncc\n",
+                  "inspect": "11\tmedia_default\t/jellyfin\n12\thost\t/onhost\n13\tcontainer:aa\t/vpn\n"}
+        files = {"/sys/class/net/veth111/ifindex": "7\n", **{f"/proc/{pid}/root/sys/class/net/eth0/iflink": "7\n" for pid in (11, 12, 13)}}
+        fakes = {"run_full": lambda cmd, timeout: (0, docker[cmd[1]], "") if docker else (124, "", "timed out"),
+                 "read": lambda path: files.get(path, ""), "NETS": {"for": [], "at": 0, "names": {}}}
+        with mock.patch.multiple(app, **fakes), mock.patch("glob.glob", lambda pat: fnmatch.filter(files, pat)), \
+                mock.patch("os.path.realpath", lambda path: "/sys/devices/virtual/net/br-5d6e7f8a9b0c"):
+            self.assertEqual(app.net_names(["eno1", "docker0", "br-5d6e7f8a9b0c", "veth111"]), {
+                "docker0": "@bridge", "br-5d6e7f8a9b0c": "@media_default", "veth111": "jellyfin@media_default"})
+            files["/sys/class/net/veth999/ifindex"] = files.pop("/sys/class/net/veth111/ifindex")
+            self.assertEqual(app.net_names(["veth999"]), {"veth999": "jellyfin@media_default"})
+            docker.clear()                                               # Docker is stuck: what's known stays, the rest waits
+            self.assertEqual(app.net_names(["veth222", "veth999"]), {"veth999": "jellyfin@media_default"})
+
+    def test_hidden_boxes_are_saved(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(app, "CONFIG_PATH", d + "/config.json"):
+            app.save_home({"prefs": {"nets": ["jellyfin@media_default", "enp7s0", 5, ""]}})
+            app.save_home({"prefs": {"isize": "l"}})                     # from a page left open since before the update
+            self.assertEqual(app.get_home()["prefs"]["nets"], ["jellyfin@media_default", "enp7s0"])
+            app.save_home({"prefs": {"nets": []}})
+            self.assertEqual(app.get_home()["prefs"]["nets"], [])
 
 
 class DiscordBot(unittest.TestCase):
@@ -531,7 +570,7 @@ IDLE = [("k10temp", "0000:00:18.3", {"temp1": (36, "Tctl"), "temp3": (28, "Tccd1
         ("nvme", "nvme1", {"temp1": (42, "Composite", 84.85), "temp2": (42, "Sensor 1"), "temp3": (54, "Sensor 2")}),
         ("iwlwifi_1", "phy0", {"temp1": (35, "")}),
         ("nct6798", "nct6775.656", {
-            "temp1": (29, "SYSTIN", 80), "temp2": (31, "CPUTIN", 80), "temp3": (88, "AUXTIN0"), "temp4": (29, "AUXTIN1"),
+            "temp1": (29, "SYSTIN", 125), "temp2": (31, "CPUTIN", 80), "temp3": (88, "AUXTIN0"), "temp4": (29, "AUXTIN1"),
             "temp5": (29, "AUXTIN2"), "temp6": (93, "AUXTIN3"), "temp7": (29, "AUXTIN4"),
             "temp8": (30, "PECI Agent 0 Calibration"), "temp9": (0, "PCH_CHIP_CPU_MAX_TEMP"), "temp10": (0, "PCH_CHIP_TEMP"),
             "temp13": (36, "TSI0_TEMP"), "fan1": 490, "fan2": 0, "fan3": 0, "fan4": 512, "fan5": 2288})]
@@ -595,6 +634,7 @@ class Heat(unittest.TestCase):
                                       "Wi-Fi card", "motherboard", "graphics card"})
         self.assertEqual(max(t["c"] for t in s["temps"]), 54)           # never the junk 88 and 93
         self.assertEqual({t["high"] for t in s["temps"] if t["chip"] == "nvme"}, {85, None})     # not 65262
+        self.assertIsNone(parts["motherboard"]["high"])                 # 125 is a preset: warn at the usual level instead
         self.assertEqual([f["speed"] for f in s["fans"]], [490, 0, 0, 512, 2288, 0.0])
 
     def test_name_and_mute_a_fan(self):

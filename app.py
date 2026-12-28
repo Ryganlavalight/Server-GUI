@@ -50,7 +50,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.9"
+VERSION = "0.9.10"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -415,7 +415,7 @@ def temperatures():
             if part == "motherboard" and re.search("CPU|TSI|PECI", label):
                 part, high = "CPU", 0        # the board's view of the CPU; its limit is a preset, not the CPU's own
             temps.append({"id": f"{hw}/{n}", "chip": chip, "dev": dev, "label": label, "c": round(c, 1), "part": part,
-                          "high": round(high) if 40 <= high <= 125 else None,     # some drives claim a 65262°C limit
+                          "high": round(high) if 40 <= high < 120 else None,      # some drives claim 65262°C, some boards 125°C
                           "off": "nothing connected" if label.startswith("AUXTIN") else
                           "not reporting" if c <= 0 else "impossible reading" if c >= 120 else ""})
     for t in temps:                          # two drives of the same model: add nvme0, nvme1
@@ -573,6 +573,46 @@ def processes(dt, prev, clk):
     return procs, now
 
 
+NETS = {"for": [], "at": 0, "names": {}}
+NETS_LOCK = threading.Lock()
+
+
+def read_net_names(cards):
+    """What's behind Docker's network cards, because names like veth1a2b3c4 are made up again whenever an app restarts:
+    {"veth1a2b3c4": "jellyfin@media_default", "br-5d6e7f8a9b0c": "@media_default"}, the app and its Docker network."""
+    sysnet = "/sys/class/net"
+    code, out, _ = run_full(["docker", "network", "ls", "--format", "{{.ID}}\t{{.Name}}"], timeout=3)
+    if code:                                                    # a stuck Docker mustn't hold up the page
+        return {}
+    nets = {"docker0" if name == "bridge" else "br-" + i: name for i, name in
+            (line.split("\t") for line in out.splitlines())}
+    names = {n: "@" + nets[n] for n in cards if n in nets}
+    ends = {i: n for n in cards if n.startswith("veth") and (i := read(f"{sysnet}/{n}/ifindex").strip())}
+    ids = run_full(["docker", "ps", "-q"], timeout=3)[1].split()
+    for line in run_full(["docker", "inspect", "-f", "{{.State.Pid}}\t{{.HostConfig.NetworkMode}}\t{{.Name}}", *ids],
+                         timeout=3)[1].splitlines():
+        pid, mode, app = line.split("\t")
+        if mode == "host" or mode.startswith("container:"):     # uses someone else's network card
+            continue
+        for f in glob.glob(f"/proc/{pid}/root{sysnet}/*/iflink"):       # a card in the app says which card here it's tied to
+            n = ends.get(read(f).strip())
+            if n:
+                bridge = os.path.basename(os.path.realpath(f"{sysnet}/{n}/master"))
+                names[n] = f"{app.strip('/')}@{nets.get(bridge, bridge)}"
+    return names
+
+
+def net_names(cards):
+    """read_net_names() for the network cards there are now. It only asks Docker again when a card comes or goes."""
+    cards = sorted(n for n in cards if n.startswith(("br-", "docker", "veth")))
+    with NETS_LOCK:
+        known = {n: NETS["names"][n] for n in cards if n in NETS["names"]}
+        starting = len(known) < len(cards) and time.time() - NETS["at"] > 10     # an app was still starting: look again
+        if cards != NETS["for"] or starting:
+            NETS.update({"for": cards, "names": {**known, **read_net_names(cards)}, "at": time.time()})
+        return NETS["names"]
+
+
 def system_info(with_procs=False):
     with MON_LOCK:
         t = time.time()
@@ -681,6 +721,9 @@ def system_info(with_procs=False):
     if procs is not None:
         out["procs"] = sorted(procs, key=lambda p: (-p["cpu"], -p["mem"]))[:150]
         out["proc_count"] = len(procs)
+        names = net_names([n["name"] for n in nets])
+        for n in nets:
+            n["key"] = names.get(n["name"], n["name"])
     return out
 
 
@@ -2071,6 +2114,10 @@ def app_actions(kind, name):
     return app_commands(kind, name, image) + acts
 
 
+# Newer Ubuntu has no `last`, its `who` leaves out people on SSH, and its sshd logs sign-ins as sshd-session
+WHO = [["w"], ["sh", "-c", 'journalctl -t sshd -t sshd-session -t login -g "Accepted|(login|remote):session.*opened" -n 20 --no-pager || true']]
+
+
 def server_tools():
     t = []
     t.append(act("health", "Quick health check", "Uptime, memory and free disk space at a glance.",
@@ -2140,7 +2187,7 @@ def server_tools():
         t.append(act("ufw", "Firewall status", "Which ports the firewall lets in.", [["ufw", "status", "verbose"]],
                      group="Network"))
     t.append(act("who", "Who's logged in", "People connected right now, and the last logins.",
-                 [["who"], ["last", "-n", "15"]], group="Security"))
+                 WHO, group="Security"))
     if shutil.which("fail2ban-client"):
         t.append(act("f2b", "Blocked attackers (fail2ban)", "IP addresses fail2ban has banned for too many bad logins.",
                      [["fail2ban-client", "status", "sshd"]], group="Security"))
@@ -2296,13 +2343,15 @@ PREF_CHOICES = {"font": ("light", "bold", "rounded", "serif", "mono"), "size": (
 
 
 def clean_prefs(p, key_re):
-    """Home screen choices from Settings: what to show, the clock's style, apps to hide."""
+    """Home screen choices from Settings: what to show, the clock's style, apps to hide. And the Monitor page's
+    network boxes to hide, by net_names()."""
     show = p.get("show") if isinstance(p.get("show"), dict) else {}
     clock = p.get("clock") if isinstance(p.get("clock"), dict) else {}
+    keys = lambda field, rx: [k for k in p[field] if isinstance(k, str) and rx.fullmatch(k)][:2000] \
+        if isinstance(p.get(field), list) else []
     out = {"show": {k: bool(show[k]) for k in PREF_SHOW if k in show},
            "clock": {k: clock[k] for k, ok in PREF_CHOICES.items() if clock.get(k) in ok},
-           "hidden": [k for k in p.get("hidden", []) if isinstance(k, str) and key_re.fullmatch(k)][:2000]
-           if isinstance(p.get("hidden"), list) else [],
+           "hidden": keys("hidden", key_re), "nets": keys("nets", re.compile(".{1,200}")),
            "isize": p.get("isize") if p.get("isize") in ("s", "m", "l") else "m"}
     out["clock"].update({k: bool(clock[k]) for k in ("h24", "secs") if k in clock})
     return out
@@ -2334,7 +2383,8 @@ def save_home(new):
             if not cur:
                 h["apps"].pop(k, None)
     if isinstance(new.get("prefs"), dict):
-        h["prefs"] = clean_prefs(new["prefs"], key_re)
+        # a page left open since before "nets" existed doesn't send it: keep what's saved
+        h["prefs"] = clean_prefs({"nets": h["prefs"].get("nets"), **new["prefs"]}, key_re)
     if isinstance(new.get("weather"), dict):
         w = new["weather"]
         try:
@@ -2583,11 +2633,12 @@ def save_look(new, image=None):
     for k in LOOK_FLAGS:
         if isinstance(new.get(k), bool):
             look[k] = new[k]
-    if new.get("avatar") == "" and look.get("avatar"):
-        p = os.path.join(os.path.dirname(CONFIG_PATH), look["avatar"])
-        if os.path.isfile(p):
-            os.remove(p)
-        look["avatar"] = ""
+    for k in ("avatar", "image"):            # "" deletes your profile picture or wallpaper picture
+        if new.get(k) == "" and look.get(k):
+            p = os.path.join(os.path.dirname(CONFIG_PATH), look[k])
+            if os.path.isfile(p):
+                os.remove(p)
+            look[k] = ""
     if look["wallpaper"] == "image" and not look.get("image"):
         look["wallpaper"] = "night"
     save_file(look_path(), json.dumps(look))
@@ -2984,7 +3035,7 @@ CATALOG = [
   {"id": "pihole", "name": "Pi-hole", "logo": "pi-hole", "cat": "Network",
    "desc": "Blocks ads and trackers for every device in your home, at the DNS level.", "web": "http",
    "fields": [("port", "Web port", F_PORT, 8081), ("password", "Admin password", F_PASS, "")],
-   "notes": "Uses port 53. On Ubuntu, free it first: Tools page → or run  sudo sed -i 's/#DNSStubListener=yes/DNSStubListener=no/' /etc/systemd/resolved.conf && sudo systemctl restart systemd-resolved",
+   "notes": "Uses port 53. On Ubuntu, free it first: open Terminal and run  sudo sed -i 's/#DNSStubListener=yes/DNSStubListener=no/' /etc/systemd/resolved.conf && sudo systemctl restart systemd-resolved",
    "compose": """services:
   ${name}:
     image: pihole/pihole:latest
@@ -3031,7 +3082,7 @@ CATALOG = [
   {"id": "vaultwarden", "name": "Vaultwarden", "logo": "vaultwarden", "cat": "Security",
    "desc": "Password manager that works with the Bitwarden apps and browser extensions.", "web": "http",
    "fields": [("port", "Web port", F_PORT, 8222)],
-   "notes": "Browsers require HTTPS for it: turn on HTTPS in Tools → Tailscale, then use that address.",
+   "notes": "Browsers require HTTPS for it: turn on HTTPS in Control Panel → Network → Tailscale, then use that address.",
    "compose": """services:
   ${name}:
     image: vaultwarden/server:latest
@@ -4249,7 +4300,7 @@ def cp_info(section):
                          ["System", os_name()], ["Linux kernel", os.uname().release],
                          ["Runs on", "a virtual machine (" + virt + ")" if virt and virt != "none" else "real hardware"],
                          ["Up for", f"{int(s['uptime'] // 86400)} days, {int(s['uptime'] % 86400 // 3600)} hours"]],
-                "temps": s["temps"], "batteries": bats,
+                "batteries": bats,
                 "reboot": os.path.exists("/var/run/reboot-required")}
     if section == "network":
         try:
@@ -4270,7 +4321,7 @@ def cp_info(section):
     if section == "security":
         ufw = run(["ufw", "status", "numbered"]) if shutil.which("ufw") else ""
         sshd = kv_from(["sh", "-c", "sshd -T 2>/dev/null | sed 's/ /=/'"]) if shutil.which("sshd") and os.geteuid() == 0 else {}
-        failed = run(["sh", "-c", "journalctl --since=-24h _COMM=sshd 2>/dev/null | grep -ci 'failed password'"]).strip()
+        failed = run(["sh", "-c", "journalctl --since=-24h -t sshd -t sshd-session 2>/dev/null | grep -ci 'failed password'"]).strip()
         auto = run(["dpkg-query", "-W", "-f=${Status}", "unattended-upgrades"]).endswith("installed")
         return {"ufw": shutil.which("ufw") is not None, "ufw_on": "Status: active" in ufw,
                 "rules": [l for l in ufw.splitlines() if l.startswith("[")],
@@ -4290,8 +4341,8 @@ def cp_info(section):
         return {"users": len([x for x in u if not x["root"]]), "shares": len(smb_shares()) if shutil.which("smbd") else None,
                 "disks": len([1 for d in glob.glob("/sys/block/*") if not os.path.basename(d).startswith(("loop", "ram", "zram"))]),
                 "ip": next((x.split("/")[0] for a in cp_info("network")["ifaces"] for x in a["ips"] if "." in x and not x.startswith("100.")), ""),
-                "updates": len(UPD["packages"]), "ufw_on": "Status: active" in (run(["ufw", "status"]) if shutil.which("ufw") else ""),
-                "tz": local_tz(), "cpu": s.get("cpu_model", ""), "mem": human_bytes(s["mem_total"]), "terminal": bool(CONFIG.get("terminal"))}
+                "ufw_on": "Status: active" in (run(["ufw", "status"]) if shutil.which("ufw") else ""),
+                "tz": local_tz(), "cpu": s.get("cpu_model", ""), "mem": human_bytes(s["mem_total"])}
     raise ApiError(404, "unknown section")
 
 
@@ -4300,7 +4351,7 @@ def cp_actions(section):
     t = {x["id"]: x for x in server_tools()}
     pick = lambda *ids: [t[i] for i in ids if i in t]
     if section == "users":
-        return [act("whoon", "Who's logged in", "People connected right now and recent logins.", [["who"], ["last", "-n", "20"]], group="Users")]
+        return [act("whoon", "Who's logged in", "People connected right now and recent logins.", WHO, group="Users")]
     if section == "shares":
         a = []
         if shutil.which("smbd"):
@@ -4322,13 +4373,13 @@ def cp_actions(section):
             a.append(act("lspci", "Internal cards", "Graphics, network and other cards inside the computer.", [["lspci"]], group="Devices"))
         return a
     if section == "hardware":
-        return pick("sensors", "health", "dmesg", "reboot", "poweroff")
+        return pick("health", "dmesg", "reboot", "poweroff")
     if section == "network":
         return pick("ips", "listening", "ping", "tsstatus", "tshttps", "tshttpsoff")
     if section == "security":
         a = pick("who", "f2b", "ufw")
         a.append(act("authlog", "Recent sign-in attempts", "SSH logins and failures from the last day.",
-                     [["sh", "-c", "journalctl --since=-24h _COMM=sshd --no-pager | tail -n 200"]], group="Security"))
+                     [["sh", "-c", "journalctl --since=-24h -t sshd -t sshd-session --no-pager | tail -n 200"]], group="Security"))
         if not run(["dpkg-query", "-W", "-f=${Status}", "unattended-upgrades"]).endswith("installed"):
             a.append(act("autoupd", "Turn on automatic security updates", "Installs unattended-upgrades so security fixes go in by themselves.",
                          [["apt-get", "install", "-y", "unattended-upgrades"]], confirm="Install unattended-upgrades?", group="Security"))
@@ -4843,6 +4894,20 @@ PAGE = r"""<!DOCTYPE html>
   .stat.link{cursor:pointer}
   .mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px}
   .mcard{background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px 16px}
+  .mcard.off{opacity:.6}
+  #monLists{align-items:start;margin-top:16px}      /* lists of any length: a long one mustn't stretch the others */
+  #monDisks{display:contents}#monFans{grid-row:span 2}      /* Fans beside the disks, the other two right under them */
+  #monLists details{padding:0}#monLists summary{display:block;padding:14px 16px;cursor:pointer}
+  #monLists summary::-webkit-details-marker{display:none}
+  #monLists summary .mrow{margin-top:9px}
+  #monLists [open] .more,#monLists details:not([open]) .less{display:none}
+  @media (min-width:1040px){      /* 3 boxes wide: opened, Temperatures takes 2 and Storage moves under Fans */
+    #monLists:has([open]){grid-template-rows:repeat(3,auto) 1fr}
+    #monLists [open]{grid-column:span 2;grid-row:span 3}#monLists [open]+#monStore{grid-column:3}
+  }
+  #monTemps{columns:280px;column-gap:32px;padding:0 16px 14px}
+  #monTemps table{table-layout:fixed;break-inside:avoid}
+  .hide{border:0;background:none;color:#666;font-size:12px;cursor:pointer;padding:10px 12px;margin:-10px -12px}.hide:hover{color:#222;text-decoration:underline}
   .mh{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
   .mh h3{margin:0;font-size:15px}.big{font-size:22px;font-weight:700}.big small{font-size:13px;color:#888;font-weight:400}
   .chart{position:relative;margin:10px 0 4px}
@@ -4900,6 +4965,7 @@ PAGE = r"""<!DOCTYPE html>
   .acard.danger{border:2px solid #eb3b5a}
   .at{font-weight:600;font-size:15px}.ad{font-size:13px;color:#555;flex:1}
   .acmd{font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#1b1d28;color:#9fd3a6;border-radius:8px;padding:7px 10px}
+  .acmd div{white-space:pre-wrap;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}
   .arow{display:flex;gap:8px;align-items:center;justify-content:space-between}
   .arow .find{max-width:180px}
   .console{max-width:900px!important;height:75vh!important}
@@ -4980,8 +5046,6 @@ PAGE = r"""<!DOCTYPE html>
   #grid[data-isz=l],#cats[data-isz=l] .grid{grid-template-columns:repeat(auto-fill,minmax(116px,1fr))}
   #grid[data-isz=l] .app>.icon,#cats[data-isz=l] .app>.icon{width:84px;height:84px;font-size:36px}
   /* terminal */
-  .termcard{display:flex;align-items:center;gap:14px;background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px 18px;margin:0 0 18px;text-decoration:none}
-  .termcard .ti{font-size:30px}.termcard>span:nth-child(2){flex:1;display:flex;flex-direction:column}.termcard .tgo{font-size:26px;color:#999}
   .termwrap{display:flex;flex-direction:column;height:calc(100vh - 130px);background:#14161f;border-radius:14px;overflow:hidden}
   .tbar{display:flex;align-items:center;gap:6px;padding:8px 10px;background:#1f2230;flex-wrap:wrap}
   .tbar .btn{background:#2c3042;color:#dfe3f0}
@@ -5038,7 +5102,6 @@ PAGE = r"""<!DOCTYPE html>
   .cpcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
   .ifc table{width:100%}
   #cpMain>*+*{margin-top:14px}
-  #cpBack:not([hidden])~#vTerm .termwrap{height:calc(100vh - 182px)}
   @media (max-width:600px){
     .cpgrid{grid-template-columns:1fr 1fr;gap:10px}.cptile{padding:13px;min-height:116px;border-radius:16px}
     .cptile .cpi{font-size:26px}.cpcards{grid-template-columns:1fr}
@@ -5082,7 +5145,7 @@ PAGE = r"""<!DOCTYPE html>
   .pitem.sel{background:#eef2ff}
   .pitem .icon{width:32px;height:32px;font-size:14px;margin:0;border-radius:calc(var(--icon-radius) / 2);box-shadow:none;flex-shrink:0}
   .pitem .icon .dot,.pitem .icon .fav{display:none}
-  .pic{width:32px;text-align:center;font-size:20px;flex-shrink:0}
+  .pitem .pic{width:32px;text-align:center;font-size:20px;flex-shrink:0}
   .pl{flex:1;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .ph{font-size:12px;color:#888;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .pfoot{display:flex;gap:16px;padding:8px 16px;font-size:12px;color:#999;border-top:1px solid #eee}
@@ -5128,7 +5191,6 @@ PAGE = r"""<!DOCTYPE html>
     #grid[data-isz=s],#cats[data-isz=s] .grid{grid-template-columns:repeat(5,1fr)}#grid[data-isz=l],#cats[data-isz=l] .grid{grid-template-columns:repeat(3,1fr)}
     .termwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom));border-radius:10px}
     .chatwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom))}.msg{max-width:92%}
-    #cpBack:not([hidden])~#vTerm .termwrap{height:calc(100dvh - 202px - env(safe-area-inset-bottom))}
     .tkeys{display:flex}
     body.termview main{padding-left:6px;padding-right:6px}
     .subtabs{display:flex;overflow-x:auto;white-space:nowrap;scrollbar-width:none}.subtabs .pill{flex:none}
@@ -5138,7 +5200,7 @@ PAGE = r"""<!DOCTYPE html>
     .app{font-size:11px;padding:4px 0}
     .apphead{gap:12px}.apphead h2{font-size:20px}
     .apphead .acts{width:100%}.apphead .acts .btn{flex:1;text-align:center;padding:10px 6px}
-    .subtabs{display:flex;overflow-x:auto;gap:6px}.subtabs .pill{margin:0;white-space:nowrap}
+    .subtabs{display:flex;overflow-x:auto;gap:6px}.subtabs .pill{margin:0;white-space:nowrap}#vMon .subtabs .pill{padding:8px 12px}
     .mgrid,.agrid{grid-template-columns:1fr}
     .modal{padding:0}
     .modal .card{height:100%;max-height:none;border-radius:0;padding-top:env(safe-area-inset-top)}
@@ -5175,7 +5237,6 @@ PAGE = r"""<!DOCTYPE html>
   </div>
 </header>
 <main>
-  <button class="pill" id="cpBack" hidden style="margin:0 0 16px" onclick="go('#/control')">‹ Control Panel</button>
   <section id="vApps">
     <div class="hero"><div class="clock"><div class="greet" id="greet" hidden></div><div id="time" class="clocktxt"></div><div id="date"></div></div><div class="wx" id="wx"></div></div>
     <div class="stats" id="stats"></div>
@@ -5190,7 +5251,6 @@ PAGE = r"""<!DOCTYPE html>
   <section id="vMon" hidden></section>
   <section id="vUpd" hidden></section>
   <section id="vSet" hidden></section>
-  <section id="vTools" hidden></section>
   <section id="vStore" hidden></section>
   <section id="vTerm" hidden></section>
   <section id="vCP" hidden></section>
@@ -5237,7 +5297,7 @@ function route(){
   if(parts[0]==='monitor'){ show('monitor'); openMonitor(parts[1]); }
   else if(parts[0]==='updates'){ show('updates'); $('#vUpd').innerHTML = '<div id="updMain"></div><div id="sched" style="margin-top:16px"></div>'; loadUpdates(); drawSchedule($('#sched')); }
   else if(parts[0]==='settings'){ show('settings'); openSettings(parts[1]); }
-  else if(parts[0]==='tools'){ show('tools'); openTools(); }
+  else if(parts[0]==='tools'){ location.replace('#/control/tools'); return; }
   else if(parts[0]==='store'){ if(parts[1]){ location.replace('#/docker'); return; } show('store'); openStore(); }
   else if(parts[0]==='docker'){ store.set('filter','docker'); location.replace('#/apps'); return; }
   else if(parts[0]==='terminal'){ show('terminal'); openTerminal(); }
@@ -5253,16 +5313,13 @@ function route(){
 }
 let INTRO_T;
 function intro(){ document.body.classList.add('intro'); clearTimeout(INTRO_T); INTRO_T = setTimeout(() => document.body.classList.remove('intro'), 900); }
-let CPBACK = null;   // the page a Control Panel tile opened, which gets a back button
 function show(view){
   if(VIEW !== view) intro();
-  if(view !== CPBACK) CPBACK = null;
-  $('#cpBack').hidden = !CPBACK;
   VIEW = view;
-  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', tools:'#vTools', store:'#vStore', terminal:'#vTerm', control:'#vCP', ai:'#vAI'};
+  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', store:'#vStore', terminal:'#vTerm', control:'#vCP', ai:'#vAI'};
   Object.entries(V).forEach(([k,sel]) => $(sel).hidden = k!==view);
   $('#nav').querySelectorAll('button[data-t]').forEach(b => b.classList.toggle('on', b.dataset.t===view));
-  $('#moreBtn').classList.toggle('on', ['updates','settings','tools','terminal','control','ai'].includes(view));
+  $('#moreBtn').classList.toggle('on', ['updates','settings','terminal','control','ai'].includes(view));
   window.scrollTo(0, 0);
   document.body.classList.toggle('termview', view==='terminal');
 }
@@ -5541,7 +5598,7 @@ function paletteItems(q){
   const pages = [['🏠','Home / Apps','#/apps'],['📊','Monitor (Task Manager)','#/monitor'],['📁','Files','#/files'],
     ['🛍️','App Store','#/store'],['🐳','Docker apps','#/docker'],['💻','Terminal','#/terminal'],['🤖','AI chat','#/ai'],['🎛️','Control Panel','#/control'],['👤','Users','#/control/users'],['🗂️','File sharing','#/control/shares'],
     ['🔌','Devices & drives','#/control/devices'],['🖥️','Hardware & power','#/control/hardware'],['🔧','Server commands','#/control/server'],['🌐','Network','#/control/network'],
-    ['🛡️','Security & firewall','#/control/security'],['📜','Logs','#/control/logs'],['🕐','Date & time','#/control/time'],['📋','Processes','#/monitor/processes'],['🧰','Tools','#/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
+    ['🛡️','Security & firewall','#/control/security'],['📜','Logs','#/control/logs'],['🕐','Date & time','#/control/time'],['📋','Processes','#/monitor/processes'],['🧰','All tools','#/control/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
   pages.forEach(([i,l,h]) => items.push({icon:i, label:l, hint:'Page', run:() => go(h)}));
   items.push({icon:'＋', label:'New container', hint:'Docker', run:() => newContainerDialog()});
   Object.entries(HOME.folders).forEach(([id,f]) => items.push({icon:'🗂️', label:f.name, hint:'Folder', run:() => { go('#/apps'); setTimeout(() => openFolder(id), 100); }}));
@@ -5862,7 +5919,7 @@ function tempState(t){ const hot = t.high ? t.high - 5 : 85, warm = t.high ? t.h
   return t.c >= hot ? ['hot','#d63031','▲ Hot'] : t.c >= warm ? ['warm','#c77c02','● Warm'] : ['ok','#1e8e3e','✓ OK']; }
 
 /* ---------- task manager / monitor ---------- */
-let MONTIMER = null, PSORT = store.get('psort', ['cpu', -1]);
+let MONTIMER = null, PSORT = store.get('psort', ['cpu', -1]), PRESSED = 0, NETSALL = false;   // NETSALL: hidden network boxes too
 async function loadMonitor(){
   let s; try { s = await call('api/system'); } catch(e){ return; }
   if(VIEW!=='monitor') return;
@@ -5882,42 +5939,60 @@ async function loadMonitor(){
     <div class="ms">${pctf(s.mem_used/s.mem_total*100)} used · ${size(s.mem_total - s.mem_used)} available · ${size(s.mem_cached)} cache</div>
     ${chart('mem', CHARTS.mem.series, 100, pctf)}
     ${s.swap_total ? `<div class="ms">Swap ${size(s.swap_used)} of ${size(s.swap_total)}</div><div class="meter lt"><div style="width:${s.swap_used/s.swap_total*100}%;background:${C1}"></div></div>` : '<div class="ms">No swap</div>'}</div>`);
-  s.net.filter(n => n.up || n.rx).forEach(n => {
+  const off = new Set(P().nets), nets = s.net.filter(n => n.up || n.rx), gone = nets.filter(n => off.has(n.key)).length;
+  if(!gone) NETSALL = false;
+  nets.filter(n => NETSALL || !off.has(n.key)).forEach(n => {
     const id = 'net:'+n.name, max = Math.max(1024, ...(HIST['rx:'+n.name]||[]), ...(HIST['tx:'+n.name]||[])) * 1.15;
     CHARTS[id] = {series:[{key:'rx:'+n.name,label:'Download',color:C1},{key:'tx:'+n.name,label:'Upload',color:C2}], fmt:rate};
-    cards.push(`<div class="mcard"><div class="mh"><h3>Network · ${esc(n.name)}</h3><span class="ms">${n.up?'connected':'down'}${n.speed>0?` · ${n.speed>=1000?n.speed/1000+' Gb/s':n.speed+' Mb/s'}`:''}</span></div>
+    const [app, dnet] = n.key.split('@');         // Docker's: "app@network", or "@network" for the network itself
+    cards.push(`<div class="mcard${off.has(n.key)?' off':''}"><div class="mh"><h3>Network · ${esc(app || dnet)}</h3><span class="ms">${n.up?dnet?'':'connected':'down'}${!dnet && n.speed>0?` · ${n.speed>=1000?n.speed/1000+' Gb/s':n.speed+' Mb/s'}`:''}</span></div>
+      ${dnet ? `<div class="ms">Docker ${app ? `app on ${esc(dnet)}` : 'network'}</div>` : ''}
       ${legend([[C1,'↓ Download',rate(n.rx_rate)],[C2,'↑ Upload',rate(n.tx_rate)]])}
       ${chart(id, CHARTS[id].series, max, rate)}
-      <div class="ms">Total since boot: ↓ ${size(n.rx)} · ↑ ${size(n.tx)}</div></div>`);
+      <div class="mh"><span class="ms">Total since boot: ↓ ${size(n.rx)} · ↑ ${size(n.tx)}</span>
+        <button class="hide" data-net="${esc(n.key)}" aria-label="${off.has(n.key)?'Show':'Hide'} ${esc(app || dnet)}">${off.has(n.key)?'Show again':'Hide'}</button></div></div>`);
   });
-  s.disks.forEach(d => {
+  const disks = s.disks.map(d => {
     const id = 'disk:'+d.name, max = Math.max(1024*1024, ...(HIST['rd:'+d.name]||[]), ...(HIST['wr:'+d.name]||[])) * 1.15;
     CHARTS[id] = {series:[{key:'rd:'+d.name,label:'Read',color:C1},{key:'wr:'+d.name,label:'Write',color:C2}], fmt:rate};
     const dt = s.temps.find(t => t.chip==='nvme' && d.name.startsWith(t.dev + 'n'));
-    cards.push(`<div class="mcard"><div class="mh"><h3>Disk · ${esc(d.name)}</h3><span class="ms">${d.busy.toFixed(0)}% busy</span></div>
+    return `<div class="mcard"><div class="mh"><h3>Disk · ${esc(d.name)}</h3><span class="ms">${d.busy.toFixed(0)}% busy</span></div>
       <div class="ms">${esc(d.model)} · ${size(d.size)} · ${d.ssd?'SSD':'HDD'}${dt?` · ${dt.c.toFixed(0)}°C`:''}</div>
       ${legend([[C1,'Read',rate(d.read_rate)],[C2,'Write',rate(d.write_rate)]])}
-      ${chart(id, CHARTS[id].series, max, rate)}</div>`);
+      ${chart(id, CHARTS[id].series, max, rate)}</div>`;
   });
-  cards.push(`<div class="mcard"><div class="mh"><h3>Storage</h3></div>${s.mounts.map(m => { const p = m.used/m.total*100;
+  if(Date.now() - PRESSED < 500) return;           // someone's tapping a button: replacing it now would lose the tap
+  if($('#monCards')){
+    $('#monCards').innerHTML = cards.join(''); $('#monDisks').innerHTML = disks.join(''); wireCharts($('#vMon'));
+    $('#monHid').hidden = !gone; $('#monHid').textContent = `🙈 ${gone} hidden`; $('#monHid').classList.toggle('on', NETSALL);
+    drawLists(s);
+  }
+  if($('#procs')) drawProcs(s); else LASTSYS = s;
+}
+function drawLists(s){
+  const all = [...s.temps, ...s.temps_off], cap = p => esc(p[0].toUpperCase() + p.slice(1));
+  const parts = [...new Set(all.map(t => t.part))].sort((a,b) => a.localeCompare(b));
+  $('#monHot').innerHTML = `<div class="mh"><h3>Temperatures</h3><span class="ms"><span class="more">Show all ${all.length} ▾</span><span class="less">Show less ▴</span></span></div>
+    <div class="more">${parts.map(p => { const own = s.temps.filter(t => t.part===p); if(!own.length) return '';
+      const t = own.reduce((a,b) => b.c>a.c?b:a), [k,c,l] = tempState(t);           // the part's hottest sensor
+      return `<div class="mrow"><span>${cap(p)}</span><b${k==='ok'?'':` style="color:${c}"`}>${k==='ok'?'':l+' '}${t.c.toFixed(0)}°C</b></div>`; }).join('')
+      || '<div class="ms" style="padding:8px 0">No temperature sensors found.</div>'}</div>`;
+  $('#monTemps').innerHTML = parts.map(p => `<table class="temps"><colgroup><col style="width:42%"><col style="width:31%"><col></colgroup>
+    <tr><th colspan="3">${cap(p)}</th></tr>${all.filter(t => t.part===p).map(t => { const [,c,l] = tempState(t);
+      return t.off ? `<tr class="off"><td>${esc(t.label)}</td><td>${t.c.toFixed(0)}°C</td><td>${esc(t.off)}</td></tr>`
+        : `<tr><td>${esc(t.label)}</td><td><b>${t.c.toFixed(0)}°C</b>${t.high?` <span class="ms">limit ${t.high}°</span>`:''}</td><td style="color:${c}">${l}</td></tr>`; }).join('')}</table>`).join('');
+  $('#monStore').innerHTML = `<div class="mh"><h3>Storage</h3></div>${s.mounts.map(m => { const p = m.used/m.total*100;
     const c = p>90?'#d63031':p>75?'#c77c02':C1;
     return `<div class="mount"><div class="mrow"><b>${esc(m.mount)}</b><span>${size(m.total-m.used)} free of ${size(m.total)}</span></div>
-      <div class="meter lt"><div style="width:${p}%;background:${c}"></div></div><div class="ms">${esc(m.dev)} · ${esc(m.fs)} · ${pctf(p)} used${p>90?' · ▲ almost full':''}</div></div>`; }).join('')}</div>`);
-  const all = [...s.temps, ...s.temps_off], cap = p => esc(p[0].toUpperCase() + p.slice(1));
-  cards.push(`<div class="mcard"><div class="mh"><h3>Temperatures</h3></div>${all.length ? `<table class="temps">${[...new Set(all.map(t => t.part))].map(p =>
-    `<tr><th colspan="3">${cap(p)}</th></tr>` + all.filter(t => t.part===p).map(t => { const [,c,l] = tempState(t);
-      return t.off ? `<tr class="off"><td>${esc(t.label)}</td><td>${t.c.toFixed(0)}°C</td><td>${esc(t.off)}</td></tr>`
-        : `<tr><td>${esc(t.label)}</td><td><b>${t.c.toFixed(0)}°C</b>${t.high?` <span class="ms">limit ${t.high}°</span>`:''}</td><td style="color:${c}">${l}</td></tr>`; }).join('')).join('')}</table>`
-    : '<div class="ms" style="padding:8px 0">No temperature sensors found.</div>'}</div>`);
-  cards.push(`<div class="mcard"><div class="mh"><h3>Fans</h3></div>${s.fans.length ? `<table class="temps">${s.fans.map(f =>
+      <div class="meter lt"><div style="width:${p}%;background:${c}"></div></div><div class="ms">${esc(m.dev)} · ${esc(m.fs)} · ${pctf(p)} used${p>90?' · ▲ almost full':''}</div></div>`; }).join('')}`;
+  $('#monFans').innerHTML = `<div class="mh"><h3>Fans</h3></div>${s.fans.length ? `<table class="temps">${s.fans.map(f =>
     `<tr class="${f.speed?'':'off'}"><td>${esc(f.name)}${f.name!==f.label?` <span class="ms">${esc(f.label)}</span>`:''}</td>
       <td><b>${f.speed.toFixed(0)} ${f.unit}</b>${f.speed?'':'<div class="ms">not spinning</div>'}</td>
       <td class="pa"><button class="btn sm" data-fan="${esc(f.key)}" data-n="${esc(f.name)}" aria-label="Name ${esc(f.name)}">✎ Name</button>
         <button class="btn sm" data-mute="${esc(f.key)}" data-on="${f.mute?1:''}" title="${f.mute?'Alerts are off for this fan':'You get an alert if this fan stops'}">${f.mute?'🔕 Muted':'🔔 Alerts'}</button></td></tr>`).join('')}</table>` : ''}
     ${s.fans.some(f => f.unit==='RPM') ? '' : `<div class="ms" style="padding:8px 0">No case fans found. On most ASUS boards, these two commands turn on the motherboard's sensors, now and at every start:
-      <pre class="cmds">sudo modprobe nct6775\necho nct6775 | sudo tee /etc/modules-load.d/nct6775.conf</pre></div>`}</div>`);
-  if($('#monCards')){ $('#monCards').innerHTML = cards.join(''); wireCharts($('#monCards')); }
-  if($('#procs')) drawProcs(s); else LASTSYS = s;
+      <pre class="cmds">sudo modprobe nct6775\necho nct6775 | sudo tee /etc/modules-load.d/nct6775.conf</pre></div>`}`;
+  $('#monLists').hidden = false;
 }
 function drawProcs(s){
   const q = ($('#pFind')?.value || '').toLowerCase();
@@ -5945,13 +6020,21 @@ let LASTSYS = null;
 function openMonitor(tab){
   tab = tab==='processes' ? 'processes' : 'performance';
   $('#vMon').innerHTML = `<div class="subtabs"><button class="pill ${tab==='performance'?'on':''}" data-mt="performance">📈 Performance</button>
-      <button class="pill ${tab==='processes'?'on':''}" data-mt="processes">📋 Processes</button></div>` + (tab==='performance'
-    ? `<div id="monCards" class="mgrid"><div class="empty" style="color:#ccc">Loading…</div></div>`
+      <button class="pill ${tab==='processes'?'on':''}" data-mt="processes">📋 Processes</button>
+      <button class="pill" id="monHid" hidden></button></div>` + (tab==='performance'
+    ? `<div id="monCards" class="mgrid"><div class="empty" style="color:#ccc">Loading…</div></div>
+      <div id="monLists" class="mgrid" hidden><div id="monDisks"></div><div class="mcard" id="monFans"></div>
+        <details class="mcard"><summary id="monHot"></summary><div id="monTemps"></div></details><div class="mcard" id="monStore"></div></div>`
     : `<div class="card"><div class="bar"><b style="flex:1">Processes <span class="ms" id="procCount"></span></b>
       <input class="find" id="pFind" placeholder="Search processes…" style="max-width:260px"></div><div id="procs"><div class="empty">Loading…</div></div></div>`);
   $('#vMon').querySelectorAll('[data-mt]').forEach(b => b.onclick = () => go('#/monitor' + (b.dataset.mt==='processes' ? '/processes' : '')));
-  if($('#monCards')) $('#monCards').onclick = async e => {       // the cards are redrawn every 2 seconds, so listen here
-    const b = e.target.closest('[data-fan],[data-mute]'); if(!b) return;
+  NETSALL = false;
+  $('#monHid').onclick = () => { NETSALL = !NETSALL; loadMonitor(); };
+  $('#vMon').onpointerdown = () => PRESSED = Date.now();
+  $('#vMon').onclick = async e => {       // the boxes are redrawn every 2 seconds, so listen here
+    PRESSED = 0;
+    const b = e.target.closest('[data-fan],[data-mute],[data-net]'); if(!b) return;
+    if(b.dataset.net){ const h = new Set(P().nets), k = b.dataset.net; h.delete(k) || h.add(k); savePrefs({nets:[...h]}); return loadMonitor(); }
     const body = b.dataset.mute ? {key:b.dataset.mute, mute:!b.dataset.on} : {key:b.dataset.fan, name:prompt('Name for this fan (for example CPU_FAN). Leave empty for its own name:', b.dataset.n)};
     if(body.name === null) return;
     try { await call('api/fan', body); loadMonitor(); } catch(err){ toast(err.message, true); }
@@ -6018,7 +6101,7 @@ const CLOCK_FONTS = {light:['Light','system-ui,-apple-system,"Segoe UI",Roboto,s
 const CLOCK_SIZES = {s:'40px', m:'56px', l:'80px', xl:'112px'};
 function P(){ const p = HOME.prefs || {};
   return {show:{...PREF_DEFAULT.show, ...(p.show||{})}, clock:{...PREF_DEFAULT.clock, ...(p.clock||{})},
-          hidden:Array.isArray(p.hidden) ? p.hidden : [], isize:p.isize || 'm'}; }
+          hidden:Array.isArray(p.hidden) ? p.hidden : [], nets:Array.isArray(p.nets) ? p.nets : [], isize:p.isize || 'm'}; }
 const isHidden = k => P().hidden.includes(k);
 let PREFSAVE;
 function savePrefs(chg){
@@ -6177,7 +6260,7 @@ async function setLook(el){
       <label class="wp color ${L.wallpaper==='color'?'on':''}" title="Solid color" style="background:${L.color}"><input type="color" id="solid" value="${L.color}"></label>
       <button class="wp pic ${L.wallpaper==='image'?'on':''}" id="pic" title="Your own picture" ${L.image?`style="background:url('wallpaper?t=${Date.now()}') center/cover"`:''}>${L.image?'':'＋<br><small>Your picture</small>'}</button>
     </div>
-    <div class="srow"><button class="btn" id="upPic">🖼 Upload a picture…</button><input type="file" id="picFile" accept="image/*" hidden>
+    <div class="srow"><button class="btn" id="upPic">🖼 Upload a picture…</button>${L.image?'<button class="btn" id="rmPic">🗑 Delete picture</button>':''}<input type="file" id="picFile" accept="image/*" hidden>
       <span class="ms">PNG, JPG, GIF or WebP, up to 25 MB</span></div>
     <div class="srow" ${L.wallpaper==='image'?'':'hidden'} id="dimRow"><span>Darken picture</span><input type="range" id="dim" min="0" max="85" value="${L.dim}"><span id="dimV">${L.dim}%</span></div>
     <h3>Accent color</h3>
@@ -6198,6 +6281,7 @@ async function setLook(el){
   $('#solid').onchange = e => save({wallpaper:'color', color:e.target.value});
   $('#pic').onclick = () => L.image ? save({wallpaper:'image'}) : $('#picFile').click();
   $('#upPic').onclick = () => $('#picFile').click();
+  if($('#rmPic')) $('#rmPic').onclick = () => confirm('Delete your uploaded picture?') && save({image:''});
   $('#picFile').onchange = async e => {
     const f = e.target.files[0]; if(!f) return;
     toast('Uploading picture…');
@@ -6241,7 +6325,7 @@ async function setTerminal(el){
   let t; try { t = await call('api/terminal'); } catch(e){ return toast(e.message, true); }
   el.innerHTML = `<div class="card settings">
     <h3>💻 Terminal</h3>
-    <p>A real command line in the dashboard (Tools → Terminal), like connecting with SSH. It's off until you turn it on.</p>
+    <p>A real command line in the dashboard (💻 Terminal in the menu), like connecting with SSH. It's off until you turn it on.</p>
     <div class="trow"><span><b>Terminal</b><span class="ms">${t.enabled ? `On · logs in as <b>${esc(t.user)}</b>${t.open ? ` · ${t.open} open now` : ''}` : 'Off'}</span></span>
       <span class="status" style="background:${t.enabled?'#2ecc71':'#95a5a6'};color:#fff">${t.enabled?'on':'off'}</span></div>
     ${t.login ? `
@@ -6391,13 +6475,13 @@ async function sendChat(){
   }
 }
 
-/* ---------- one-click commands (app Actions tab + Tools page) ---------- */
+/* ---------- one-click commands (app Actions tab + Control Panel) ---------- */
 function drawActions(el, actions, runBody){
   const groups = [...new Set(actions.map(a => a.group))];
   el.innerHTML = groups.map(g => `<h3 class="agroup">${esc(g)}</h3><div class="agrid">${actions.filter(a => a.group===g).map(a => `
     <div class="acard ${a.danger?'danger':''}">
       <div class="at">${esc(a.title)}</div><div class="ad">${esc(a.desc)}</div>
-      <div class="acmd" title="The Linux command this runs">${a.cmds.map(c => `<div>$ ${esc(c)}</div>`).join('')}</div>
+      <div class="acmd" title="The Linux command this runs:\n${esc(a.cmds.join('\n'))}"><div>${a.cmds.map(c => '$ ' + esc(c)).join('\n')}</div></div>
       <div class="arow">${a.param ? `<input class="find" data-param="${a.id}" value="${esc(a.param.default)}" placeholder="${esc(a.param.label)}" title="${esc(a.param.label)}">` : '<span></span>'}
         <button class="btn ${a.danger?'red':'blue'}" data-run="${a.id}">${a.danger?'⚠ ':'▶ '}Run</button></div>
     </div>`).join('')}</div>`).join('');
@@ -6438,12 +6522,11 @@ async function loadAppActions(){
         sub.innerHTML = '<div class="actions"></div>'; drawActions(sub.firstChild, r.actions, {kind:CUR.kind, name:CUR.name}); }
   catch(e){ sub.innerHTML = `<div class="card"><div class="empty">${esc(e.message)}</div></div>`; }
 }
-async function openTools(){
-  $('#vTools').innerHTML = '<div class="empty" style="color:#ccc">Loading…</div>';
+async function drawTools(el){
   try { const r = await call('api/tools');
-        $('#vTools').innerHTML = (r.root ? '' : '<div class="banner warn">The dashboard isn\'t running with sudo, so many of these will say "permission denied".</div>') + '<a class="termcard" href="#/terminal"><span class="ti">💻</span><span><b>Terminal</b><span class="ms">A real command line, like SSH</span></span><span class="tgo">›</span></a><div id="tsCard"></div><div class="actions"></div>';
-        drawTailscale($('#tsCard'));
-        drawActions($('#vTools .actions'), r.actions, {tool:true}); }
+        el.innerHTML = (r.root ? '' : '<div class="banner warn">The dashboard isn\'t running with sudo, so many of these will say "permission denied".</div>') + '<div id="tsCard"></div><div class="actions"></div>';
+        drawTailscale(el.querySelector('#tsCard'));
+        drawActions(el.querySelector('.actions'), r.actions, {tool:true}); }
   catch(e){ toast(e.message, true); }
 }
 
@@ -6712,7 +6795,7 @@ async function drawSchedule(el){
 }
 let SCHEDTIMER;
 
-/* ---------- tailscale card on the Tools page ---------- */
+/* ---------- tailscale card (Control Panel: Network and All tools) ---------- */
 async function drawTailscale(el){
   let t; try { t = await call('api/tailscale'); } catch(e){ return; }
   if(!t.installed){ el.innerHTML = ''; return; }
@@ -6851,18 +6934,18 @@ async function setCategory(){
 
 /* ---------- control panel ---------- */
 const CPT = [['users','👤','Users','Accounts, passwords and admins'],['shares','🗂️','File sharing','Shared folders for Windows, Mac and phones'],
-  ['devices','🔌','Devices & drives','Disks, USB and cards'],['terminal','💻','Terminal','A command line, like SSH','#/terminal'],
+  ['devices','🔌','Devices & drives','Disks, USB and cards'],
   ['hardware','🖥️','Hardware & power','Your machine, restart and shut down'],['server','🔧','Server commands','Handy commands for this machine'],['network','🌐','Network','Addresses, server name, Tailscale'],
-  ['security','🛡️','Security','Firewall, SSH and sign-in attempts'],['updates','⬆️','Updates','System and app updates','#/updates'],
+  ['security','🛡️','Security','Firewall, SSH and sign-in attempts'],
   ['logs','📜','Logs','Errors and system messages'],['time','🕐','Date & time','Time zone and clock sync'],
-  ['docker','🐳','Docker','Containers and compose apps'],['tools','🧰','All tools','Every one-click command','#/tools'],
-  ['settings','⚙️','Dashboard settings','Home screen, look and profile','#/settings']];
+  ['docker','🐳','Docker','Containers and compose apps'],['tools','🧰','All tools','Every one-click command']];
 async function openControl(sec){
   if(!sec) return drawCPHome();
-  const t = CPT.find(x => x[0]===sec); if(!t || t[4]) return go(t ? t[4] : '#/control');
+  const t = CPT.find(x => x[0]===sec); if(!t) return go('#/control');
   $('#vCP').innerHTML = `<button class="pill" style="margin:0 0 16px" onclick="go('#/control')">‹ Control Panel</button>
     <div class="cphead"><span class="cpi">${t[1]}</span><div><h2>${esc(t[2])}</h2><p>${esc(t[3])}</p></div></div><div id="cpBody"><div class="empty" style="color:#ccc">Loading…</div></div>`;
   if(sec==='docker') return drawStacks($('#cpBody'));
+  if(sec==='tools') return drawTools($('#cpBody'));
   let r; try { r = await call('api/cp?s='+sec); } catch(e){ $('#cpBody').innerHTML = `<div class="card"><div class="empty">${esc(e.message)}</div></div>`; return; }
   if(VIEW!=='control') return;
   const body = $('#cpBody');
@@ -6872,14 +6955,13 @@ async function openControl(sec){
   if(r.actions.length) drawActions($('#cpActs'), r.actions, {cp:sec});
 }
 async function drawCPHome(){
-  $('#vCP').innerHTML = `<div class="cpgrid">${CPT.map(([id,i,l,d,h]) => `<a class="cptile" href="${h || '#/control/'+id}" data-id="${id}" ${h ? `onclick="CPBACK='${h.slice(2)}'"` : ''}>
+  $('#vCP').innerHTML = `<div class="cpgrid">${CPT.map(([id,i,l,d]) => `<a class="cptile" href="#/control/${id}" data-id="${id}">
       <span class="cpi">${i}</span><b>${esc(l)}</b><span class="ms">${esc(d)}</span><span class="cpsub" id="cps_${id}"></span></a>`).join('')}</div>`;
   let o; try { o = await call('api/cp?s=overview'); } catch(e){ return; }
   const set = (id, t) => { const e = $('#cps_'+id); if(e) e.textContent = t; };
   set('users', `${o.users} account${o.users!==1?'s':''}`); set('shares', o.shares===null ? 'Not installed' : `${o.shares} shared folder${o.shares!==1?'s':''}`);
   set('devices', `${o.disks} drive${o.disks!==1?'s':''}`); set('network', o.ip || ''); set('security', o.ufw_on ? '🟢 Firewall on' : '⚪ Firewall off');
-  set('updates', o.updates ? `${o.updates} waiting` : 'Up to date ✓'); set('time', o.tz); set('hardware', o.mem + ' memory');
-  set('terminal', o.terminal ? 'On' : 'Off');
+  set('time', o.tz); set('hardware', o.mem + ' memory');
 }
 function formDialog(title, fields, submit, okText='Save'){
   const m = document.createElement('div'); m.className = 'modal';
@@ -6965,8 +7047,6 @@ const CPV = {
   hardware(el, r){
     el.innerHTML = (r.reboot ? '<div class="banner warn">🔁 Updates are waiting for a restart.</div>' : '') +
       `<div class="card"><table>${r.info.map(([k,v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table></div>
-      ${r.temps.length ? `<div class="card" style="margin-top:14px"><div class="bar"><b>Temperatures</b></div><table class="temps">${r.temps.map(t => { const [,c,l] = tempState(t);
-        return `<tr><td>${esc(t.chip)} <span class="ms">${esc(t.label!==t.chip?t.label:'')}</span></td><td><b>${t.c.toFixed(0)}°C</b></td><td style="color:${c}">${l}</td></tr>`; }).join('')}</table></div>` : ''}
       ${r.batteries.map(b => `<div class="banner">🔋 ${esc(b.name)}: ${esc(b.pct)}% · ${esc(b.status)}</div>`).join('')}`;
   },
   network(el, r, again){
