@@ -11,6 +11,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import app
@@ -200,6 +201,14 @@ class ReviewFixes(unittest.TestCase):
                 self.assertEqual(fh.read(), '{"hash": "kept"}')
             self.assertEqual(os.listdir(d), ["config.json"])         # and no half copy is left behind
             self.assertEqual(os.stat(f).st_mode & 0o777, 0o600)       # settings hold passwords and tokens
+
+    def test_many_saves_at_once_lose_nothing(self):          # what dragging the color picker does
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(app, "CONFIG_PATH", d + "/config.json"):
+            app.save_look({"accent": "#eb3b5a"})
+            with ThreadPoolExecutor(8) as pool:
+                list(pool.map(lambda i: app.save_look({"color": f"#{i:06x}"}), range(200)))      # raises if a save failed
+            self.assertEqual(app.get_look()["accent"], "#eb3b5a")
+            self.assertEqual(os.listdir(d), ["appearance.json"])
 
     def test_delete_the_uploaded_wallpaper(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(app, "CONFIG_PATH", d + "/config.json"):

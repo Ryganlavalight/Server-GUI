@@ -50,7 +50,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.10"
+VERSION = "0.9.11"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -122,7 +122,7 @@ def save_file(path, text):
     """Write a copy, then swap it in, so a full disk can't leave an empty settings file behind.
     Owner only: settings and compose files can hold passwords, tokens and API keys."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    new = path + ".new"
+    new = f"{path}.{threading.get_ident()}.new"      # one each: dragging the color picker sends many saves at once
     try:
         with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
             f.write(text)
@@ -5344,8 +5344,9 @@ async function loadStats(){
     if(sh.cpu) cards.push(bar('CPU', s.cpu, s.cpu.toFixed(0)+'%', `${s.cores.length} cores`));
     if(sh.mem) cards.push(bar('Memory', s.mem_used/s.mem_total*100, `${size(s.mem_used)} / ${size(s.mem_total)}`));
     if(sh.disk) cards.push(bar('Disk', s.disk_used/s.disk_total*100, `${size(s.disk_used)} / ${size(s.disk_total)}`));
-    if(sh.temp && s.temps.length){ const t = s.temps.reduce((a,b) => b.c>a.c?b:a); const [,,l] = tempState(t);
-      cards.push(`<div class="stat link" onclick="go('#/monitor')"><div class="lbl">Temperature</div><div class="val">${t.c.toFixed(0)}°C</div><div class="sub">${l} · ${esc(t.chip)}</div></div>`); }
+    if(sh.temp && s.temps.length){ const is = k => s.temps.some(t => tempState(t)[0]===k);      // one hot sensor is enough
+      const [w,c] = is('hot') ? ['Hot','#ff6b6b'] : is('warm') ? ['Warm','#ffa94d'] : ['Cool','#2ecc71'];
+      cards.push(`<div class="stat link" onclick="go('#/monitor')"><div class="lbl">Temperature</div><div class="val" style="color:${c}">${w}</div></div>`); }
     if(sh.uptime) cards.push(`<div class="stat"><div class="lbl">Up for</div><div class="val">${dur(s.uptime)}</div><div class="sub">load ${s.load.map(x=>x.toFixed(2)).join(' · ')}</div></div>`);
     $('#stats').innerHTML = cards.join(''); $('#stats').hidden = !cards.length;
   } catch(e){}
@@ -6272,9 +6273,12 @@ async function setLook(el){
     <div class="srow">${[['rounded','16px'],['circle','50%'],['square','6px']].map(([k,r]) => `<button class="iconsw ${L.icons===k?'on':''}" data-icons="${k}"><div style="border-radius:${r}"></div>${k[0].toUpperCase()+k.slice(1)}</button>`).join('')}</div>
     <div class="srow" style="margin-top:22px"><button class="btn" id="resetLook">Reset look to default</button></div>
   </div>`;
-  const save = async (chg, quiet) => {
-    try { const r = await call('api/appearance', chg); $('#theme').textContent = r.css; if(!quiet) setLook(el); }
-    catch(e){ toast(e.message, true); }
+  let next = null, busy = false, redraw = false;
+  const save = async (chg, quiet) => {             // one at a time: while you drag, only the newest value goes out next
+    next = {...next, ...chg}; redraw ||= !quiet; if(busy) return; busy = true;
+    while(next){ const c = next; next = null;
+      try { $('#theme').textContent = (await call('api/appearance', c)).css; } catch(e){ toast(e.message, true); redraw = false; } }
+    busy = false; if(redraw) setLook(el);
   };
   el.querySelectorAll('[data-wp]').forEach(b => b.onclick = () => save({wallpaper:b.dataset.wp}));
   $('#solid').oninput = e => { e.target.parentElement.style.background = e.target.value; save({wallpaper:'color', color:e.target.value}, true); };
