@@ -2114,6 +2114,10 @@ def app_actions(kind, name):
     return app_commands(kind, name, image) + acts
 
 
+# Newer Ubuntu has no `last`, its `who` leaves out people on SSH, and its sshd logs sign-ins as sshd-session
+WHO = [["w"], ["sh", "-c", 'journalctl -t sshd -t sshd-session -t login -g "Accepted|(login|remote):session.*opened" -n 20 --no-pager || true']]
+
+
 def server_tools():
     t = []
     t.append(act("health", "Quick health check", "Uptime, memory and free disk space at a glance.",
@@ -2183,7 +2187,7 @@ def server_tools():
         t.append(act("ufw", "Firewall status", "Which ports the firewall lets in.", [["ufw", "status", "verbose"]],
                      group="Network"))
     t.append(act("who", "Who's logged in", "People connected right now, and the last logins.",
-                 [["who"], ["last", "-n", "15"]], group="Security"))
+                 WHO, group="Security"))
     if shutil.which("fail2ban-client"):
         t.append(act("f2b", "Blocked attackers (fail2ban)", "IP addresses fail2ban has banned for too many bad logins.",
                      [["fail2ban-client", "status", "sshd"]], group="Security"))
@@ -2629,11 +2633,12 @@ def save_look(new, image=None):
     for k in LOOK_FLAGS:
         if isinstance(new.get(k), bool):
             look[k] = new[k]
-    if new.get("avatar") == "" and look.get("avatar"):
-        p = os.path.join(os.path.dirname(CONFIG_PATH), look["avatar"])
-        if os.path.isfile(p):
-            os.remove(p)
-        look["avatar"] = ""
+    for k in ("avatar", "image"):            # "" deletes your profile picture or wallpaper picture
+        if new.get(k) == "" and look.get(k):
+            p = os.path.join(os.path.dirname(CONFIG_PATH), look[k])
+            if os.path.isfile(p):
+                os.remove(p)
+            look[k] = ""
     if look["wallpaper"] == "image" and not look.get("image"):
         look["wallpaper"] = "night"
     save_file(look_path(), json.dumps(look))
@@ -3030,7 +3035,7 @@ CATALOG = [
   {"id": "pihole", "name": "Pi-hole", "logo": "pi-hole", "cat": "Network",
    "desc": "Blocks ads and trackers for every device in your home, at the DNS level.", "web": "http",
    "fields": [("port", "Web port", F_PORT, 8081), ("password", "Admin password", F_PASS, "")],
-   "notes": "Uses port 53. On Ubuntu, free it first: Tools page → or run  sudo sed -i 's/#DNSStubListener=yes/DNSStubListener=no/' /etc/systemd/resolved.conf && sudo systemctl restart systemd-resolved",
+   "notes": "Uses port 53. On Ubuntu, free it first: open Terminal and run  sudo sed -i 's/#DNSStubListener=yes/DNSStubListener=no/' /etc/systemd/resolved.conf && sudo systemctl restart systemd-resolved",
    "compose": """services:
   ${name}:
     image: pihole/pihole:latest
@@ -3077,7 +3082,7 @@ CATALOG = [
   {"id": "vaultwarden", "name": "Vaultwarden", "logo": "vaultwarden", "cat": "Security",
    "desc": "Password manager that works with the Bitwarden apps and browser extensions.", "web": "http",
    "fields": [("port", "Web port", F_PORT, 8222)],
-   "notes": "Browsers require HTTPS for it: turn on HTTPS in Tools → Tailscale, then use that address.",
+   "notes": "Browsers require HTTPS for it: turn on HTTPS in Control Panel → Network → Tailscale, then use that address.",
    "compose": """services:
   ${name}:
     image: vaultwarden/server:latest
@@ -4295,7 +4300,7 @@ def cp_info(section):
                          ["System", os_name()], ["Linux kernel", os.uname().release],
                          ["Runs on", "a virtual machine (" + virt + ")" if virt and virt != "none" else "real hardware"],
                          ["Up for", f"{int(s['uptime'] // 86400)} days, {int(s['uptime'] % 86400 // 3600)} hours"]],
-                "temps": s["temps"], "batteries": bats,
+                "batteries": bats,
                 "reboot": os.path.exists("/var/run/reboot-required")}
     if section == "network":
         try:
@@ -4316,7 +4321,7 @@ def cp_info(section):
     if section == "security":
         ufw = run(["ufw", "status", "numbered"]) if shutil.which("ufw") else ""
         sshd = kv_from(["sh", "-c", "sshd -T 2>/dev/null | sed 's/ /=/'"]) if shutil.which("sshd") and os.geteuid() == 0 else {}
-        failed = run(["sh", "-c", "journalctl --since=-24h _COMM=sshd 2>/dev/null | grep -ci 'failed password'"]).strip()
+        failed = run(["sh", "-c", "journalctl --since=-24h -t sshd -t sshd-session 2>/dev/null | grep -ci 'failed password'"]).strip()
         auto = run(["dpkg-query", "-W", "-f=${Status}", "unattended-upgrades"]).endswith("installed")
         return {"ufw": shutil.which("ufw") is not None, "ufw_on": "Status: active" in ufw,
                 "rules": [l for l in ufw.splitlines() if l.startswith("[")],
@@ -4336,8 +4341,8 @@ def cp_info(section):
         return {"users": len([x for x in u if not x["root"]]), "shares": len(smb_shares()) if shutil.which("smbd") else None,
                 "disks": len([1 for d in glob.glob("/sys/block/*") if not os.path.basename(d).startswith(("loop", "ram", "zram"))]),
                 "ip": next((x.split("/")[0] for a in cp_info("network")["ifaces"] for x in a["ips"] if "." in x and not x.startswith("100.")), ""),
-                "updates": len(UPD["packages"]), "ufw_on": "Status: active" in (run(["ufw", "status"]) if shutil.which("ufw") else ""),
-                "tz": local_tz(), "cpu": s.get("cpu_model", ""), "mem": human_bytes(s["mem_total"]), "terminal": bool(CONFIG.get("terminal"))}
+                "ufw_on": "Status: active" in (run(["ufw", "status"]) if shutil.which("ufw") else ""),
+                "tz": local_tz(), "cpu": s.get("cpu_model", ""), "mem": human_bytes(s["mem_total"])}
     raise ApiError(404, "unknown section")
 
 
@@ -4346,7 +4351,7 @@ def cp_actions(section):
     t = {x["id"]: x for x in server_tools()}
     pick = lambda *ids: [t[i] for i in ids if i in t]
     if section == "users":
-        return [act("whoon", "Who's logged in", "People connected right now and recent logins.", [["who"], ["last", "-n", "20"]], group="Users")]
+        return [act("whoon", "Who's logged in", "People connected right now and recent logins.", WHO, group="Users")]
     if section == "shares":
         a = []
         if shutil.which("smbd"):
@@ -4368,13 +4373,13 @@ def cp_actions(section):
             a.append(act("lspci", "Internal cards", "Graphics, network and other cards inside the computer.", [["lspci"]], group="Devices"))
         return a
     if section == "hardware":
-        return pick("sensors", "health", "dmesg", "reboot", "poweroff")
+        return pick("health", "dmesg", "reboot", "poweroff")
     if section == "network":
         return pick("ips", "listening", "ping", "tsstatus", "tshttps", "tshttpsoff")
     if section == "security":
         a = pick("who", "f2b", "ufw")
         a.append(act("authlog", "Recent sign-in attempts", "SSH logins and failures from the last day.",
-                     [["sh", "-c", "journalctl --since=-24h _COMM=sshd --no-pager | tail -n 200"]], group="Security"))
+                     [["sh", "-c", "journalctl --since=-24h -t sshd -t sshd-session --no-pager | tail -n 200"]], group="Security"))
         if not run(["dpkg-query", "-W", "-f=${Status}", "unattended-upgrades"]).endswith("installed"):
             a.append(act("autoupd", "Turn on automatic security updates", "Installs unattended-upgrades so security fixes go in by themselves.",
                          [["apt-get", "install", "-y", "unattended-upgrades"]], confirm="Install unattended-upgrades?", group="Security"))
@@ -4891,10 +4896,15 @@ PAGE = r"""<!DOCTYPE html>
   .mcard{background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px 16px}
   .mcard.off{opacity:.6}
   #monLists{align-items:start;margin-top:16px}      /* lists of any length: a long one mustn't stretch the others */
+  #monDisks{display:contents}#monFans{grid-row:span 2}      /* Fans beside the disks, the other two right under them */
   #monLists details{padding:0}#monLists summary{display:block;padding:14px 16px;cursor:pointer}
   #monLists summary::-webkit-details-marker{display:none}
   #monLists summary .mrow{margin-top:9px}
-  #monLists [open]{grid-column:1/-1}#monLists [open] .more,#monLists details:not([open]) .less{display:none}
+  #monLists [open] .more,#monLists details:not([open]) .less{display:none}
+  @media (min-width:1040px){      /* 3 boxes wide: opened, Temperatures takes 2 and Storage moves under Fans */
+    #monLists:has([open]){grid-template-rows:repeat(3,auto) 1fr}
+    #monLists [open]{grid-column:span 2;grid-row:span 3}#monLists [open]+#monStore{grid-column:3}
+  }
   #monTemps{columns:280px;column-gap:32px;padding:0 16px 14px}
   #monTemps table{table-layout:fixed;break-inside:avoid}
   .hide{border:0;background:none;color:#666;font-size:12px;cursor:pointer;padding:10px 12px;margin:-10px -12px}.hide:hover{color:#222;text-decoration:underline}
@@ -4955,6 +4965,7 @@ PAGE = r"""<!DOCTYPE html>
   .acard.danger{border:2px solid #eb3b5a}
   .at{font-weight:600;font-size:15px}.ad{font-size:13px;color:#555;flex:1}
   .acmd{font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#1b1d28;color:#9fd3a6;border-radius:8px;padding:7px 10px}
+  .acmd div{white-space:pre-wrap;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}
   .arow{display:flex;gap:8px;align-items:center;justify-content:space-between}
   .arow .find{max-width:180px}
   .console{max-width:900px!important;height:75vh!important}
@@ -5035,8 +5046,6 @@ PAGE = r"""<!DOCTYPE html>
   #grid[data-isz=l],#cats[data-isz=l] .grid{grid-template-columns:repeat(auto-fill,minmax(116px,1fr))}
   #grid[data-isz=l] .app>.icon,#cats[data-isz=l] .app>.icon{width:84px;height:84px;font-size:36px}
   /* terminal */
-  .termcard{display:flex;align-items:center;gap:14px;background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px 18px;margin:0 0 18px;text-decoration:none}
-  .termcard .ti{font-size:30px}.termcard>span:nth-child(2){flex:1;display:flex;flex-direction:column}.termcard .tgo{font-size:26px;color:#999}
   .termwrap{display:flex;flex-direction:column;height:calc(100vh - 130px);background:#14161f;border-radius:14px;overflow:hidden}
   .tbar{display:flex;align-items:center;gap:6px;padding:8px 10px;background:#1f2230;flex-wrap:wrap}
   .tbar .btn{background:#2c3042;color:#dfe3f0}
@@ -5093,7 +5102,6 @@ PAGE = r"""<!DOCTYPE html>
   .cpcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
   .ifc table{width:100%}
   #cpMain>*+*{margin-top:14px}
-  #cpBack:not([hidden])~#vTerm .termwrap{height:calc(100vh - 182px)}
   @media (max-width:600px){
     .cpgrid{grid-template-columns:1fr 1fr;gap:10px}.cptile{padding:13px;min-height:116px;border-radius:16px}
     .cptile .cpi{font-size:26px}.cpcards{grid-template-columns:1fr}
@@ -5137,7 +5145,7 @@ PAGE = r"""<!DOCTYPE html>
   .pitem.sel{background:#eef2ff}
   .pitem .icon{width:32px;height:32px;font-size:14px;margin:0;border-radius:calc(var(--icon-radius) / 2);box-shadow:none;flex-shrink:0}
   .pitem .icon .dot,.pitem .icon .fav{display:none}
-  .pic{width:32px;text-align:center;font-size:20px;flex-shrink:0}
+  .pitem .pic{width:32px;text-align:center;font-size:20px;flex-shrink:0}
   .pl{flex:1;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .ph{font-size:12px;color:#888;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .pfoot{display:flex;gap:16px;padding:8px 16px;font-size:12px;color:#999;border-top:1px solid #eee}
@@ -5183,7 +5191,6 @@ PAGE = r"""<!DOCTYPE html>
     #grid[data-isz=s],#cats[data-isz=s] .grid{grid-template-columns:repeat(5,1fr)}#grid[data-isz=l],#cats[data-isz=l] .grid{grid-template-columns:repeat(3,1fr)}
     .termwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom));border-radius:10px}
     .chatwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom))}.msg{max-width:92%}
-    #cpBack:not([hidden])~#vTerm .termwrap{height:calc(100dvh - 202px - env(safe-area-inset-bottom))}
     .tkeys{display:flex}
     body.termview main{padding-left:6px;padding-right:6px}
     .subtabs{display:flex;overflow-x:auto;white-space:nowrap;scrollbar-width:none}.subtabs .pill{flex:none}
@@ -5230,7 +5237,6 @@ PAGE = r"""<!DOCTYPE html>
   </div>
 </header>
 <main>
-  <button class="pill" id="cpBack" hidden style="margin:0 0 16px" onclick="go('#/control')">‹ Control Panel</button>
   <section id="vApps">
     <div class="hero"><div class="clock"><div class="greet" id="greet" hidden></div><div id="time" class="clocktxt"></div><div id="date"></div></div><div class="wx" id="wx"></div></div>
     <div class="stats" id="stats"></div>
@@ -5245,7 +5251,6 @@ PAGE = r"""<!DOCTYPE html>
   <section id="vMon" hidden></section>
   <section id="vUpd" hidden></section>
   <section id="vSet" hidden></section>
-  <section id="vTools" hidden></section>
   <section id="vStore" hidden></section>
   <section id="vTerm" hidden></section>
   <section id="vCP" hidden></section>
@@ -5292,7 +5297,7 @@ function route(){
   if(parts[0]==='monitor'){ show('monitor'); openMonitor(parts[1]); }
   else if(parts[0]==='updates'){ show('updates'); $('#vUpd').innerHTML = '<div id="updMain"></div><div id="sched" style="margin-top:16px"></div>'; loadUpdates(); drawSchedule($('#sched')); }
   else if(parts[0]==='settings'){ show('settings'); openSettings(parts[1]); }
-  else if(parts[0]==='tools'){ show('tools'); openTools(); }
+  else if(parts[0]==='tools'){ location.replace('#/control/tools'); return; }
   else if(parts[0]==='store'){ if(parts[1]){ location.replace('#/docker'); return; } show('store'); openStore(); }
   else if(parts[0]==='docker'){ store.set('filter','docker'); location.replace('#/apps'); return; }
   else if(parts[0]==='terminal'){ show('terminal'); openTerminal(); }
@@ -5308,16 +5313,13 @@ function route(){
 }
 let INTRO_T;
 function intro(){ document.body.classList.add('intro'); clearTimeout(INTRO_T); INTRO_T = setTimeout(() => document.body.classList.remove('intro'), 900); }
-let CPBACK = null;   // the page a Control Panel tile opened, which gets a back button
 function show(view){
   if(VIEW !== view) intro();
-  if(view !== CPBACK) CPBACK = null;
-  $('#cpBack').hidden = !CPBACK;
   VIEW = view;
-  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', tools:'#vTools', store:'#vStore', terminal:'#vTerm', control:'#vCP', ai:'#vAI'};
+  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', store:'#vStore', terminal:'#vTerm', control:'#vCP', ai:'#vAI'};
   Object.entries(V).forEach(([k,sel]) => $(sel).hidden = k!==view);
   $('#nav').querySelectorAll('button[data-t]').forEach(b => b.classList.toggle('on', b.dataset.t===view));
-  $('#moreBtn').classList.toggle('on', ['updates','settings','tools','terminal','control','ai'].includes(view));
+  $('#moreBtn').classList.toggle('on', ['updates','settings','terminal','control','ai'].includes(view));
   window.scrollTo(0, 0);
   document.body.classList.toggle('termview', view==='terminal');
 }
@@ -5596,7 +5598,7 @@ function paletteItems(q){
   const pages = [['🏠','Home / Apps','#/apps'],['📊','Monitor (Task Manager)','#/monitor'],['📁','Files','#/files'],
     ['🛍️','App Store','#/store'],['🐳','Docker apps','#/docker'],['💻','Terminal','#/terminal'],['🤖','AI chat','#/ai'],['🎛️','Control Panel','#/control'],['👤','Users','#/control/users'],['🗂️','File sharing','#/control/shares'],
     ['🔌','Devices & drives','#/control/devices'],['🖥️','Hardware & power','#/control/hardware'],['🔧','Server commands','#/control/server'],['🌐','Network','#/control/network'],
-    ['🛡️','Security & firewall','#/control/security'],['📜','Logs','#/control/logs'],['🕐','Date & time','#/control/time'],['📋','Processes','#/monitor/processes'],['🧰','Tools','#/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
+    ['🛡️','Security & firewall','#/control/security'],['📜','Logs','#/control/logs'],['🕐','Date & time','#/control/time'],['📋','Processes','#/monitor/processes'],['🧰','All tools','#/control/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
   pages.forEach(([i,l,h]) => items.push({icon:i, label:l, hint:'Page', run:() => go(h)}));
   items.push({icon:'＋', label:'New container', hint:'Docker', run:() => newContainerDialog()});
   Object.entries(HOME.folders).forEach(([id,f]) => items.push({icon:'🗂️', label:f.name, hint:'Folder', run:() => { go('#/apps'); setTimeout(() => openFolder(id), 100); }}));
@@ -5950,18 +5952,18 @@ async function loadMonitor(){
       <div class="mh"><span class="ms">Total since boot: ↓ ${size(n.rx)} · ↑ ${size(n.tx)}</span>
         <button class="hide" data-net="${esc(n.key)}" aria-label="${off.has(n.key)?'Show':'Hide'} ${esc(app || dnet)}">${off.has(n.key)?'Show again':'Hide'}</button></div></div>`);
   });
-  s.disks.forEach(d => {
+  const disks = s.disks.map(d => {
     const id = 'disk:'+d.name, max = Math.max(1024*1024, ...(HIST['rd:'+d.name]||[]), ...(HIST['wr:'+d.name]||[])) * 1.15;
     CHARTS[id] = {series:[{key:'rd:'+d.name,label:'Read',color:C1},{key:'wr:'+d.name,label:'Write',color:C2}], fmt:rate};
     const dt = s.temps.find(t => t.chip==='nvme' && d.name.startsWith(t.dev + 'n'));
-    cards.push(`<div class="mcard"><div class="mh"><h3>Disk · ${esc(d.name)}</h3><span class="ms">${d.busy.toFixed(0)}% busy</span></div>
+    return `<div class="mcard"><div class="mh"><h3>Disk · ${esc(d.name)}</h3><span class="ms">${d.busy.toFixed(0)}% busy</span></div>
       <div class="ms">${esc(d.model)} · ${size(d.size)} · ${d.ssd?'SSD':'HDD'}${dt?` · ${dt.c.toFixed(0)}°C`:''}</div>
       ${legend([[C1,'Read',rate(d.read_rate)],[C2,'Write',rate(d.write_rate)]])}
-      ${chart(id, CHARTS[id].series, max, rate)}</div>`);
+      ${chart(id, CHARTS[id].series, max, rate)}</div>`;
   });
   if(Date.now() - PRESSED < 500) return;           // someone's tapping a button: replacing it now would lose the tap
   if($('#monCards')){
-    $('#monCards').innerHTML = cards.join(''); wireCharts($('#monCards'));
+    $('#monCards').innerHTML = cards.join(''); $('#monDisks').innerHTML = disks.join(''); wireCharts($('#vMon'));
     $('#monHid').hidden = !gone; $('#monHid').textContent = `🙈 ${gone} hidden`; $('#monHid').classList.toggle('on', NETSALL);
     drawLists(s);
   }
@@ -6021,8 +6023,8 @@ function openMonitor(tab){
       <button class="pill ${tab==='processes'?'on':''}" data-mt="processes">📋 Processes</button>
       <button class="pill" id="monHid" hidden></button></div>` + (tab==='performance'
     ? `<div id="monCards" class="mgrid"><div class="empty" style="color:#ccc">Loading…</div></div>
-      <div id="monLists" class="mgrid" hidden><details class="mcard"><summary id="monHot"></summary><div id="monTemps"></div></details>
-        <div class="mcard" id="monStore"></div><div class="mcard" id="monFans"></div></div>`
+      <div id="monLists" class="mgrid" hidden><div id="monDisks"></div><div class="mcard" id="monFans"></div>
+        <details class="mcard"><summary id="monHot"></summary><div id="monTemps"></div></details><div class="mcard" id="monStore"></div></div>`
     : `<div class="card"><div class="bar"><b style="flex:1">Processes <span class="ms" id="procCount"></span></b>
       <input class="find" id="pFind" placeholder="Search processes…" style="max-width:260px"></div><div id="procs"><div class="empty">Loading…</div></div></div>`);
   $('#vMon').querySelectorAll('[data-mt]').forEach(b => b.onclick = () => go('#/monitor' + (b.dataset.mt==='processes' ? '/processes' : '')));
@@ -6258,7 +6260,7 @@ async function setLook(el){
       <label class="wp color ${L.wallpaper==='color'?'on':''}" title="Solid color" style="background:${L.color}"><input type="color" id="solid" value="${L.color}"></label>
       <button class="wp pic ${L.wallpaper==='image'?'on':''}" id="pic" title="Your own picture" ${L.image?`style="background:url('wallpaper?t=${Date.now()}') center/cover"`:''}>${L.image?'':'＋<br><small>Your picture</small>'}</button>
     </div>
-    <div class="srow"><button class="btn" id="upPic">🖼 Upload a picture…</button><input type="file" id="picFile" accept="image/*" hidden>
+    <div class="srow"><button class="btn" id="upPic">🖼 Upload a picture…</button>${L.image?'<button class="btn" id="rmPic">🗑 Delete picture</button>':''}<input type="file" id="picFile" accept="image/*" hidden>
       <span class="ms">PNG, JPG, GIF or WebP, up to 25 MB</span></div>
     <div class="srow" ${L.wallpaper==='image'?'':'hidden'} id="dimRow"><span>Darken picture</span><input type="range" id="dim" min="0" max="85" value="${L.dim}"><span id="dimV">${L.dim}%</span></div>
     <h3>Accent color</h3>
@@ -6279,6 +6281,7 @@ async function setLook(el){
   $('#solid').onchange = e => save({wallpaper:'color', color:e.target.value});
   $('#pic').onclick = () => L.image ? save({wallpaper:'image'}) : $('#picFile').click();
   $('#upPic').onclick = () => $('#picFile').click();
+  if($('#rmPic')) $('#rmPic').onclick = () => confirm('Delete your uploaded picture?') && save({image:''});
   $('#picFile').onchange = async e => {
     const f = e.target.files[0]; if(!f) return;
     toast('Uploading picture…');
@@ -6322,7 +6325,7 @@ async function setTerminal(el){
   let t; try { t = await call('api/terminal'); } catch(e){ return toast(e.message, true); }
   el.innerHTML = `<div class="card settings">
     <h3>💻 Terminal</h3>
-    <p>A real command line in the dashboard (Tools → Terminal), like connecting with SSH. It's off until you turn it on.</p>
+    <p>A real command line in the dashboard (💻 Terminal in the menu), like connecting with SSH. It's off until you turn it on.</p>
     <div class="trow"><span><b>Terminal</b><span class="ms">${t.enabled ? `On · logs in as <b>${esc(t.user)}</b>${t.open ? ` · ${t.open} open now` : ''}` : 'Off'}</span></span>
       <span class="status" style="background:${t.enabled?'#2ecc71':'#95a5a6'};color:#fff">${t.enabled?'on':'off'}</span></div>
     ${t.login ? `
@@ -6472,13 +6475,13 @@ async function sendChat(){
   }
 }
 
-/* ---------- one-click commands (app Actions tab + Tools page) ---------- */
+/* ---------- one-click commands (app Actions tab + Control Panel) ---------- */
 function drawActions(el, actions, runBody){
   const groups = [...new Set(actions.map(a => a.group))];
   el.innerHTML = groups.map(g => `<h3 class="agroup">${esc(g)}</h3><div class="agrid">${actions.filter(a => a.group===g).map(a => `
     <div class="acard ${a.danger?'danger':''}">
       <div class="at">${esc(a.title)}</div><div class="ad">${esc(a.desc)}</div>
-      <div class="acmd" title="The Linux command this runs">${a.cmds.map(c => `<div>$ ${esc(c)}</div>`).join('')}</div>
+      <div class="acmd" title="The Linux command this runs:\n${esc(a.cmds.join('\n'))}"><div>${a.cmds.map(c => '$ ' + esc(c)).join('\n')}</div></div>
       <div class="arow">${a.param ? `<input class="find" data-param="${a.id}" value="${esc(a.param.default)}" placeholder="${esc(a.param.label)}" title="${esc(a.param.label)}">` : '<span></span>'}
         <button class="btn ${a.danger?'red':'blue'}" data-run="${a.id}">${a.danger?'⚠ ':'▶ '}Run</button></div>
     </div>`).join('')}</div>`).join('');
@@ -6519,12 +6522,11 @@ async function loadAppActions(){
         sub.innerHTML = '<div class="actions"></div>'; drawActions(sub.firstChild, r.actions, {kind:CUR.kind, name:CUR.name}); }
   catch(e){ sub.innerHTML = `<div class="card"><div class="empty">${esc(e.message)}</div></div>`; }
 }
-async function openTools(){
-  $('#vTools').innerHTML = '<div class="empty" style="color:#ccc">Loading…</div>';
+async function drawTools(el){
   try { const r = await call('api/tools');
-        $('#vTools').innerHTML = (r.root ? '' : '<div class="banner warn">The dashboard isn\'t running with sudo, so many of these will say "permission denied".</div>') + '<a class="termcard" href="#/terminal"><span class="ti">💻</span><span><b>Terminal</b><span class="ms">A real command line, like SSH</span></span><span class="tgo">›</span></a><div id="tsCard"></div><div class="actions"></div>';
-        drawTailscale($('#tsCard'));
-        drawActions($('#vTools .actions'), r.actions, {tool:true}); }
+        el.innerHTML = (r.root ? '' : '<div class="banner warn">The dashboard isn\'t running with sudo, so many of these will say "permission denied".</div>') + '<div id="tsCard"></div><div class="actions"></div>';
+        drawTailscale(el.querySelector('#tsCard'));
+        drawActions(el.querySelector('.actions'), r.actions, {tool:true}); }
   catch(e){ toast(e.message, true); }
 }
 
@@ -6793,7 +6795,7 @@ async function drawSchedule(el){
 }
 let SCHEDTIMER;
 
-/* ---------- tailscale card on the Tools page ---------- */
+/* ---------- tailscale card (Control Panel: Network and All tools) ---------- */
 async function drawTailscale(el){
   let t; try { t = await call('api/tailscale'); } catch(e){ return; }
   if(!t.installed){ el.innerHTML = ''; return; }
@@ -6932,18 +6934,18 @@ async function setCategory(){
 
 /* ---------- control panel ---------- */
 const CPT = [['users','👤','Users','Accounts, passwords and admins'],['shares','🗂️','File sharing','Shared folders for Windows, Mac and phones'],
-  ['devices','🔌','Devices & drives','Disks, USB and cards'],['terminal','💻','Terminal','A command line, like SSH','#/terminal'],
+  ['devices','🔌','Devices & drives','Disks, USB and cards'],
   ['hardware','🖥️','Hardware & power','Your machine, restart and shut down'],['server','🔧','Server commands','Handy commands for this machine'],['network','🌐','Network','Addresses, server name, Tailscale'],
-  ['security','🛡️','Security','Firewall, SSH and sign-in attempts'],['updates','⬆️','Updates','System and app updates','#/updates'],
+  ['security','🛡️','Security','Firewall, SSH and sign-in attempts'],
   ['logs','📜','Logs','Errors and system messages'],['time','🕐','Date & time','Time zone and clock sync'],
-  ['docker','🐳','Docker','Containers and compose apps'],['tools','🧰','All tools','Every one-click command','#/tools'],
-  ['settings','⚙️','Dashboard settings','Home screen, look and profile','#/settings']];
+  ['docker','🐳','Docker','Containers and compose apps'],['tools','🧰','All tools','Every one-click command']];
 async function openControl(sec){
   if(!sec) return drawCPHome();
-  const t = CPT.find(x => x[0]===sec); if(!t || t[4]) return go(t ? t[4] : '#/control');
+  const t = CPT.find(x => x[0]===sec); if(!t) return go('#/control');
   $('#vCP').innerHTML = `<button class="pill" style="margin:0 0 16px" onclick="go('#/control')">‹ Control Panel</button>
     <div class="cphead"><span class="cpi">${t[1]}</span><div><h2>${esc(t[2])}</h2><p>${esc(t[3])}</p></div></div><div id="cpBody"><div class="empty" style="color:#ccc">Loading…</div></div>`;
   if(sec==='docker') return drawStacks($('#cpBody'));
+  if(sec==='tools') return drawTools($('#cpBody'));
   let r; try { r = await call('api/cp?s='+sec); } catch(e){ $('#cpBody').innerHTML = `<div class="card"><div class="empty">${esc(e.message)}</div></div>`; return; }
   if(VIEW!=='control') return;
   const body = $('#cpBody');
@@ -6953,14 +6955,13 @@ async function openControl(sec){
   if(r.actions.length) drawActions($('#cpActs'), r.actions, {cp:sec});
 }
 async function drawCPHome(){
-  $('#vCP').innerHTML = `<div class="cpgrid">${CPT.map(([id,i,l,d,h]) => `<a class="cptile" href="${h || '#/control/'+id}" data-id="${id}" ${h ? `onclick="CPBACK='${h.slice(2)}'"` : ''}>
+  $('#vCP').innerHTML = `<div class="cpgrid">${CPT.map(([id,i,l,d]) => `<a class="cptile" href="#/control/${id}" data-id="${id}">
       <span class="cpi">${i}</span><b>${esc(l)}</b><span class="ms">${esc(d)}</span><span class="cpsub" id="cps_${id}"></span></a>`).join('')}</div>`;
   let o; try { o = await call('api/cp?s=overview'); } catch(e){ return; }
   const set = (id, t) => { const e = $('#cps_'+id); if(e) e.textContent = t; };
   set('users', `${o.users} account${o.users!==1?'s':''}`); set('shares', o.shares===null ? 'Not installed' : `${o.shares} shared folder${o.shares!==1?'s':''}`);
   set('devices', `${o.disks} drive${o.disks!==1?'s':''}`); set('network', o.ip || ''); set('security', o.ufw_on ? '🟢 Firewall on' : '⚪ Firewall off');
-  set('updates', o.updates ? `${o.updates} waiting` : 'Up to date ✓'); set('time', o.tz); set('hardware', o.mem + ' memory');
-  set('terminal', o.terminal ? 'On' : 'Off');
+  set('time', o.tz); set('hardware', o.mem + ' memory');
 }
 function formDialog(title, fields, submit, okText='Save'){
   const m = document.createElement('div'); m.className = 'modal';
@@ -7046,8 +7047,6 @@ const CPV = {
   hardware(el, r){
     el.innerHTML = (r.reboot ? '<div class="banner warn">🔁 Updates are waiting for a restart.</div>' : '') +
       `<div class="card"><table>${r.info.map(([k,v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table></div>
-      ${r.temps.length ? `<div class="card" style="margin-top:14px"><div class="bar"><b>Temperatures</b></div><table class="temps">${r.temps.map(t => { const [,c,l] = tempState(t);
-        return `<tr><td>${esc(t.chip)} <span class="ms">${esc(t.label!==t.chip?t.label:'')}</span></td><td><b>${t.c.toFixed(0)}°C</b></td><td style="color:${c}">${l}</td></tr>`; }).join('')}</table></div>` : ''}
       ${r.batteries.map(b => `<div class="banner">🔋 ${esc(b.name)}: ${esc(b.pct)}% · ${esc(b.status)}</div>`).join('')}`;
   },
   network(el, r, again){

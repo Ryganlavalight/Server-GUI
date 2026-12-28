@@ -21,9 +21,8 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **🎛️ Control Panel:** Users (add, password, admin, lock, delete), File sharing (Samba shares),
   Devices & drives, Hardware & power, Network (server name, addresses, Tailscale), Security
   (firewall rules, SSH, failed sign-ins), Logs, Date & time, Docker, **🔧 Server commands** (processor,
-  memory sticks, graphics card, cable speed, slow startup, scheduled tasks, big files, RAID / ZFS health),
-  plus shortcuts to Terminal, Updates and Tools
-- **Tools:** everyday server commands: health check, failed services, kernel warnings, disk health,
+  memory sticks, graphics card, cable speed, slow startup, scheduled tasks, big files, RAID / ZFS health)
+- **🧰 All tools (in the Control Panel):** everyday server commands: health check, failed services, kernel warnings, disk health,
   biggest folders, cleanup, IP addresses, open ports, ping, firewall, who's logged in, restart/shut down.
   Every button shows the real Linux command it runs, so you learn them as you go.
 - **Monitor:** a Task Manager: CPU (per core), memory, network, disks, storage with live graphs,

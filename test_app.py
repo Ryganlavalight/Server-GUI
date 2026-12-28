@@ -201,6 +201,17 @@ class ReviewFixes(unittest.TestCase):
             self.assertEqual(os.listdir(d), ["config.json"])         # and no half copy is left behind
             self.assertEqual(os.stat(f).st_mode & 0o777, 0o600)       # settings hold passwords and tokens
 
+    def test_delete_the_uploaded_wallpaper(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(app, "CONFIG_PATH", d + "/config.json"):
+            app.save_avatar(b"\x89PNG me")
+            self.assertEqual(app.save_wallpaper(b"\x89PNG hills")["wallpaper"], "image")
+            look = app.save_look({"image": ""})
+            self.assertEqual((look["wallpaper"], look["image"]), ("night", ""))      # it was in use, so back to the default
+            self.assertEqual(sorted(os.listdir(d)), ["appearance.json", "avatar.png"])      # and only that picture is gone
+            app.save_wallpaper(b"\x89PNG hills")
+            app.save_look({"wallpaper": "ocean"})
+            self.assertEqual(app.save_look({"image": ""})["wallpaper"], "ocean")     # not in use: the look stays
+
     def test_rename_a_link_not_its_folder(self):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, "movies"))
