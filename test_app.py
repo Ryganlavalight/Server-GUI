@@ -182,14 +182,15 @@ class ReviewFixes(unittest.TestCase):
     def test_boot_animation_loads_before_signing_in(self):
         h = app.Handler.__new__(app.Handler)
         h.path, h.command, h.headers, sent = "/rygan-boot.js", "GET", {"Host": "localhost"}, []
-        h.send = lambda code, body, ctype="": sent.append((code, body, ctype))
+        h.send = lambda code, body, ctype="", cache="": sent.append((code, body, ctype))
         old, app.CONFIG = app.CONFIG, {"hash": "set"}
         try:
             h.handle_api(lambda: self.fail("not public"))
         finally:
             app.CONFIG = old
         self.assertEqual(sent, [(200, app.BOOT_JS, "text/javascript; charset=utf-8")])
-        self.assertIn('src="rygan-boot.js"', app.LOGIN_PAGE)
+        h.login_page()
+        self.assertIn(f'src="rygan-boot.js?v={app.BOOT_V}"', sent[-1][1])
 
     def test_failed_save_keeps_the_old_settings(self):
         with tempfile.TemporaryDirectory() as d:
