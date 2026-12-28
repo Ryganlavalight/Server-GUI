@@ -27,7 +27,8 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   biggest folders, cleanup, IP addresses, open ports, ping, firewall, who's logged in, restart/shut down.
   Every button shows the real Linux command it runs, so you learn them as you go.
 - **Monitor:** a Task Manager: CPU (per core), memory, network, disks, storage with live graphs,
-  every temperature sensor and every fan (**✎ Name** a fan, or mute its alert); a Processes tab where you can end tasks (hold Shift to force kill)
+  temperatures (tap the box for every sensor) and every fan (**✎ Name** a fan, or mute its alert). **Hide** a network
+  you don't need; **🙈 hidden** at the top brings it back. Docker's networks go by the app's name; a Processes tab where you can end tasks (hold Shift to force kill)
 - **💻 Terminal:** a real shell in the browser (like SSH), with extra keys on the phone (Esc, Tab, Ctrl, arrows).
   Off until you turn it on in Settings with your password; logs in as your normal account
 - **🛍️ App Store:** 25 popular self-hosted apps (Jellyfin, Plex, Pi-hole, Nextcloud, Immich, Syncthing,

@@ -50,7 +50,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.9"
+VERSION = "0.9.10"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -415,7 +415,7 @@ def temperatures():
             if part == "motherboard" and re.search("CPU|TSI|PECI", label):
                 part, high = "CPU", 0        # the board's view of the CPU; its limit is a preset, not the CPU's own
             temps.append({"id": f"{hw}/{n}", "chip": chip, "dev": dev, "label": label, "c": round(c, 1), "part": part,
-                          "high": round(high) if 40 <= high <= 125 else None,     # some drives claim a 65262°C limit
+                          "high": round(high) if 40 <= high < 120 else None,      # some drives claim 65262°C, some boards 125°C
                           "off": "nothing connected" if label.startswith("AUXTIN") else
                           "not reporting" if c <= 0 else "impossible reading" if c >= 120 else ""})
     for t in temps:                          # two drives of the same model: add nvme0, nvme1
@@ -573,6 +573,46 @@ def processes(dt, prev, clk):
     return procs, now
 
 
+NETS = {"for": [], "at": 0, "names": {}}
+NETS_LOCK = threading.Lock()
+
+
+def read_net_names(cards):
+    """What's behind Docker's network cards, because names like veth1a2b3c4 are made up again whenever an app restarts:
+    {"veth1a2b3c4": "jellyfin@media_default", "br-5d6e7f8a9b0c": "@media_default"}, the app and its Docker network."""
+    sysnet = "/sys/class/net"
+    code, out, _ = run_full(["docker", "network", "ls", "--format", "{{.ID}}\t{{.Name}}"], timeout=3)
+    if code:                                                    # a stuck Docker mustn't hold up the page
+        return {}
+    nets = {"docker0" if name == "bridge" else "br-" + i: name for i, name in
+            (line.split("\t") for line in out.splitlines())}
+    names = {n: "@" + nets[n] for n in cards if n in nets}
+    ends = {i: n for n in cards if n.startswith("veth") and (i := read(f"{sysnet}/{n}/ifindex").strip())}
+    ids = run_full(["docker", "ps", "-q"], timeout=3)[1].split()
+    for line in run_full(["docker", "inspect", "-f", "{{.State.Pid}}\t{{.HostConfig.NetworkMode}}\t{{.Name}}", *ids],
+                         timeout=3)[1].splitlines():
+        pid, mode, app = line.split("\t")
+        if mode == "host" or mode.startswith("container:"):     # uses someone else's network card
+            continue
+        for f in glob.glob(f"/proc/{pid}/root{sysnet}/*/iflink"):       # a card in the app says which card here it's tied to
+            n = ends.get(read(f).strip())
+            if n:
+                bridge = os.path.basename(os.path.realpath(f"{sysnet}/{n}/master"))
+                names[n] = f"{app.strip('/')}@{nets.get(bridge, bridge)}"
+    return names
+
+
+def net_names(cards):
+    """read_net_names() for the network cards there are now. It only asks Docker again when a card comes or goes."""
+    cards = sorted(n for n in cards if n.startswith(("br-", "docker", "veth")))
+    with NETS_LOCK:
+        known = {n: NETS["names"][n] for n in cards if n in NETS["names"]}
+        starting = len(known) < len(cards) and time.time() - NETS["at"] > 10     # an app was still starting: look again
+        if cards != NETS["for"] or starting:
+            NETS.update({"for": cards, "names": {**known, **read_net_names(cards)}, "at": time.time()})
+        return NETS["names"]
+
+
 def system_info(with_procs=False):
     with MON_LOCK:
         t = time.time()
@@ -681,6 +721,9 @@ def system_info(with_procs=False):
     if procs is not None:
         out["procs"] = sorted(procs, key=lambda p: (-p["cpu"], -p["mem"]))[:150]
         out["proc_count"] = len(procs)
+        names = net_names([n["name"] for n in nets])
+        for n in nets:
+            n["key"] = names.get(n["name"], n["name"])
     return out
 
 
@@ -2296,13 +2339,15 @@ PREF_CHOICES = {"font": ("light", "bold", "rounded", "serif", "mono"), "size": (
 
 
 def clean_prefs(p, key_re):
-    """Home screen choices from Settings: what to show, the clock's style, apps to hide."""
+    """Home screen choices from Settings: what to show, the clock's style, apps to hide. And the Monitor page's
+    network boxes to hide, by net_names()."""
     show = p.get("show") if isinstance(p.get("show"), dict) else {}
     clock = p.get("clock") if isinstance(p.get("clock"), dict) else {}
+    keys = lambda field, rx: [k for k in p[field] if isinstance(k, str) and rx.fullmatch(k)][:2000] \
+        if isinstance(p.get(field), list) else []
     out = {"show": {k: bool(show[k]) for k in PREF_SHOW if k in show},
            "clock": {k: clock[k] for k, ok in PREF_CHOICES.items() if clock.get(k) in ok},
-           "hidden": [k for k in p.get("hidden", []) if isinstance(k, str) and key_re.fullmatch(k)][:2000]
-           if isinstance(p.get("hidden"), list) else [],
+           "hidden": keys("hidden", key_re), "nets": keys("nets", re.compile(".{1,200}")),
            "isize": p.get("isize") if p.get("isize") in ("s", "m", "l") else "m"}
     out["clock"].update({k: bool(clock[k]) for k in ("h24", "secs") if k in clock})
     return out
@@ -2334,7 +2379,8 @@ def save_home(new):
             if not cur:
                 h["apps"].pop(k, None)
     if isinstance(new.get("prefs"), dict):
-        h["prefs"] = clean_prefs(new["prefs"], key_re)
+        # a page left open since before "nets" existed doesn't send it: keep what's saved
+        h["prefs"] = clean_prefs({"nets": h["prefs"].get("nets"), **new["prefs"]}, key_re)
     if isinstance(new.get("weather"), dict):
         w = new["weather"]
         try:
@@ -4843,6 +4889,15 @@ PAGE = r"""<!DOCTYPE html>
   .stat.link{cursor:pointer}
   .mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px}
   .mcard{background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px 16px}
+  .mcard.off{opacity:.6}
+  #monLists{align-items:start;margin-top:16px}      /* lists of any length: a long one mustn't stretch the others */
+  #monLists details{padding:0}#monLists summary{display:block;padding:14px 16px;cursor:pointer}
+  #monLists summary::-webkit-details-marker{display:none}
+  #monLists summary .mrow{margin-top:9px}
+  #monLists [open]{grid-column:1/-1}#monLists [open] .more,#monLists details:not([open]) .less{display:none}
+  #monTemps{columns:280px;column-gap:32px;padding:0 16px 14px}
+  #monTemps table{table-layout:fixed;break-inside:avoid}
+  .hide{border:0;background:none;color:#666;font-size:12px;cursor:pointer;padding:10px 12px;margin:-10px -12px}.hide:hover{color:#222;text-decoration:underline}
   .mh{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
   .mh h3{margin:0;font-size:15px}.big{font-size:22px;font-weight:700}.big small{font-size:13px;color:#888;font-weight:400}
   .chart{position:relative;margin:10px 0 4px}
@@ -5138,7 +5193,7 @@ PAGE = r"""<!DOCTYPE html>
     .app{font-size:11px;padding:4px 0}
     .apphead{gap:12px}.apphead h2{font-size:20px}
     .apphead .acts{width:100%}.apphead .acts .btn{flex:1;text-align:center;padding:10px 6px}
-    .subtabs{display:flex;overflow-x:auto;gap:6px}.subtabs .pill{margin:0;white-space:nowrap}
+    .subtabs{display:flex;overflow-x:auto;gap:6px}.subtabs .pill{margin:0;white-space:nowrap}#vMon .subtabs .pill{padding:8px 12px}
     .mgrid,.agrid{grid-template-columns:1fr}
     .modal{padding:0}
     .modal .card{height:100%;max-height:none;border-radius:0;padding-top:env(safe-area-inset-top)}
@@ -5862,7 +5917,7 @@ function tempState(t){ const hot = t.high ? t.high - 5 : 85, warm = t.high ? t.h
   return t.c >= hot ? ['hot','#d63031','▲ Hot'] : t.c >= warm ? ['warm','#c77c02','● Warm'] : ['ok','#1e8e3e','✓ OK']; }
 
 /* ---------- task manager / monitor ---------- */
-let MONTIMER = null, PSORT = store.get('psort', ['cpu', -1]);
+let MONTIMER = null, PSORT = store.get('psort', ['cpu', -1]), PRESSED = 0, NETSALL = false;   // NETSALL: hidden network boxes too
 async function loadMonitor(){
   let s; try { s = await call('api/system'); } catch(e){ return; }
   if(VIEW!=='monitor') return;
@@ -5882,13 +5937,18 @@ async function loadMonitor(){
     <div class="ms">${pctf(s.mem_used/s.mem_total*100)} used · ${size(s.mem_total - s.mem_used)} available · ${size(s.mem_cached)} cache</div>
     ${chart('mem', CHARTS.mem.series, 100, pctf)}
     ${s.swap_total ? `<div class="ms">Swap ${size(s.swap_used)} of ${size(s.swap_total)}</div><div class="meter lt"><div style="width:${s.swap_used/s.swap_total*100}%;background:${C1}"></div></div>` : '<div class="ms">No swap</div>'}</div>`);
-  s.net.filter(n => n.up || n.rx).forEach(n => {
+  const off = new Set(P().nets), nets = s.net.filter(n => n.up || n.rx), gone = nets.filter(n => off.has(n.key)).length;
+  if(!gone) NETSALL = false;
+  nets.filter(n => NETSALL || !off.has(n.key)).forEach(n => {
     const id = 'net:'+n.name, max = Math.max(1024, ...(HIST['rx:'+n.name]||[]), ...(HIST['tx:'+n.name]||[])) * 1.15;
     CHARTS[id] = {series:[{key:'rx:'+n.name,label:'Download',color:C1},{key:'tx:'+n.name,label:'Upload',color:C2}], fmt:rate};
-    cards.push(`<div class="mcard"><div class="mh"><h3>Network · ${esc(n.name)}</h3><span class="ms">${n.up?'connected':'down'}${n.speed>0?` · ${n.speed>=1000?n.speed/1000+' Gb/s':n.speed+' Mb/s'}`:''}</span></div>
+    const [app, dnet] = n.key.split('@');         // Docker's: "app@network", or "@network" for the network itself
+    cards.push(`<div class="mcard${off.has(n.key)?' off':''}"><div class="mh"><h3>Network · ${esc(app || dnet)}</h3><span class="ms">${n.up?dnet?'':'connected':'down'}${!dnet && n.speed>0?` · ${n.speed>=1000?n.speed/1000+' Gb/s':n.speed+' Mb/s'}`:''}</span></div>
+      ${dnet ? `<div class="ms">Docker ${app ? `app on ${esc(dnet)}` : 'network'}</div>` : ''}
       ${legend([[C1,'↓ Download',rate(n.rx_rate)],[C2,'↑ Upload',rate(n.tx_rate)]])}
       ${chart(id, CHARTS[id].series, max, rate)}
-      <div class="ms">Total since boot: ↓ ${size(n.rx)} · ↑ ${size(n.tx)}</div></div>`);
+      <div class="mh"><span class="ms">Total since boot: ↓ ${size(n.rx)} · ↑ ${size(n.tx)}</span>
+        <button class="hide" data-net="${esc(n.key)}" aria-label="${off.has(n.key)?'Show':'Hide'} ${esc(app || dnet)}">${off.has(n.key)?'Show again':'Hide'}</button></div></div>`);
   });
   s.disks.forEach(d => {
     const id = 'disk:'+d.name, max = Math.max(1024*1024, ...(HIST['rd:'+d.name]||[]), ...(HIST['wr:'+d.name]||[])) * 1.15;
@@ -5899,25 +5959,38 @@ async function loadMonitor(){
       ${legend([[C1,'Read',rate(d.read_rate)],[C2,'Write',rate(d.write_rate)]])}
       ${chart(id, CHARTS[id].series, max, rate)}</div>`);
   });
-  cards.push(`<div class="mcard"><div class="mh"><h3>Storage</h3></div>${s.mounts.map(m => { const p = m.used/m.total*100;
+  if(Date.now() - PRESSED < 500) return;           // someone's tapping a button: replacing it now would lose the tap
+  if($('#monCards')){
+    $('#monCards').innerHTML = cards.join(''); wireCharts($('#monCards'));
+    $('#monHid').hidden = !gone; $('#monHid').textContent = `🙈 ${gone} hidden`; $('#monHid').classList.toggle('on', NETSALL);
+    drawLists(s);
+  }
+  if($('#procs')) drawProcs(s); else LASTSYS = s;
+}
+function drawLists(s){
+  const all = [...s.temps, ...s.temps_off], cap = p => esc(p[0].toUpperCase() + p.slice(1));
+  const parts = [...new Set(all.map(t => t.part))].sort((a,b) => a.localeCompare(b));
+  $('#monHot').innerHTML = `<div class="mh"><h3>Temperatures</h3><span class="ms"><span class="more">Show all ${all.length} ▾</span><span class="less">Show less ▴</span></span></div>
+    <div class="more">${parts.map(p => { const own = s.temps.filter(t => t.part===p); if(!own.length) return '';
+      const t = own.reduce((a,b) => b.c>a.c?b:a), [k,c,l] = tempState(t);           // the part's hottest sensor
+      return `<div class="mrow"><span>${cap(p)}</span><b${k==='ok'?'':` style="color:${c}"`}>${k==='ok'?'':l+' '}${t.c.toFixed(0)}°C</b></div>`; }).join('')
+      || '<div class="ms" style="padding:8px 0">No temperature sensors found.</div>'}</div>`;
+  $('#monTemps').innerHTML = parts.map(p => `<table class="temps"><colgroup><col style="width:42%"><col style="width:31%"><col></colgroup>
+    <tr><th colspan="3">${cap(p)}</th></tr>${all.filter(t => t.part===p).map(t => { const [,c,l] = tempState(t);
+      return t.off ? `<tr class="off"><td>${esc(t.label)}</td><td>${t.c.toFixed(0)}°C</td><td>${esc(t.off)}</td></tr>`
+        : `<tr><td>${esc(t.label)}</td><td><b>${t.c.toFixed(0)}°C</b>${t.high?` <span class="ms">limit ${t.high}°</span>`:''}</td><td style="color:${c}">${l}</td></tr>`; }).join('')}</table>`).join('');
+  $('#monStore').innerHTML = `<div class="mh"><h3>Storage</h3></div>${s.mounts.map(m => { const p = m.used/m.total*100;
     const c = p>90?'#d63031':p>75?'#c77c02':C1;
     return `<div class="mount"><div class="mrow"><b>${esc(m.mount)}</b><span>${size(m.total-m.used)} free of ${size(m.total)}</span></div>
-      <div class="meter lt"><div style="width:${p}%;background:${c}"></div></div><div class="ms">${esc(m.dev)} · ${esc(m.fs)} · ${pctf(p)} used${p>90?' · ▲ almost full':''}</div></div>`; }).join('')}</div>`);
-  const all = [...s.temps, ...s.temps_off], cap = p => esc(p[0].toUpperCase() + p.slice(1));
-  cards.push(`<div class="mcard"><div class="mh"><h3>Temperatures</h3></div>${all.length ? `<table class="temps">${[...new Set(all.map(t => t.part))].map(p =>
-    `<tr><th colspan="3">${cap(p)}</th></tr>` + all.filter(t => t.part===p).map(t => { const [,c,l] = tempState(t);
-      return t.off ? `<tr class="off"><td>${esc(t.label)}</td><td>${t.c.toFixed(0)}°C</td><td>${esc(t.off)}</td></tr>`
-        : `<tr><td>${esc(t.label)}</td><td><b>${t.c.toFixed(0)}°C</b>${t.high?` <span class="ms">limit ${t.high}°</span>`:''}</td><td style="color:${c}">${l}</td></tr>`; }).join('')).join('')}</table>`
-    : '<div class="ms" style="padding:8px 0">No temperature sensors found.</div>'}</div>`);
-  cards.push(`<div class="mcard"><div class="mh"><h3>Fans</h3></div>${s.fans.length ? `<table class="temps">${s.fans.map(f =>
+      <div class="meter lt"><div style="width:${p}%;background:${c}"></div></div><div class="ms">${esc(m.dev)} · ${esc(m.fs)} · ${pctf(p)} used${p>90?' · ▲ almost full':''}</div></div>`; }).join('')}`;
+  $('#monFans').innerHTML = `<div class="mh"><h3>Fans</h3></div>${s.fans.length ? `<table class="temps">${s.fans.map(f =>
     `<tr class="${f.speed?'':'off'}"><td>${esc(f.name)}${f.name!==f.label?` <span class="ms">${esc(f.label)}</span>`:''}</td>
       <td><b>${f.speed.toFixed(0)} ${f.unit}</b>${f.speed?'':'<div class="ms">not spinning</div>'}</td>
       <td class="pa"><button class="btn sm" data-fan="${esc(f.key)}" data-n="${esc(f.name)}" aria-label="Name ${esc(f.name)}">✎ Name</button>
         <button class="btn sm" data-mute="${esc(f.key)}" data-on="${f.mute?1:''}" title="${f.mute?'Alerts are off for this fan':'You get an alert if this fan stops'}">${f.mute?'🔕 Muted':'🔔 Alerts'}</button></td></tr>`).join('')}</table>` : ''}
     ${s.fans.some(f => f.unit==='RPM') ? '' : `<div class="ms" style="padding:8px 0">No case fans found. On most ASUS boards, these two commands turn on the motherboard's sensors, now and at every start:
-      <pre class="cmds">sudo modprobe nct6775\necho nct6775 | sudo tee /etc/modules-load.d/nct6775.conf</pre></div>`}</div>`);
-  if($('#monCards')){ $('#monCards').innerHTML = cards.join(''); wireCharts($('#monCards')); }
-  if($('#procs')) drawProcs(s); else LASTSYS = s;
+      <pre class="cmds">sudo modprobe nct6775\necho nct6775 | sudo tee /etc/modules-load.d/nct6775.conf</pre></div>`}`;
+  $('#monLists').hidden = false;
 }
 function drawProcs(s){
   const q = ($('#pFind')?.value || '').toLowerCase();
@@ -5945,13 +6018,21 @@ let LASTSYS = null;
 function openMonitor(tab){
   tab = tab==='processes' ? 'processes' : 'performance';
   $('#vMon').innerHTML = `<div class="subtabs"><button class="pill ${tab==='performance'?'on':''}" data-mt="performance">📈 Performance</button>
-      <button class="pill ${tab==='processes'?'on':''}" data-mt="processes">📋 Processes</button></div>` + (tab==='performance'
-    ? `<div id="monCards" class="mgrid"><div class="empty" style="color:#ccc">Loading…</div></div>`
+      <button class="pill ${tab==='processes'?'on':''}" data-mt="processes">📋 Processes</button>
+      <button class="pill" id="monHid" hidden></button></div>` + (tab==='performance'
+    ? `<div id="monCards" class="mgrid"><div class="empty" style="color:#ccc">Loading…</div></div>
+      <div id="monLists" class="mgrid" hidden><details class="mcard"><summary id="monHot"></summary><div id="monTemps"></div></details>
+        <div class="mcard" id="monStore"></div><div class="mcard" id="monFans"></div></div>`
     : `<div class="card"><div class="bar"><b style="flex:1">Processes <span class="ms" id="procCount"></span></b>
       <input class="find" id="pFind" placeholder="Search processes…" style="max-width:260px"></div><div id="procs"><div class="empty">Loading…</div></div></div>`);
   $('#vMon').querySelectorAll('[data-mt]').forEach(b => b.onclick = () => go('#/monitor' + (b.dataset.mt==='processes' ? '/processes' : '')));
-  if($('#monCards')) $('#monCards').onclick = async e => {       // the cards are redrawn every 2 seconds, so listen here
-    const b = e.target.closest('[data-fan],[data-mute]'); if(!b) return;
+  NETSALL = false;
+  $('#monHid').onclick = () => { NETSALL = !NETSALL; loadMonitor(); };
+  $('#vMon').onpointerdown = () => PRESSED = Date.now();
+  $('#vMon').onclick = async e => {       // the boxes are redrawn every 2 seconds, so listen here
+    PRESSED = 0;
+    const b = e.target.closest('[data-fan],[data-mute],[data-net]'); if(!b) return;
+    if(b.dataset.net){ const h = new Set(P().nets), k = b.dataset.net; h.delete(k) || h.add(k); savePrefs({nets:[...h]}); return loadMonitor(); }
     const body = b.dataset.mute ? {key:b.dataset.mute, mute:!b.dataset.on} : {key:b.dataset.fan, name:prompt('Name for this fan (for example CPU_FAN). Leave empty for its own name:', b.dataset.n)};
     if(body.name === null) return;
     try { await call('api/fan', body); loadMonitor(); } catch(err){ toast(err.message, true); }
@@ -6018,7 +6099,7 @@ const CLOCK_FONTS = {light:['Light','system-ui,-apple-system,"Segoe UI",Roboto,s
 const CLOCK_SIZES = {s:'40px', m:'56px', l:'80px', xl:'112px'};
 function P(){ const p = HOME.prefs || {};
   return {show:{...PREF_DEFAULT.show, ...(p.show||{})}, clock:{...PREF_DEFAULT.clock, ...(p.clock||{})},
-          hidden:Array.isArray(p.hidden) ? p.hidden : [], isize:p.isize || 'm'}; }
+          hidden:Array.isArray(p.hidden) ? p.hidden : [], nets:Array.isArray(p.nets) ? p.nets : [], isize:p.isize || 'm'}; }
 const isHidden = k => P().hidden.includes(k);
 let PREFSAVE;
 function savePrefs(chg){
