@@ -795,6 +795,9 @@ class Heat(unittest.TestCase):
         self.assertIn("💧 pump 2315 RPM · Corsair fan 1 574 RPM · Corsair fan 2 580 RPM", text)
         self.assertIn("Corsair fan 5 0 RPM (never seen spinning, probably an empty port) · Corsair fan 6 391 RPM · "
                       "water 30.7°C", text)
+        c = app.system_info()["cooling"]                                # the Monitor page's box
+        self.assertEqual((c["got"]["pump"], c["got"]["Corsair fan 5"], c["got"]["water"], c["spun"]), (2315, 0, 30.7, []))
+        self.assertLess(c["age"], 60)
         self.assertNotIn("broken", text)                                # that's in the device's name, not a reading
         self.cool(age=901)
         self.assertIn("Cooling readings unavailable", app.discord_status())
