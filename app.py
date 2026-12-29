@@ -50,7 +50,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.14"
+VERSION = "0.9.15"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -2405,19 +2405,20 @@ def get_home():
 
 
 PREF_SHOW = ("clock", "date", "weather", "cpu", "mem", "disk", "temp", "uptime", "live", "search", "names", "dots")
+PREF_LISTS = ("nets", "mon", "moncol", "cp", "cpoff")   # Monitor: boxes to hide, their order, their columns; Control Panel: order, hidden
 PREF_CHOICES = {"font": ("light", "bold", "rounded", "serif", "mono"), "size": ("s", "m", "l", "xl")}
 
 
 def clean_prefs(p, key_re):
-    """Home screen choices from Settings: what to show, the clock's style, apps to hide. And the Monitor page's
-    network boxes to hide, by net_names()."""
+    """Home screen choices from Settings: what to show, the clock's style, apps to hide. And how
+    the Monitor page and the Control Panel are arranged."""
     show = p.get("show") if isinstance(p.get("show"), dict) else {}
     clock = p.get("clock") if isinstance(p.get("clock"), dict) else {}
     keys = lambda field, rx: [k for k in p[field] if isinstance(k, str) and rx.fullmatch(k)][:2000] \
         if isinstance(p.get(field), list) else []
     out = {"show": {k: bool(show[k]) for k in PREF_SHOW if k in show},
            "clock": {k: clock[k] for k, ok in PREF_CHOICES.items() if clock.get(k) in ok},
-           "hidden": keys("hidden", key_re), "nets": keys("nets", re.compile(".{1,200}")),
+           "hidden": keys("hidden", key_re), **{k: keys(k, re.compile(".{1,220}")) for k in PREF_LISTS},
            "isize": p.get("isize") if p.get("isize") in ("s", "m", "l") else "m"}
     out["clock"].update({k: bool(clock[k]) for k in ("h24", "secs") if k in clock})
     return out
@@ -2449,8 +2450,8 @@ def save_home(new):
             if not cur:
                 h["apps"].pop(k, None)
     if isinstance(new.get("prefs"), dict):
-        # a page left open since before "nets" existed doesn't send it: keep what's saved
-        h["prefs"] = clean_prefs({"nets": h["prefs"].get("nets"), **new["prefs"]}, key_re)
+        # a page left open since before one of these lists existed doesn't send it: keep what's saved
+        h["prefs"] = clean_prefs({**{k: h["prefs"].get(k) for k in PREF_LISTS}, **new["prefs"]}, key_re)
     if isinstance(new.get("weather"), dict):
         w = new["weather"]
         try:
@@ -5192,18 +5193,12 @@ PAGE = r"""<!DOCTYPE html>
   .stat.link{cursor:pointer}
   .mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px}
   .mcard{background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px 16px}
-  .mcard.off{opacity:.6}
-  #monLists{align-items:start;margin-top:16px}      /* lists of any length: a long one mustn't stretch the others */
-  #monDisks{display:contents}#monAir{grid-row:span 2;display:grid;gap:16px}      /* Fans beside the disks, the other two right under them */
-  #monLists details{padding:0}#monLists summary{display:block;padding:14px 16px;cursor:pointer}
-  #monLists summary::-webkit-details-marker{display:none}
-  #monLists summary .mrow,#monCool .mrow{margin-top:9px}
-  #monLists [open] .more,#monLists details:not([open]) .less{display:none}
-  @media (min-width:1040px){      /* 3 boxes wide: opened, Temperatures takes 2 and Storage moves under Fans */
-    #monLists{grid-template-rows:auto 1fr}
-    #monLists:has([open]){grid-template-rows:repeat(3,auto) 1fr}
-    #monLists [open]{grid-column:span 2;grid-row:span 3}#monLists [open]+#monStore{grid-column:3}
-  }
+  #monBoxes{align-items:start;grid-auto-rows:1px;row-gap:0}      /* packBoxes() stacks the boxes in columns, so no gaps */
+  .mbox{position:relative;min-width:0}
+  .mbox details{padding:0}.mbox summary{display:block;padding:14px 16px;cursor:pointer}
+  .mbox summary::-webkit-details-marker{display:none}
+  .mbox summary .mrow,#monCool .mrow{margin-top:9px}
+  .mbox [open] .more,.mbox details:not([open]) .less{display:none}
   #monTemps{columns:280px;column-gap:32px;padding:0 16px 14px}
   #monTemps table{table-layout:fixed;break-inside:avoid}
   .hide{border:0;background:none;color:#666;font-size:12px;cursor:pointer;padding:10px 12px;margin:-10px -12px}.hide:hover{color:#222;text-decoration:underline}
@@ -5435,6 +5430,18 @@ PAGE = r"""<!DOCTYPE html>
   .fbar{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:18px}
   .unfold{position:absolute;top:-4px;left:calc(50% - 40px);width:24px;height:24px;border-radius:50%;border:0;background:#444;color:#fff;
           font-size:15px;line-height:1;cursor:pointer;z-index:3;box-shadow:0 2px 6px rgba(0,0,0,.4)}
+  /* ---- Arrange on the Monitor page and the Control Panel ---- */
+  .grip,.arr .unfold{display:none}
+  .arr.editing .tile{touch-action:auto;cursor:grab;animation-name:jiggle2}      /* fingers drag by the grip, so the page still scrolls */
+  .arr.editing .tile>:not(.unfold,.grip){pointer-events:none}
+  .arr.editing .unfold{display:block;top:-8px;left:-8px;width:32px;height:32px;font-size:18px}
+  @media (any-pointer:coarse){.arr.editing .grip{display:flex;align-items:center;justify-content:center;position:absolute;top:0;right:0;width:48px;height:44px;
+    z-index:3;touch-action:none;font-size:20px;color:#fff;background:#444;border-radius:0 14px 0 14px}}
+  .arrghost{position:fixed;z-index:50;pointer-events:none;transform:scale(.6);transform-origin:50% 40px;opacity:.9}.arrghost .unfold,.arrghost .grip{display:none}
+  .mbox.tile.ins-before{box-shadow:0 -5px 0 0 #fff}.mbox.tile.ins-after{box-shadow:0 5px 0 0 #fff}.mbox.tile{border-radius:14px}
+  @keyframes jiggle2{from{transform:rotate(-.25deg)}to{transform:rotate(.25deg)}}
+  .tray{margin-top:22px;padding:14px 16px;border-radius:14px;border:1px dashed rgba(255,255,255,.35);color:#dfe2f2;font-size:13px}
+  .tray div{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
   /* ---- quick search ---- */
   .pal{align-items:flex-start;padding-top:12vh}
   .pbox{width:100%;max-width:620px;background:#fff;color:#222;border-radius:16px;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.5)}
@@ -5499,7 +5506,8 @@ PAGE = r"""<!DOCTYPE html>
     .app{font-size:11px;padding:4px 0}
     .apphead{gap:12px}.apphead h2{font-size:20px}
     .apphead .acts{width:100%}.apphead .acts .btn{flex:1;text-align:center;padding:10px 6px}
-    .subtabs{display:flex;overflow-x:auto;gap:6px}.subtabs .pill{margin:0;white-space:nowrap}#vMon .subtabs .pill{padding:8px 12px}
+    .subtabs{display:flex;overflow-x:auto;gap:6px}.subtabs .pill{margin:0;white-space:nowrap}#vMon .subtabs{flex-wrap:wrap}#vMon .subtabs .pill{padding:8px 12px}
+    .editing .mbox .mcard{max-height:92px;overflow:hidden}
     .mgrid,.agrid{grid-template-columns:1fr}
     .modal{padding:0}
     .modal .card{height:100%;max-height:none;border-radius:0;padding-top:env(safe-area-inset-top)}
@@ -5588,7 +5596,7 @@ let VIEW = 'apps', LOGTIMER = null;
 function go(hash){ if(location.hash === hash) route(); else location.hash = hash; }
 function route(){
   $('#folderView')?.remove(); $('#palette')?.remove();
-  if(EDIT && !location.hash.match(/^#?\/?(apps)?($|\?)/)) EDIT = false;
+  if(EDIT && (VIEW!=='apps' || !location.hash.match(/^#?\/?(apps)?($|\?)/))) EDIT = false;
   clearInterval(LOGTIMER); clearInterval(MONTIMER); clearTimeout(UPDTIMER); clearTimeout(SCHEDTIMER);
   const h = location.hash.slice(1) || '/apps';
   const [path, query] = h.split('?');
@@ -5730,7 +5738,10 @@ function drawDockerPanel(){
   const el = $('#dockerPanel'), on = P().show.search && store.get('filter','cats')==='docker';
   el.hidden = !on; if(on) drawStacks(el);
 }
-function setEdit(on){ EDIT = on; drawGrid(); const fo = $('#folderView'); if(fo) openFolder(fo.dataset.id); }
+function setEdit(on){ EDIT = on;
+  if(VIEW==='monitor') return drawMonitor();
+  if(VIEW==='control') return drawCPHome();
+  drawGrid(); const fo = $('#folderView'); if(fo) openFolder(fo.dataset.id); }
 function openTile(k){
   if(k.startsWith('folder:')) return openFolder(k.slice(7));
   const [kind, ...rest] = k.split(':'); go(`#/app/${kind}/${enc(rest.join(':'))}`);
@@ -5763,6 +5774,27 @@ function openFolder(id){
   });
 }
 
+/* Arrange on the Monitor page and the Control Panel: drag the boxes, ⊖ hides one, the tray under them brings it back */
+const inOrder = (keys, saved) => [...saved.filter(k => keys.includes(k)), ...keys.filter(k => !saved.includes(k))];
+const arrTools = l => `<button class="unfold" aria-label="Hide ${esc(l)}" title="Hide">⊖</button><span class="grip" title="Drag to move">⠿</span>`;
+const arrLabel = n => EDIT ? '✓ Done' : '✎ Arrange' + (n ? ` · 🙈 ${n} hidden` : '');
+function drawTray(el, off, show){       // off: [key, name] of what's hidden
+  el.hidden = !EDIT; if(!EDIT) return;
+  el.innerHTML = `<b>🙈 Hidden</b> ${off.length ? '· tap to put one back' : '· nothing yet. Tap ⊖ on a box to hide it.'}<div>${off.map(([k,l]) => `<button class="chip" data-k="${esc(k)}">＋ ${esc(l)}</button>`).join('')}</div>`;
+  el.querySelectorAll('.chip').forEach(b => b.onclick = () => show(b.dataset.k));
+}
+function moved(all, saved, d){          // the new order after a drop; keeps the place of boxes that aren't here right now
+  const o = [...saved, ...all.filter(k => !saved.includes(k))]; if(!d.target) return o;
+  o.splice(o.indexOf(d.key), 1); o.splice(o.indexOf(d.target) + (d.mode==='after'), 0, d.key); return o;
+}
+function arrangeable(g, hide, drop, spot){      // spot: finds where the pointer is, for a page with columns
+  g.classList.add('arr'); g.arr = {drop, spot};
+  g.onpointerdown = e => { const el = e.target.closest('.tile');
+    if(EDIT && el && !DRAG && !e.button && !e.target.closest('.unfold') && (e.pointerType==='mouse' || e.target.closest('.grip'))) beginDrag(el, e, g); };
+  g.ondragstart = e => e.preventDefault();
+  g.onclick = e => { if(!EDIT) return; e.preventDefault(); if(e.target.closest('.unfold')) hide(e.target.closest('.tile').dataset.k); };
+}
+
 /* drag engine: mouse drags right away, fingers press-and-hold first */
 let DRAG = null;
 function wireTile(el, container, folderId){
@@ -5793,19 +5825,25 @@ function beginDrag(el, e, container, folderId){
   document.body.appendChild(ghost); el.classList.add('dragging');
   DRAG = {el, ghost, container, folderId, key:el.dataset.k, target:null, mode:null};
   document.body.classList.add('nosel');
-  const move = ev => {
+  const arr = container.arr; let at = e;
+  if(arr) ghost.classList.remove('tile'), ghost.classList.add('arrghost');
+  const move = ev => { at = ev;
     ghost.style.left = (ev.clientX - r.width/2)+'px'; ghost.style.top = (ev.clientY - r.height/2)+'px';
     container.querySelectorAll('.tile').forEach(t => t.classList.remove('ins-before','ins-after','merge'));
     const under = document.elementFromPoint(ev.clientX, ev.clientY);
-    const t = under && under.closest('.tile[data-k]');
+    let t = under && under.closest('.tile[data-k]');
+    if(arr?.spot){ [t, DRAG.mode, DRAG.col] = arr.spot(ev, el); DRAG.target = t ? t.dataset.k : null; t?.classList.add('ins-'+DRAG.mode); return; }
     DRAG.target = null; DRAG.out = folderId && !under?.closest('.fpanel');
     if(!t || t===el || !container.contains(t)) return;
     const tr = t.getBoundingClientRect(), x = (ev.clientX - tr.left) / tr.width;
-    const canMerge = !folderId && !DRAG.key.startsWith('folder:');
+    const canMerge = !folderId && !arr && !DRAG.key.startsWith('folder:');
     DRAG.mode = canMerge && x > .25 && x < .75 && ev.clientY - tr.top < tr.width ? 'merge' : (x < .5 ? 'before' : 'after');
     DRAG.target = t.dataset.k; t.classList.add(DRAG.mode==='merge' ? 'merge' : 'ins-'+DRAG.mode);
   };
+  const scroll = arr && setInterval(() => { const by = at.clientY < 90 ? -12 : at.clientY > innerHeight - 90 ? 12 : 0;      // near an edge: scroll
+    if(by){ scrollBy(0, by); move(at); } }, 16);
   const up = () => {
+    clearInterval(scroll);
     document.removeEventListener('pointermove', move); document.removeEventListener('pointerup', up);
     document.removeEventListener('pointercancel', up);
     document.body.classList.remove('nosel'); ghost.remove();
@@ -5816,6 +5854,7 @@ function beginDrag(el, e, container, folderId){
   move(e);
 }
 function dropTile(d){
+  if(d.container.arr) return d.container.arr.drop(d);
   if(d.folderId){
     const f = HOME.folders[d.folderId];
     if(d.out && !d.target){   // dragged out of the folder pop-up
@@ -6219,86 +6258,124 @@ function tempState(t){ const hot = t.high ? t.high - 5 : 85, warm = t.high ? t.h
   return t.c >= hot ? ['hot','#d63031','▲ Hot'] : t.c >= warm ? ['warm','#c77c02','● Warm'] : ['ok','#1e8e3e','✓ OK']; }
 
 /* ---------- task manager / monitor ---------- */
-let MONTIMER = null, PSORT = store.get('psort', ['cpu', -1]), PRESSED = 0, NETSALL = false;   // NETSALL: hidden network boxes too
+let MONTIMER = null, PSORT = store.get('psort', ['cpu', -1]), PRESSED = 0, MONCOL = {}, MONSIG = '';   // MONCOL: each box's column
 async function loadMonitor(){
   let s; try { s = await call('api/system'); } catch(e){ return; }
   if(VIEW!=='monitor') return;
   push('cpu', s.cpu); push('mem', s.mem_used / s.mem_total * 100);
   s.net.forEach(n => { push('rx:'+n.name, n.rx_rate); push('tx:'+n.name, n.tx_rate); });
   s.disks.forEach(d => { push('rd:'+d.name, d.read_rate); push('wr:'+d.name, d.write_rate); });
-  const cards = [];
+  LASTSYS = s;
+  if(Date.now() - PRESSED < 500 || DRAG) return;   // someone's tapping a button: replacing it now would lose the tap
+  if($('#procs')) drawProcs(s); else drawMonitor();
+}
+function drawMonitor(){
+  const s = LASTSYS; if(!s || !$('#monBoxes')) return;
+  const boxes = [], card = (k, name, html) => boxes.push({k, name, html});      // a network's key is its own, all others start with ":"
   CHARTS.cpu = {series:[{key:'cpu',label:'CPU',color:C1}], fmt:pctf};
   const cpuTemp = s.temps.find(t => t.part==='CPU' && !/^(nct|it87)/.test(t.chip));
-  cards.push(`<div class="mcard"><div class="mh"><h3>CPU</h3><span class="big">${pctf(s.cpu)}</span></div>
+  card(':cpu', 'CPU', `<div class="mcard"><div class="mh"><h3>CPU</h3><span class="big">${pctf(s.cpu)}</span></div>
     <div class="ms">${esc(s.cpu_model||'')} · ${s.cores.length} core${s.cores.length!==1?'s':''}${cpuTemp?` · ${cpuTemp.c.toFixed(0)}°C`:''}</div>
     ${chart('cpu', CHARTS.cpu.series, 100, pctf)}
     <div class="cores">${s.cores.map((c,i) => `<div title="Core ${i}: ${pctf(c)}"><div style="height:${Math.max(2,c)}%"></div></div>`).join('')}</div>
     <div class="ms">Per core · load ${s.load.map(x=>x.toFixed(2)).join(' · ')} · up ${dur(s.uptime)}</div></div>`);
   CHARTS.mem = {series:[{key:'mem',label:'Used',color:C1}], fmt:pctf};
-  cards.push(`<div class="mcard"><div class="mh"><h3>Memory</h3><span class="big">${size(s.mem_used)} <small>of ${size(s.mem_total)}</small></span></div>
+  card(':mem', 'Memory', `<div class="mcard"><div class="mh"><h3>Memory</h3><span class="big">${size(s.mem_used)} <small>of ${size(s.mem_total)}</small></span></div>
     <div class="ms">${pctf(s.mem_used/s.mem_total*100)} used · ${size(s.mem_total - s.mem_used)} available · ${size(s.mem_cached)} cache</div>
     ${chart('mem', CHARTS.mem.series, 100, pctf)}
     ${s.swap_total ? `<div class="ms">Swap ${size(s.swap_used)} of ${size(s.swap_total)}</div><div class="meter lt"><div style="width:${s.swap_used/s.swap_total*100}%;background:${C1}"></div></div>` : '<div class="ms">No swap</div>'}</div>`);
-  const off = new Set(P().nets), nets = s.net.filter(n => n.up || n.rx), gone = nets.filter(n => off.has(n.key)).length;
-  if(!gone) NETSALL = false;
-  nets.filter(n => NETSALL || !off.has(n.key)).forEach(n => {
+  s.net.filter(n => n.up || n.rx).forEach(n => {
     const id = 'net:'+n.name, max = Math.max(1024, ...(HIST['rx:'+n.name]||[]), ...(HIST['tx:'+n.name]||[])) * 1.15;
     CHARTS[id] = {series:[{key:'rx:'+n.name,label:'Download',color:C1},{key:'tx:'+n.name,label:'Upload',color:C2}], fmt:rate};
     const [app, dnet] = n.key.split('@');         // Docker's: "app@network", or "@network" for the network itself
-    cards.push(`<div class="mcard${off.has(n.key)?' off':''}"><div class="mh"><h3>Network · ${esc(app || dnet)}</h3><span class="ms">${n.up?dnet?'':'connected':'down'}${!dnet && n.speed>0?` · ${n.speed>=1000?n.speed/1000+' Gb/s':n.speed+' Mb/s'}`:''}</span></div>
+    card(n.key, `Network · ${app || dnet}`, `<div class="mcard"><div class="mh"><h3>Network · ${esc(app || dnet)}</h3><span class="ms">${n.up?dnet?'':'connected':'down'}${!dnet && n.speed>0?` · ${n.speed>=1000?n.speed/1000+' Gb/s':n.speed+' Mb/s'}`:''}</span></div>
       ${dnet ? `<div class="ms">Docker ${app ? `app on ${esc(dnet)}` : 'network'}</div>` : ''}
       ${legend([[C1,'↓ Download',rate(n.rx_rate)],[C2,'↑ Upload',rate(n.tx_rate)]])}
       ${chart(id, CHARTS[id].series, max, rate)}
       <div class="mh"><span class="ms">Total since boot: ↓ ${size(n.rx)} · ↑ ${size(n.tx)}</span>
-        <button class="hide" data-net="${esc(n.key)}" aria-label="${off.has(n.key)?'Show':'Hide'} ${esc(app || dnet)}">${off.has(n.key)?'Show again':'Hide'}</button></div></div>`);
+        <button class="hide" data-net="${esc(n.key)}" aria-label="Hide ${esc(app || dnet)}">Hide</button></div></div>`);
   });
-  const disks = s.disks.map(d => {
+  s.disks.forEach(d => {
     const id = 'disk:'+d.name, max = Math.max(1024*1024, ...(HIST['rd:'+d.name]||[]), ...(HIST['wr:'+d.name]||[])) * 1.15;
     CHARTS[id] = {series:[{key:'rd:'+d.name,label:'Read',color:C1},{key:'wr:'+d.name,label:'Write',color:C2}], fmt:rate};
     const dt = s.temps.find(t => t.chip==='nvme' && d.name.startsWith(t.dev + 'n'));
-    return `<div class="mcard"><div class="mh"><h3>Disk · ${esc(d.name)}</h3><span class="ms">${d.busy.toFixed(0)}% busy</span></div>
+    card(':disk:'+d.name, `Disk · ${d.name}`, `<div class="mcard"><div class="mh"><h3>Disk · ${esc(d.name)}</h3><span class="ms">${d.busy.toFixed(0)}% busy</span></div>
       <div class="ms">${esc(d.model)} · ${size(d.size)} · ${d.ssd?'SSD':'HDD'}${dt?` · ${dt.c.toFixed(0)}°C`:''}</div>
       ${legend([[C1,'Read',rate(d.read_rate)],[C2,'Write',rate(d.write_rate)]])}
-      ${chart(id, CHARTS[id].series, max, rate)}</div>`;
+      ${chart(id, CHARTS[id].series, max, rate)}</div>`);
   });
-  if(Date.now() - PRESSED < 500) return;           // someone's tapping a button: replacing it now would lose the tap
-  if($('#monCards')){
-    $('#monCards').innerHTML = cards.join(''); $('#monDisks').innerHTML = disks.join(''); wireCharts($('#vMon'));
-    $('#monHid').hidden = !gone; $('#monHid').textContent = `🙈 ${gone} hidden`; $('#monHid').classList.toggle('on', NETSALL);
-    drawLists(s);
-  }
-  if($('#procs')) drawProcs(s); else LASTSYS = s;
+  card(':fans', 'Motherboard and graphics fans'); card(':temps', 'Temperatures'); card(':storage', 'Storage'); card(':cooling', 'Corsair cooling');
+  const g = $('#monBoxes'), off = new Set(P().nets), byKey = Object.fromEntries(boxes.map(b => [b.k, b]));
+  const keys = inOrder(Object.keys(byKey), P().mon), shown = keys.filter(k => !off.has(k)), gone = keys.filter(k => off.has(k));
+  const have = Object.fromEntries([...g.querySelectorAll('.mbox')].map(el => [el.dataset.k, el]));
+  const els = shown.map(k => { let el = have[k];
+    if(!el){ el = document.createElement('div'); el.className = 'mbox'; el.dataset.k = k; el.innerHTML = arrTools(byKey[k].name) + `<div>${MONFIX[k]||''}</div>`; }
+    if(byKey[k].html) el.lastElementChild.innerHTML = byKey[k].html;
+    el.className = EDIT ? 'mbox tile' : 'mbox'; return el; });      // also clears what a drag left on it
+  if([...g.children].map(el => el.dataset.k).join('\n') !== shown.join('\n')) g.replaceChildren(...els);      // only when it changed: a move loses the focus
+  g.classList.toggle('editing', EDIT);
+  $('#monEdit').textContent = arrLabel(gone.length); $('#monEdit').classList.toggle('on', EDIT);
+  drawTray($('#monTray'), gone.map(k => [k, byKey[k].name]), hideMon);
+  drawLists(s); wireCharts(g); packBoxes();
+}
+const MONFIX = {':fans':'<div class="mcard" id="monFans"></div>', ':cooling':'<div class="mcard" id="monCool"></div>', ':storage':'<div class="mcard" id="monStore"></div>',
+  ':temps':'<details class="mcard"><summary id="monHot"></summary><div id="monTemps"></div></details>'};      // filled by drawLists()
+function hideMon(k){ const h = new Set(P().nets); h.delete(k) || h.add(k); savePrefs({nets:[...h]}); drawMonitor(); }
+const monCols = () => Math.max(1, Math.floor(($('#monBoxes').clientWidth + 16) / 336));      // as .mgrid's 320px boxes and 16px gaps
+function packBoxes(){       // each box goes in the column you dropped it in, else the leftmost of the shortest ones
+  const g = $('#monBoxes'); if(!g || DRAG) return;
+  const n = monCols(), els = [...g.children], tall = Array(n).fill(0), sig = n + '\n' + els.map(el => el.dataset.k).join('\n');
+  if(sig !== MONSIG){ MONSIG = sig; MONCOL = {};      // kept until then, so boxes don't jump around as their text changes
+    P().moncol.forEach(x => { const [, m, c, k] = x.match(/^(\d+):(\d+):(.*)$/) || []; if(+m===n && +c<n) MONCOL[k] = +c; }); }
+  const high = els.map(el => el.lastElementChild.offsetHeight);
+  els.forEach((el, i) => { const k = el.dataset.k, c = MONCOL[k] ??= tall.findIndex(t => t <= Math.min(...tall) + 40);
+    el.style.gridArea = `${tall[c]+1} / ${c+1} / span ${high[i]+16}`; tall[c] += high[i] + 16; });
+}
+window.addEventListener('resize', packBoxes);
+function monSpot(e, el){       // the column under the pointer, and the box there to drop before or after
+  const r = $('#monBoxes').getBoundingClientRect(), n = monCols(), col = Math.max(0, Math.min(n-1, Math.floor((e.clientX - r.left) / r.width * n)));
+  const there = [...$('#monBoxes').children].filter(b => b!==el && MONCOL[b.dataset.k]===col);
+  const t = there.find(b => { const q = b.getBoundingClientRect(); return e.clientY < q.top + q.height/2; });
+  return t ? [t, 'before', col] : [there.at(-1), 'after', col];
+}
+function dropMon(d){
+  const n = monCols(), all = [...$('#monBoxes').children].map(b => b.dataset.k), p = P();
+  const chg = {mon: moved(all, p.mon, d)};
+  if(n > 1){ MONCOL[d.key] = d.col;      // the phone's single column has only an order
+    const now = all.map(k => `${n}:${MONCOL[k]}:${k}`), here = new Set(all);
+    chg.moncol = [...p.moncol.filter(x => { const [m, , ...k] = x.split(':'); return +m!==n || !here.has(k.join(':')); }), ...now]; }
+  DRAG = null; savePrefs(chg); MONSIG = ''; drawMonitor();
 }
 function drawLists(s){
+  const put = (id, html) => { const el = $(id); if(el) el.innerHTML = html; };      // a hidden box isn't there
   const all = [...s.temps, ...s.temps_off], cap = p => esc(p[0].toUpperCase() + p.slice(1));
   const parts = [...new Set(all.map(t => t.part))].sort((a,b) => a.localeCompare(b));
-  $('#monHot').innerHTML = `<div class="mh"><h3>Temperatures</h3><span class="ms"><span class="more">Show all ${all.length} ▾</span><span class="less">Show less ▴</span></span></div>
+  put('#monHot', `<div class="mh"><h3>Temperatures</h3><span class="ms"><span class="more">Show all ${all.length} ▾</span><span class="less">Show less ▴</span></span></div>
     <div class="more">${parts.map(p => { const own = s.temps.filter(t => t.part===p); if(!own.length) return '';
       const t = own.reduce((a,b) => b.c>a.c?b:a), [k,c,l] = tempState(t);           // the part's hottest sensor
       return `<div class="mrow"><span>${cap(p)}</span><b${k==='ok'?'':` style="color:${c}"`}>${k==='ok'?'':l+' '}${t.c.toFixed(0)}°C</b></div>`; }).join('')
-      || '<div class="ms" style="padding:8px 0">No temperature sensors found.</div>'}</div>`;
-  $('#monTemps').innerHTML = parts.map(p => `<table class="temps"><colgroup><col style="width:42%"><col style="width:31%"><col></colgroup>
+      || '<div class="ms" style="padding:8px 0">No temperature sensors found.</div>'}</div>`);
+  put('#monTemps', parts.map(p => `<table class="temps"><colgroup><col style="width:42%"><col style="width:31%"><col></colgroup>
     <tr><th colspan="3">${cap(p)}</th></tr>${all.filter(t => t.part===p).map(t => { const [,c,l] = tempState(t);
       return t.off ? `<tr class="off"><td>${esc(t.label)}</td><td>${t.c.toFixed(0)}°C</td><td>${esc(t.off)}</td></tr>`
-        : `<tr><td>${esc(t.label)}</td><td><b>${t.c.toFixed(0)}°C</b>${t.high?` <span class="ms">limit ${t.high}°</span>`:''}</td><td style="color:${c}">${l}</td></tr>`; }).join('')}</table>`).join('');
-  $('#monStore').innerHTML = `<div class="mh"><h3>Storage</h3></div>${s.mounts.map(m => { const p = m.used/m.total*100;
+        : `<tr><td>${esc(t.label)}</td><td><b>${t.c.toFixed(0)}°C</b>${t.high?` <span class="ms">limit ${t.high}°</span>`:''}</td><td style="color:${c}">${l}</td></tr>`; }).join('')}</table>`).join(''));
+  put('#monStore', `<div class="mh"><h3>Storage</h3></div>${s.mounts.map(m => { const p = m.used/m.total*100;
     const c = p>90?'#d63031':p>75?'#c77c02':C1;
     return `<div class="mount"><div class="mrow"><b>${esc(m.mount)}</b><span>${size(m.total-m.used)} free of ${size(m.total)}</span></div>
-      <div class="meter lt"><div style="width:${p}%;background:${c}"></div></div><div class="ms">${esc(m.dev)} · ${esc(m.fs)} · ${pctf(p)} used${p>90?' · ▲ almost full':''}</div></div>`; }).join('')}`;
-  $('#monFans').innerHTML = `<div class="mh"><h3>Motherboard and graphics fans</h3></div>${s.fans.length ? `<table class="temps">${s.fans.map(f =>
+      <div class="meter lt"><div style="width:${p}%;background:${c}"></div></div><div class="ms">${esc(m.dev)} · ${esc(m.fs)} · ${pctf(p)} used${p>90?' · ▲ almost full':''}</div></div>`; }).join('')}`);
+  put('#monFans', `<div class="mh"><h3>Motherboard and graphics fans</h3></div>${s.fans.length ? `<table class="temps">${s.fans.map(f =>
     `<tr class="${f.speed?'':'off'}"><td>${esc(f.name)}${f.name!==f.label?` <span class="ms">${esc(f.label)}</span>`:''}</td>
       <td><b>${f.speed.toFixed(0)} ${f.unit}</b>${f.speed?'':'<div class="ms">not spinning</div>'}</td>
       <td class="pa"><button class="btn sm" data-fan="${esc(f.key)}" data-n="${esc(f.name)}" aria-label="Name ${esc(f.name)}">✎ Name</button>
         <button class="btn sm" data-mute="${esc(f.key)}" data-on="${f.mute?1:''}" title="${f.mute?'Alerts are off for this fan':'You get an alert if this fan stops'}">${f.mute?'🔕 Muted':'🔔 Alerts'}</button></td></tr>`).join('')}</table>` : ''}
     ${s.fans.some(f => f.unit==='RPM') ? '' : `<div class="ms" style="padding:8px 0">No case fans found. On most ASUS boards, these two commands turn on the motherboard's sensors, now and at every start:
-      <pre class="cmds">sudo modprobe nct6775\necho nct6775 | sudo tee /etc/modules-load.d/nct6775.conf</pre></div>`}`;
+      <pre class="cmds">sudo modprobe nct6775\necho nct6775 | sudo tee /etc/modules-load.d/nct6775.conf</pre></div>`}`);
   const cl = s.cooling, mins = Math.floor(cl.age/60);
-  $('#monCool').innerHTML = `<div class="mh"><h3>Corsair cooling</h3><span class="ms">${Object.keys(cl.got).length ? mins<1 ? 'read just now' : `read ${mins} min ago` : ''}</span></div>` +
+  put('#monCool', `<div class="mh"><h3>Corsair cooling</h3><span class="ms">${Object.keys(cl.got).length ? mins<1 ? 'read just now' : `read ${mins} min ago` : ''}</span></div>` +
     (Object.entries(cl.got).map(([n,v]) => { const bad = !v && (n==='pump' || cl.spun.includes(n));
       return `<div class="mrow"><span>${cap(n)}</span>${n==='water' ? `<b>${v.toFixed(1)}°C</b>` : v ? `<b>${v.toFixed(0)} RPM</b>`
         : bad ? '<b style="color:#d63031">▲ stopped · 0 RPM</b>' : '<span>0 RPM · probably an empty port</span>'}</div>`; }).join('')
-    || '<div class="ms" style="padding:8px 0">Cooling readings unavailable: no fresh readings from the Corsair controller.</div>');
-  $('#monLists').hidden = false;
+    || '<div class="ms" style="padding:8px 0">Cooling readings unavailable: no fresh readings from the Corsair controller.</div>'));
 }
 function drawProcs(s){
   const q = ($('#pFind')?.value || '').toLowerCase();
@@ -6320,27 +6397,24 @@ function drawProcs(s){
     try { await call('api/kill', {pid:+b.dataset.kill, signal: force?'KILL':'TERM'}); toast(`Sent ${force?'kill':'end'} to ${b.dataset.n}`); }
     catch(e){ toast(e.message, true); }
   });
-  LASTSYS = s;
 }
 let LASTSYS = null;
 function openMonitor(tab){
   tab = tab==='processes' ? 'processes' : 'performance';
   $('#vMon').innerHTML = `<div class="subtabs"><button class="pill ${tab==='performance'?'on':''}" data-mt="performance">📈 Performance</button>
       <button class="pill ${tab==='processes'?'on':''}" data-mt="processes">📋 Processes</button>
-      <button class="pill" id="monHid" hidden></button></div>` + (tab==='performance'
-    ? `<div id="monCards" class="mgrid"><div class="empty" style="color:#ccc">Loading…</div></div>
-      <div id="monLists" class="mgrid" hidden><div id="monDisks"></div><div id="monAir"><div class="mcard" id="monFans"></div><div class="mcard" id="monCool"></div></div>
-        <details class="mcard"><summary id="monHot"></summary><div id="monTemps"></div></details><div class="mcard" id="monStore"></div></div>`
+      ${tab==='performance' ? '<button class="pill" id="monEdit">✎ Arrange</button>' : ''}</div>` + (tab==='performance'
+    ? `<div id="monBoxes" class="mgrid"></div><div id="monTray" class="tray" hidden></div>`
     : `<div class="card"><div class="bar"><b style="flex:1">Processes <span class="ms" id="procCount"></span></b>
       <input class="find" id="pFind" placeholder="Search processes…" style="max-width:260px"></div><div id="procs"><div class="empty">Loading…</div></div></div>`);
   $('#vMon').querySelectorAll('[data-mt]').forEach(b => b.onclick = () => go('#/monitor' + (b.dataset.mt==='processes' ? '/processes' : '')));
-  NETSALL = false;
-  $('#monHid').onclick = () => { NETSALL = !NETSALL; loadMonitor(); };
+  if($('#monEdit')){ $('#monEdit').onclick = () => setEdit(!EDIT); arrangeable($('#monBoxes'), hideMon, dropMon, monSpot); drawMonitor(); }
+  $('#vMon').addEventListener('toggle', packBoxes, true);      // Temperatures opened or closed
   $('#vMon').onpointerdown = () => PRESSED = Date.now();
   $('#vMon').onclick = async e => {       // the boxes are redrawn every 2 seconds, so listen here
     PRESSED = 0;
     const b = e.target.closest('[data-fan],[data-mute],[data-net]'); if(!b) return;
-    if(b.dataset.net){ const h = new Set(P().nets), k = b.dataset.net; h.delete(k) || h.add(k); savePrefs({nets:[...h]}); return loadMonitor(); }
+    if(b.dataset.net) return hideMon(b.dataset.net);
     const body = b.dataset.mute ? {key:b.dataset.mute, mute:!b.dataset.on} : {key:b.dataset.fan, name:prompt('Name for this fan (for example CPU_FAN). Leave empty for its own name:', b.dataset.n)};
     if(body.name === null) return;
     try { await call('api/fan', body); loadMonitor(); } catch(err){ toast(err.message, true); }
@@ -6407,7 +6481,7 @@ const CLOCK_FONTS = {light:['Light','system-ui,-apple-system,"Segoe UI",Roboto,s
 const CLOCK_SIZES = {s:'40px', m:'56px', l:'80px', xl:'112px'};
 function P(){ const p = HOME.prefs || {};
   return {show:{...PREF_DEFAULT.show, ...(p.show||{})}, clock:{...PREF_DEFAULT.clock, ...(p.clock||{})},
-          hidden:Array.isArray(p.hidden) ? p.hidden : [], nets:Array.isArray(p.nets) ? p.nets : [], isize:p.isize || 'm'}; }
+          hidden:Array.isArray(p.hidden) ? p.hidden : [], ...Object.fromEntries(['nets','mon','moncol','cp','cpoff'].map(k => [k, Array.isArray(p[k]) ? p[k] : []])), isize:p.isize || 'm'}; }
 const isHidden = k => P().hidden.includes(k);
 let PREFSAVE;
 function savePrefs(chg){
@@ -7263,10 +7337,20 @@ async function openControl(sec){
   (CPV[sec] || (() => {}))($('#cpMain'), r, () => openControl(sec));
   if(r.actions.length) drawActions($('#cpActs'), r.actions, {cp:sec});
 }
+let CPO = null;       // the last numbers shown on the boxes
+function hideCP(k){ const h = new Set(P().cpoff); h.delete(k) || h.add(k); savePrefs({cpoff:[...h]}); drawCPHome(); }
 async function drawCPHome(){
-  $('#vCP').innerHTML = `<div class="cpgrid">${CPT.map(([id,i,l,d]) => `<a class="cptile" href="#/control/${id}" data-id="${id}">
-      <span class="cpi">${i}</span><b>${esc(l)}</b><span class="ms">${esc(d)}</span><span class="cpsub" id="cps_${id}"></span></a>`).join('')}</div>`;
-  let o; try { o = await call('api/cp?s=overview'); } catch(e){ return; }
+  const p = P(), all = CPT.map(t => t[0]), T = Object.fromEntries(CPT.map(t => [t[0], t])), off = all.filter(k => p.cpoff.includes(k));
+  $('#vCP').innerHTML = `<div class="subtabs"><button class="pill ${EDIT?'on':''}" id="cpEdit">${arrLabel(off.length)}</button></div>
+    <div class="cpgrid ${EDIT?'editing':''}">${inOrder(all, p.cp).filter(k => !off.includes(k)).map(k => T[k]).map(([id,i,l,d]) => `<a class="cptile ${EDIT?'tile':''}" href="#/control/${id}" data-k="${id}">
+      ${arrTools(l)}<span class="cpi">${i}</span><b>${esc(l)}</b><span class="ms">${esc(d)}</span><span class="cpsub" id="cps_${id}"></span></a>`).join('')}</div><div class="tray" id="cpTray" hidden></div>`;
+  $('#cpEdit').onclick = () => setEdit(!EDIT);
+  arrangeable($('#vCP .cpgrid'), hideCP, d => { savePrefs({cp:moved(all, P().cp, d)}); drawCPHome(); });
+  drawTray($('#cpTray'), off.map(k => [k, T[k][2]]), hideCP);
+  if(CPO) drawCPNums(CPO);
+  try { drawCPNums(CPO = await call('api/cp?s=overview')); } catch(e){}
+}
+function drawCPNums(o){
   const set = (id, t) => { const e = $('#cps_'+id); if(e) e.textContent = t; };
   set('users', `${o.users} account${o.users!==1?'s':''}`); set('shares', o.shares===null ? 'Not installed' : `${o.shares} shared folder${o.shares!==1?'s':''}`);
   set('devices', `${o.disks} drive${o.disks!==1?'s':''}`); set('network', o.ip || ''); set('security', o.ufw_on ? '🟢 Firewall on' : '⚪ Firewall off');

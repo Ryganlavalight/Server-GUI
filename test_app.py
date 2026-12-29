@@ -305,6 +305,13 @@ class NetworkBoxes(unittest.TestCase):
             app.save_home({"prefs": {"nets": []}})
             self.assertEqual(app.get_home()["prefs"]["nets"], [])
 
+    def test_arranged_pages_are_saved(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(app, "CONFIG_PATH", d + "/config.json"):
+            new = {"mon": [":fans", "jellyfin@media_default"], "moncol": ["3:0::fans"], "cp": ["logs", "users"], "cpoff": ["time"]}
+            app.save_home({"prefs": {**new, "cp": new["cp"] + [7, "", "x" * 500]}})
+            app.save_home({"prefs": {"isize": "l"}})                     # from a page left open since before the update
+            self.assertEqual({k: app.get_home()["prefs"][k] for k in new}, new)
+
 
 class DiscordBot(unittest.TestCase):
     def test_frames(self):
