@@ -50,7 +50,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.15"
+VERSION = "0.9.17"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -2405,7 +2405,8 @@ def get_home():
 
 
 PREF_SHOW = ("clock", "date", "weather", "cpu", "mem", "disk", "temp", "uptime", "live", "search", "names", "dots")
-PREF_LISTS = ("nets", "mon", "moncol", "cp", "cpoff")   # Monitor: boxes to hide, their order, their columns; Control Panel: order, hidden
+PREF_LISTS = ("nets", "mon", "moncol", "cp", "cpoff",   # Monitor: boxes to hide, their order, their columns; Control Panel: order, hidden
+              "free", "monpos", "cppos")                # pages arranged freely ("mon", "cp"), and where each box is on them
 PREF_CHOICES = {"font": ("light", "bold", "rounded", "serif", "mono"), "size": ("s", "m", "l", "xl")}
 
 
@@ -5438,6 +5439,10 @@ PAGE = r"""<!DOCTYPE html>
   @media (any-pointer:coarse){.arr.editing .grip{display:flex;align-items:center;justify-content:center;position:absolute;top:0;right:0;width:48px;height:44px;
     z-index:3;touch-action:none;font-size:20px;color:#fff;background:#444;border-radius:0 14px 0 14px}}
   .arrghost{position:fixed;z-index:50;pointer-events:none;transform:scale(.6);transform-origin:50% 40px;opacity:.9}.arrghost .unfold,.arrghost .grip{display:none}
+  .arrghost.real{transform:none;opacity:.85}
+  .spotbox,.cell{border:2px dashed rgba(255,255,255,.35);border-radius:16px}.spotbox,.cell.ins-cell{border-color:#fff;background:rgba(255,255,255,.16)}
+  .cptile.tile.ins-cell{box-shadow:0 0 0 4px #fff}
+  .cpgrid.free{grid-auto-rows:minmax(128px,auto)}#monBoxes.free.editing{padding-bottom:260px}      /* room to put a box lower */
   .mbox.tile.ins-before{box-shadow:0 -5px 0 0 #fff}.mbox.tile.ins-after{box-shadow:0 5px 0 0 #fff}.mbox.tile{border-radius:14px}
   @keyframes jiggle2{from{transform:rotate(-.25deg)}to{transform:rotate(.25deg)}}
   .tray{margin-top:22px;padding:14px 16px;border-radius:14px;border:1px dashed rgba(255,255,255,.35);color:#dfe2f2;font-size:13px}
@@ -5739,7 +5744,7 @@ function drawDockerPanel(){
   el.hidden = !on; if(on) drawStacks(el);
 }
 function setEdit(on){ EDIT = on;
-  if(VIEW==='monitor') return drawMonitor();
+  if(VIEW==='monitor'){ const t = $('#monBoxes details'); if(on && t) t.open = false; return drawMonitor(); }      // opened, it pushes others down
   if(VIEW==='control') return drawCPHome();
   drawGrid(); const fo = $('#folderView'); if(fo) openFolder(fo.dataset.id); }
 function openTile(k){
@@ -5787,6 +5792,21 @@ function moved(all, saved, d){          // the new order after a drop; keeps the
   const o = [...saved, ...all.filter(k => !saved.includes(k))]; if(!d.target) return o;
   o.splice(o.indexOf(d.key), 1); o.splice(o.indexOf(d.target) + (d.mode==='after'), 0, d.key); return o;
 }
+const isFree = page => P().free.includes(page);
+function drawModes(el, page, redraw){      // the choice while arranging: the boxes close up, or each stays where you put it
+  el.hidden = !EDIT; if(!EDIT) return;
+  el.innerHTML = [['', '🧲 Close gaps'], ['1', '📌 Free']].map(([v,l]) => `<button class="pill ${!!v===isFree(page)?'on':''}" data-v="${v}" aria-pressed="${!!v===isFree(page)}">${l}</button>`).join('');
+  el.querySelectorAll('button').forEach(b => b.onclick = () => { savePrefs({free:[...P().free.filter(x => x!==page), ...(b.dataset.v ? [page] : [])]}); redraw(); });
+}
+// saved places are "columns on screen:place:box", as a phone and a computer each have their own
+const spots = (list, n, rx) => Object.fromEntries(list.map(x => x.match(rx)).filter(m => m && +m[1]===n).map(m => [m.at(-1), m.slice(2, -1).map(Number)]));
+const keepSpots = (list, n, rx, now) => [...list.filter(x => { const m = x.match(rx); return m && !(+m[1]===n && m.at(-1) in now); }),
+  ...Object.entries(now).map(([k,at]) => `${n}:${at.join(':')}:${k}`)];
+const MONRX = /^(\d+):(\d+):(\d+):(.+)$/, CPRX = /^(\d+):(\d+):(.+)$/;
+function readAfter(d, others, isBefore){      // the order a phone and "Close gaps" use follows what you see: top to bottom
+  const prev = others.filter(isBefore).at(-1);
+  return prev ? {key:d.key, target:prev, mode:'after'} : {key:d.key, target:others[0], mode:'before'};
+}
 function arrangeable(g, hide, drop, spot){      // spot: finds where the pointer is, for a page with columns
   g.classList.add('arr'); g.arr = {drop, spot};
   g.onpointerdown = e => { const el = e.target.closest('.tile');
@@ -5825,14 +5845,15 @@ function beginDrag(el, e, container, folderId){
   document.body.appendChild(ghost); el.classList.add('dragging');
   DRAG = {el, ghost, container, folderId, key:el.dataset.k, target:null, mode:null};
   document.body.classList.add('nosel');
-  const arr = container.arr; let at = e;
-  if(arr) ghost.classList.remove('tile'), ghost.classList.add('arrghost');
+  const arr = container.arr, real = arr && container.classList.contains('free'); let at = e;
+  const gx = real ? e.clientX - r.left : r.width/2, gy = DRAG.gy = real ? e.clientY - r.top : r.height/2;      // free: it stays under your hand as you took it
+  if(arr) ghost.classList.remove('tile'), ghost.classList.add('arrghost'), ghost.classList.toggle('real', real);
   const move = ev => { at = ev;
-    ghost.style.left = (ev.clientX - r.width/2)+'px'; ghost.style.top = (ev.clientY - r.height/2)+'px';
-    container.querySelectorAll('.tile').forEach(t => t.classList.remove('ins-before','ins-after','merge'));
+    ghost.style.left = (ev.clientX - gx)+'px'; ghost.style.top = (ev.clientY - gy)+'px';
+    container.querySelectorAll('.tile,.cell').forEach(t => t.classList.remove('ins-before','ins-after','ins-cell','merge'));
     const under = document.elementFromPoint(ev.clientX, ev.clientY);
     let t = under && under.closest('.tile[data-k]');
-    if(arr?.spot){ [t, DRAG.mode, DRAG.col] = arr.spot(ev, el); DRAG.target = t ? t.dataset.k : null; t?.classList.add('ins-'+DRAG.mode); return; }
+    if(arr?.spot){ [t, DRAG.mode, DRAG.col, DRAG.top] = arr.spot(ev, el); DRAG.target = t ? t.dataset.k : null; t?.classList.add('ins-'+DRAG.mode); return; }
     DRAG.target = null; DRAG.out = folderId && !under?.closest('.fpanel');
     if(!t || t===el || !container.contains(t)) return;
     const tr = t.getBoundingClientRect(), x = (ev.clientX - tr.left) / tr.width;
@@ -6258,7 +6279,7 @@ function tempState(t){ const hot = t.high ? t.high - 5 : 85, warm = t.high ? t.h
   return t.c >= hot ? ['hot','#d63031','▲ Hot'] : t.c >= warm ? ['warm','#c77c02','● Warm'] : ['ok','#1e8e3e','✓ OK']; }
 
 /* ---------- task manager / monitor ---------- */
-let MONTIMER = null, PSORT = store.get('psort', ['cpu', -1]), PRESSED = 0, MONCOL = {}, MONSIG = '';   // MONCOL: each box's column
+let MONTIMER = null, PSORT = store.get('psort', ['cpu', -1]), PRESSED = 0, MONCOL = {}, MONTOP = {}, MONSIG = '';   // each box's column, and how far down
 async function loadMonitor(){
   let s; try { s = await call('api/system'); } catch(e){ return; }
   if(VIEW!=='monitor') return;
@@ -6317,33 +6338,61 @@ function drawMonitor(){
   $('#monEdit').textContent = arrLabel(gone.length); $('#monEdit').classList.toggle('on', EDIT);
   drawTray($('#monTray'), gone.map(k => [k, byKey[k].name]), hideMon);
   drawLists(s); wireCharts(g); packBoxes();
+  drawModes($('#monModes'), 'mon', () => { MONSIG = ''; drawMonitor(); if(isFree('mon')) keepMon(); });
+  if(monCols()===1) $('#monModes').hidden = true;      // one column has only an order
 }
 const MONFIX = {':fans':'<div class="mcard" id="monFans"></div>', ':cooling':'<div class="mcard" id="monCool"></div>', ':storage':'<div class="mcard" id="monStore"></div>',
   ':temps':'<details class="mcard"><summary id="monHot"></summary><div id="monTemps"></div></details>'};      // filled by drawLists()
-function hideMon(k){ const h = new Set(P().nets); h.delete(k) || h.add(k); savePrefs({nets:[...h]}); drawMonitor(); }
+function keepMon(){ const n = monCols(); if(n > 1) savePrefs({monpos:keepSpots(P().monpos, n, MONRX,
+  Object.fromEntries([...$('#monBoxes').querySelectorAll('.mbox')].map(b => [b.dataset.k, [MONCOL[b.dataset.k], MONTOP[b.dataset.k]]])))}); }
+function hideMon(k){ if(EDIT && isFree('mon')) keepMon();
+  const h = new Set(P().nets); h.delete(k) || h.add(k); savePrefs({nets:[...h]}); drawMonitor(); }
 const monCols = () => Math.max(1, Math.floor(($('#monBoxes').clientWidth + 16) / 336));      // as .mgrid's 320px boxes and 16px gaps
 function packBoxes(){       // each box goes in the column you dropped it in, else the leftmost of the shortest ones
   const g = $('#monBoxes'); if(!g || DRAG) return;
   const n = monCols(), els = [...g.children], tall = Array(n).fill(0), sig = n + '\n' + els.map(el => el.dataset.k).join('\n');
   if(sig !== MONSIG){ MONSIG = sig; MONCOL = {};      // kept until then, so boxes don't jump around as their text changes
-    P().moncol.forEach(x => { const [, m, c, k] = x.match(/^(\d+):(\d+):(.*)$/) || []; if(+m===n && +c<n) MONCOL[k] = +c; }); }
-  const high = els.map(el => el.lastElementChild.offsetHeight);
-  els.forEach((el, i) => { const k = el.dataset.k, c = MONCOL[k] ??= tall.findIndex(t => t <= Math.min(...tall) + 40);
-    el.style.gridArea = `${tall[c]+1} / ${c+1} / span ${high[i]+16}`; tall[c] += high[i] + 16; });
+    Object.entries(spots(P().moncol, n, CPRX)).forEach(([k,[c]]) => { if(c < n) MONCOL[k] = c; }); }
+  const free = n > 1 && isFree('mon'), at = free ? spots(P().monpos, n, MONRX) : {};      // free: [column, top] as you left it, lower only if something's in the way
+  g.classList.toggle('free', free);
+  els.map(el => ({el, k:el.dataset.k, h:el.lastElementChild.offsetHeight + 16})).sort((a,b) => (at[a.k]?.[1] ?? 1e9) - (at[b.k]?.[1] ?? 1e9)).forEach(({el, k, h}) => {
+    if(at[k]) MONCOL[k] = Math.min(at[k][0], n-1);
+    const c = MONCOL[k] ??= tall.findIndex(t => t <= Math.min(...tall) + 40), top = MONTOP[k] = Math.max(tall[c], at[k]?.[1] ?? 0);
+    el.style.gridArea = `${top+1} / ${c+1} / span ${h}`; tall[c] = top + h; });
 }
 window.addEventListener('resize', packBoxes);
 function monSpot(e, el){       // the column under the pointer, and the box there to drop before or after
   const r = $('#monBoxes').getBoundingClientRect(), n = monCols(), col = Math.max(0, Math.min(n-1, Math.floor((e.clientX - r.left) / r.width * n)));
+  if($('#monBoxes').classList.contains('free')) return [null, null, col, freeTop(e.clientY - DRAG.gy - r.top, col, el)];
   const there = [...$('#monBoxes').children].filter(b => b!==el && MONCOL[b.dataset.k]===col);
   const t = there.find(b => { const q = b.getBoundingClientRect(); return e.clientY < q.top + q.height/2; });
   return t ? [t, 'before', col] : [there.at(-1), 'after', col];
 }
+function freeTop(y, col, el){       // where it would land: on a box's upper half takes its place, on the lower half goes under it, else right there
+  const g = $('#monBoxes'), tall = b => b.lastElementChild.offsetHeight + 16, top = b => MONTOP[b.dataset.k];
+  const rest = [...g.querySelectorAll('.mbox')].filter(b => b!==el), mine = rest.filter(b => MONCOL[b.dataset.k]===col);
+  y = Math.round(Math.max(0, Math.min(y, Math.max(0, ...rest.map(b => top(b) + tall(b))) + 200)));      // not endlessly far down
+  const on = mine.find(b => y >= top(b) && y < top(b) + tall(b));
+  if(on) y = y < top(on) + tall(on)/2 ? top(on) : top(on) + tall(on);
+  else { const line = [0, ...rest.map(top), ...mine.map(b => top(b) + tall(b))].sort((a,b) => Math.abs(a-y) - Math.abs(b-y))[0];      // line up with a neighbor
+    if(Math.abs(line - y) < 20) y = line; }
+  let s = $('#monSpot'); if(!s){ s = document.createElement('div'); s.id = 'monSpot'; s.className = 'spotbox'; g.append(s); }
+  s.style.gridArea = `${y+1} / ${col+1} / span ${tall(el)-16}`; s.style.height = '100%';
+  return y;
+}
 function dropMon(d){
+  $('#monSpot')?.remove();
   const n = monCols(), all = [...$('#monBoxes').children].map(b => b.dataset.k), p = P();
+  if($('#monBoxes').classList.contains('free')){
+    const rest = all.filter(k => k!==d.key).sort((a,b) => MONTOP[a]-MONTOP[b] || MONCOL[a]-MONCOL[b]);
+    const order = moved(all, p.mon, readAfter(d, rest, k => MONTOP[k] < d.top || MONTOP[k]===d.top && MONCOL[k] < d.col));
+    rest.forEach(k => { if(MONCOL[k]===d.col && MONTOP[k]===d.top) MONTOP[k]++; });      // the one it took the place of goes under it
+    MONCOL[d.key] = d.col; MONTOP[d.key] = d.top; DRAG = null;
+    keepMon(); savePrefs({mon:order}); return drawMonitor();
+  }
   const chg = {mon: moved(all, p.mon, d)};
   if(n > 1){ MONCOL[d.key] = d.col;      // the phone's single column has only an order
-    const now = all.map(k => `${n}:${MONCOL[k]}:${k}`), here = new Set(all);
-    chg.moncol = [...p.moncol.filter(x => { const [m, , ...k] = x.split(':'); return +m!==n || !here.has(k.join(':')); }), ...now]; }
+    chg.moncol = keepSpots(p.moncol, n, CPRX, Object.fromEntries(all.map(k => [k, [MONCOL[k]]]))); }
   DRAG = null; savePrefs(chg); MONSIG = ''; drawMonitor();
 }
 function drawLists(s){
@@ -6403,7 +6452,7 @@ function openMonitor(tab){
   tab = tab==='processes' ? 'processes' : 'performance';
   $('#vMon').innerHTML = `<div class="subtabs"><button class="pill ${tab==='performance'?'on':''}" data-mt="performance">📈 Performance</button>
       <button class="pill ${tab==='processes'?'on':''}" data-mt="processes">📋 Processes</button>
-      ${tab==='performance' ? '<button class="pill" id="monEdit">✎ Arrange</button>' : ''}</div>` + (tab==='performance'
+      ${tab==='performance' ? '<button class="pill" id="monEdit">✎ Arrange</button><span id="monModes" hidden></span>' : ''}</div>` + (tab==='performance'
     ? `<div id="monBoxes" class="mgrid"></div><div id="monTray" class="tray" hidden></div>`
     : `<div class="card"><div class="bar"><b style="flex:1">Processes <span class="ms" id="procCount"></span></b>
       <input class="find" id="pFind" placeholder="Search processes…" style="max-width:260px"></div><div id="procs"><div class="empty">Loading…</div></div></div>`);
@@ -6481,7 +6530,7 @@ const CLOCK_FONTS = {light:['Light','system-ui,-apple-system,"Segoe UI",Roboto,s
 const CLOCK_SIZES = {s:'40px', m:'56px', l:'80px', xl:'112px'};
 function P(){ const p = HOME.prefs || {};
   return {show:{...PREF_DEFAULT.show, ...(p.show||{})}, clock:{...PREF_DEFAULT.clock, ...(p.clock||{})},
-          hidden:Array.isArray(p.hidden) ? p.hidden : [], ...Object.fromEntries(['nets','mon','moncol','cp','cpoff'].map(k => [k, Array.isArray(p[k]) ? p[k] : []])), isize:p.isize || 'm'}; }
+          hidden:Array.isArray(p.hidden) ? p.hidden : [], ...Object.fromEntries(['nets','mon','moncol','cp','cpoff','free','monpos','cppos'].map(k => [k, Array.isArray(p[k]) ? p[k] : []])), isize:p.isize || 'm'}; }
 const isHidden = k => P().hidden.includes(k);
 let PREFSAVE;
 function savePrefs(chg){
@@ -7338,14 +7387,44 @@ async function openControl(sec){
   if(r.actions.length) drawActions($('#cpActs'), r.actions, {cp:sec});
 }
 let CPO = null;       // the last numbers shown on the boxes
-function hideCP(k){ const h = new Set(P().cpoff); h.delete(k) || h.add(k); savePrefs({cpoff:[...h]}); drawCPHome(); }
+let CPN = 1;          // how many boxes fit side by side
+function keepCP(){ savePrefs({cppos:keepSpots(P().cppos, CPN, CPRX, Object.fromEntries([...$('#vCP').querySelectorAll('.cptile')].map(t => [t.dataset.k, [+t.dataset.i]])))}); }
+function placeCP(){      // free: every box in its own spot; arranging also shows the empty spots
+  const g = $('#vCP .cpgrid'), free = isFree('cp'); if(!g || DRAG) return;
+  const tiles = [...g.querySelectorAll('.cptile')]; g.querySelectorAll('.cell').forEach(c => c.remove());
+  tiles.forEach(t => t.style.gridArea = ''); g.classList.toggle('free', free); if(!free) return;
+  const n = CPN = getComputedStyle(g).gridTemplateColumns.split(' ').length, saved = spots(P().cppos, n, CPRX), at = new Map();
+  const rest = tiles.filter(t => { const i = saved[t.dataset.k]?.[0]; if(i===undefined || i > 999 || at.has(i)) return true; at.set(i, t); });
+  let next = Math.max(-1, ...at.keys()) + 1; rest.forEach(t => at.set(next++, t));
+  const area = i => `${Math.floor(i/n)+1} / ${i%n+1}`; at.forEach((t, i) => { t.dataset.i = i; t.style.gridArea = area(i); });
+  if(EDIT) for(let i = 0; i < (Math.ceil(next/n) + 2)*n; i++) if(!at.has(i)){ const c = document.createElement('div'); c.className = 'cell'; c.dataset.i = i; c.style.gridArea = area(i); g.append(c); }
+}
+window.addEventListener('resize', placeCP);
+function cpSpot(e, el){      // the nearest spot, so letting go between two boxes counts too
+  const far = t => { const r = t.getBoundingClientRect(); return Math.hypot(e.clientX - r.left - r.width/2, e.clientY - r.top - r.height/2); };
+  const t = [...$('#vCP').querySelectorAll('.cpgrid [data-i]')].reduce((a,b) => far(b) < far(a) ? b : a);
+  return t!==el ? [t, 'cell', 0, +t.dataset.i] : [null];
+}
+function dropCP(d){
+  const all = [...$('#vCP').querySelectorAll('.cptile')].map(t => t.dataset.k), tile = k => $(`#vCP .cptile[data-k="${k}"]`), was = +tile(d.key).dataset.i; DRAG = null;
+  if(!isFree('cp')) savePrefs({cp:moved(all, P().cp, d)});
+  else if(d.top !== undefined){      // onto another box: the two trade places, the rest stay put
+    if(d.target) tile(d.target).dataset.i = was; tile(d.key).dataset.i = d.top; keepCP();
+    const spot = k => +tile(k).dataset.i, rest = all.filter(k => k!==d.key).sort((a,b) => spot(a) - spot(b));
+    savePrefs({cp:moved(all, P().cp, readAfter(d, rest, k => spot(k) < d.top))});
+  }
+  drawCPHome();
+}
+function hideCP(k){ if(isFree('cp')) keepCP();
+  const h = new Set(P().cpoff); h.delete(k) || h.add(k); savePrefs({cpoff:[...h]}); drawCPHome(); }
 async function drawCPHome(){
   const p = P(), all = CPT.map(t => t[0]), T = Object.fromEntries(CPT.map(t => [t[0], t])), off = all.filter(k => p.cpoff.includes(k));
-  $('#vCP').innerHTML = `<div class="subtabs"><button class="pill ${EDIT?'on':''}" id="cpEdit">${arrLabel(off.length)}</button></div>
+  $('#vCP').innerHTML = `<div class="subtabs"><button class="pill ${EDIT?'on':''}" id="cpEdit">${arrLabel(off.length)}</button><span id="cpModes" hidden></span></div>
     <div class="cpgrid ${EDIT?'editing':''}">${inOrder(all, p.cp).filter(k => !off.includes(k)).map(k => T[k]).map(([id,i,l,d]) => `<a class="cptile ${EDIT?'tile':''}" href="#/control/${id}" data-k="${id}">
       ${arrTools(l)}<span class="cpi">${i}</span><b>${esc(l)}</b><span class="ms">${esc(d)}</span><span class="cpsub" id="cps_${id}"></span></a>`).join('')}</div><div class="tray" id="cpTray" hidden></div>`;
   $('#cpEdit').onclick = () => setEdit(!EDIT);
-  arrangeable($('#vCP .cpgrid'), hideCP, d => { savePrefs({cp:moved(all, P().cp, d)}); drawCPHome(); });
+  arrangeable($('#vCP .cpgrid'), hideCP, dropCP, isFree('cp') && cpSpot); placeCP();
+  drawModes($('#cpModes'), 'cp', () => { drawCPHome(); if(isFree('cp')) keepCP(); });
   drawTray($('#cpTray'), off.map(k => [k, T[k][2]]), hideCP);
   if(CPO) drawCPNums(CPO);
   try { drawCPNums(CPO = await call('api/cp?s=overview')); } catch(e){}
