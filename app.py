@@ -50,7 +50,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.13"
+VERSION = "0.9.14"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 ROOT = "/"
 LISTEN_PORT = 8080
@@ -762,6 +762,7 @@ def system_info(with_procs=False):
     temps = temperatures() + gpu_temps()
     load = [float(x) for x in read("/proc/loadavg", "0 0 0").split()[:3]]
     root_mount = next((m for m in mounts if m["mount"] == "/"), mounts[0])
+    got, at = cooling()
     out = {
         "cpu": cpu.get("cpu", 0.0),
         "cores": [cpu[k] for k in sorted((k for k in cpu if k != "cpu"), key=lambda k: int(k[3:]))],
@@ -774,6 +775,7 @@ def system_info(with_procs=False):
         "net": nets, "disks": disks, "mounts": mounts,
         "temps": [t for t in temps if not t.get("off")], "temps_off": [t for t in temps if t.get("off")],
         "fans": fan_speeds(),
+        "cooling": {"got": got, "age": time.time() - at, "spun": CONFIG.get("cooling_spun", [])},
     }
     if procs is not None:
         out["procs"] = sorted(procs, key=lambda p: (-p["cpu"], -p["mem"]))[:150]
@@ -5192,12 +5194,13 @@ PAGE = r"""<!DOCTYPE html>
   .mcard{background:rgba(255,255,255,.96);color:#222;border-radius:14px;padding:14px 16px}
   .mcard.off{opacity:.6}
   #monLists{align-items:start;margin-top:16px}      /* lists of any length: a long one mustn't stretch the others */
-  #monDisks{display:contents}#monFans{grid-row:span 2}      /* Fans beside the disks, the other two right under them */
+  #monDisks{display:contents}#monAir{grid-row:span 2;display:grid;gap:16px}      /* Fans beside the disks, the other two right under them */
   #monLists details{padding:0}#monLists summary{display:block;padding:14px 16px;cursor:pointer}
   #monLists summary::-webkit-details-marker{display:none}
-  #monLists summary .mrow{margin-top:9px}
+  #monLists summary .mrow,#monCool .mrow{margin-top:9px}
   #monLists [open] .more,#monLists details:not([open]) .less{display:none}
   @media (min-width:1040px){      /* 3 boxes wide: opened, Temperatures takes 2 and Storage moves under Fans */
+    #monLists{grid-template-rows:auto 1fr}
     #monLists:has([open]){grid-template-rows:repeat(3,auto) 1fr}
     #monLists [open]{grid-column:span 2;grid-row:span 3}#monLists [open]+#monStore{grid-column:3}
   }
@@ -6282,13 +6285,19 @@ function drawLists(s){
     const c = p>90?'#d63031':p>75?'#c77c02':C1;
     return `<div class="mount"><div class="mrow"><b>${esc(m.mount)}</b><span>${size(m.total-m.used)} free of ${size(m.total)}</span></div>
       <div class="meter lt"><div style="width:${p}%;background:${c}"></div></div><div class="ms">${esc(m.dev)} · ${esc(m.fs)} · ${pctf(p)} used${p>90?' · ▲ almost full':''}</div></div>`; }).join('')}`;
-  $('#monFans').innerHTML = `<div class="mh"><h3>Fans</h3></div>${s.fans.length ? `<table class="temps">${s.fans.map(f =>
+  $('#monFans').innerHTML = `<div class="mh"><h3>Motherboard and graphics fans</h3></div>${s.fans.length ? `<table class="temps">${s.fans.map(f =>
     `<tr class="${f.speed?'':'off'}"><td>${esc(f.name)}${f.name!==f.label?` <span class="ms">${esc(f.label)}</span>`:''}</td>
       <td><b>${f.speed.toFixed(0)} ${f.unit}</b>${f.speed?'':'<div class="ms">not spinning</div>'}</td>
       <td class="pa"><button class="btn sm" data-fan="${esc(f.key)}" data-n="${esc(f.name)}" aria-label="Name ${esc(f.name)}">✎ Name</button>
         <button class="btn sm" data-mute="${esc(f.key)}" data-on="${f.mute?1:''}" title="${f.mute?'Alerts are off for this fan':'You get an alert if this fan stops'}">${f.mute?'🔕 Muted':'🔔 Alerts'}</button></td></tr>`).join('')}</table>` : ''}
     ${s.fans.some(f => f.unit==='RPM') ? '' : `<div class="ms" style="padding:8px 0">No case fans found. On most ASUS boards, these two commands turn on the motherboard's sensors, now and at every start:
       <pre class="cmds">sudo modprobe nct6775\necho nct6775 | sudo tee /etc/modules-load.d/nct6775.conf</pre></div>`}`;
+  const cl = s.cooling, mins = Math.floor(cl.age/60);
+  $('#monCool').innerHTML = `<div class="mh"><h3>Corsair cooling</h3><span class="ms">${Object.keys(cl.got).length ? mins<1 ? 'read just now' : `read ${mins} min ago` : ''}</span></div>` +
+    (Object.entries(cl.got).map(([n,v]) => { const bad = !v && (n==='pump' || cl.spun.includes(n));
+      return `<div class="mrow"><span>${cap(n)}</span>${n==='water' ? `<b>${v.toFixed(1)}°C</b>` : v ? `<b>${v.toFixed(0)} RPM</b>`
+        : bad ? '<b style="color:#d63031">▲ stopped · 0 RPM</b>' : '<span>0 RPM · probably an empty port</span>'}</div>`; }).join('')
+    || '<div class="ms" style="padding:8px 0">Cooling readings unavailable: no fresh readings from the Corsair controller.</div>');
   $('#monLists').hidden = false;
 }
 function drawProcs(s){
@@ -6320,7 +6329,7 @@ function openMonitor(tab){
       <button class="pill ${tab==='processes'?'on':''}" data-mt="processes">📋 Processes</button>
       <button class="pill" id="monHid" hidden></button></div>` + (tab==='performance'
     ? `<div id="monCards" class="mgrid"><div class="empty" style="color:#ccc">Loading…</div></div>
-      <div id="monLists" class="mgrid" hidden><div id="monDisks"></div><div class="mcard" id="monFans"></div>
+      <div id="monLists" class="mgrid" hidden><div id="monDisks"></div><div id="monAir"><div class="mcard" id="monFans"></div><div class="mcard" id="monCool"></div></div>
         <details class="mcard"><summary id="monHot"></summary><div id="monTemps"></div></details><div class="mcard" id="monStore"></div></div>`
     : `<div class="card"><div class="bar"><b style="flex:1">Processes <span class="ms" id="procCount"></span></b>
       <input class="find" id="pFind" placeholder="Search processes…" style="max-width:260px"></div><div id="procs"><div class="empty">Loading…</div></div></div>`);
