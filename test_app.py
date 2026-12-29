@@ -307,7 +307,8 @@ class NetworkBoxes(unittest.TestCase):
 
     def test_arranged_pages_are_saved(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(app, "CONFIG_PATH", d + "/config.json"):
-            new = {"mon": [":fans", "jellyfin@media_default"], "moncol": ["3:0::fans"], "cp": ["logs", "users"], "cpoff": ["time"]}
+            new = {"mon": [":fans", "jellyfin@media_default"], "moncol": ["3:0::fans"], "cp": ["logs", "users"], "cpoff": ["time"],
+                   "free": ["mon"], "monpos": ["3:0:640::fans"], "cppos": ["4:12:users"]}
             app.save_home({"prefs": {**new, "cp": new["cp"] + [7, "", "x" * 500]}})
             app.save_home({"prefs": {"isize": "l"}})                     # from a page left open since before the update
             self.assertEqual({k: app.get_home()["prefs"][k] for k in new}, new)
