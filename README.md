@@ -49,7 +49,8 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   Nothing is restarted or run until you tap the button
 - **🤖 Local AI (optional):** with Ollama on the server, chat with it on the dashboard's **🤖 AI chat** page, ask with
   **/ask** in Discord, or tap **🤖 Explain** under an alert, log or security summary for a plain-English answer.
-  It runs on your own server, so there's no AI bill
+  It runs on your own server, so there's no AI bill. **It remembers:** tell it something about your server ("6 fans pull
+  air in and 4 push it out") and it notes it by itself, for every new chat, on the page and in Discord
 - **Files:** browse, edit, upload (button or drag & drop), new file/folder, rename, delete to trash
 - **⚙ Settings:** choose what the home screen shows (clock, date, weather, CPU, memory, disk, temperature,
   up time, live info, search), clock style and size, 12/24-hour, seconds, icon size, which apps appear,
@@ -146,5 +147,8 @@ unless you chose root there), shows the command and waits for your tap, and stop
 Since your Discord account can then run commands on the server, turn on two-factor login in Discord.
 The AI only answers: it can't run or change anything. It runs in Ollama on this server, so your questions,
 the server's status and app logs go to it and not to an AI company. Answers to **/ask** and **🤖 Explain** show up
-in your Discord channel like the bot's other messages; the AI chat page keeps your chat in that browser only. It can be wrong, so check a command it suggests before you run it.
+in your Discord channel like the bot's other messages; the AI chat page keeps your chat in that browser only.
+Its notes are in `/etc/server-gui/ai-notes.txt` on the server, one fact a line. It writes them after an answer, from your own
+messages only: not from logs, alerts or longer text you paste on the page. In Discord it can't tell what you pasted. Ask it
+"what do you remember?", or tell it to correct or forget something; `sudo journalctl -u server-gui | grep "AI notes"` shows every change. It can be wrong, so check a command it suggests before you run it.
 **/security** only reads Wazuh's alert file.
