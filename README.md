@@ -116,6 +116,11 @@ With the Discord bot on, it looks once a minute and posts when:
 - a fan it has seen spinning stops (a graphics card's fan only while the card is hot);
 - a part stays within 15°C of its limit, or climbs 15°C or more within 10 minutes and gets close to that.
 
+Corsair cooling: if a cron job saves liquidctl's JSON in `/var/lib/cooling/status.json`, the pump, "Corsair fan" and water
+readings are in **/status**, the daily reports and what the AI sees. The bot posts when the pump (urgent: it pings you) or
+a Corsair fan it has seen spinning reads 0 RPM twice in a row. If the file is missing or over 15 minutes old, it says the
+readings are unavailable. It only reads that file, and never runs liquidctl or changes a fan's speed.
+
 The alert says what's hot, how fast the fans spin, what's working the server hardest and what to do. The local AI adds
 its own advice if it's running. **Restart** and **Shut down** only happen when you tap them, and Shut down asks again first.
 

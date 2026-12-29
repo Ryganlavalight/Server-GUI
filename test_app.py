@@ -590,7 +590,8 @@ class Heat(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         d = self.tmp.name
-        self.old = app.HWMON, app.CONFIG, app.CONFIG_PATH
+        self.old = app.HWMON, app.CONFIG, app.CONFIG_PATH, app.COOLING
+        app.COOLING = d + "/status.json"
         app.HWMON, app.CONFIG, app.CONFIG_PATH = d + "/hw/hwmon*", {}, d + "/config.json"
         for i, (chip, dev, inputs) in enumerate(IDLE):
             os.makedirs(f"{d}/dev{i}/{dev}")
@@ -612,7 +613,7 @@ class Heat(unittest.TestCase):
         self.now = 1000
 
     def tearDown(self):
-        app.HWMON, app.CONFIG, app.CONFIG_PATH = self.old
+        app.HWMON, app.CONFIG, app.CONFIG_PATH, app.COOLING = self.old
         app.GPU.update(tried=0, read=0, cards=[])
         self.tmp.cleanup()
 
@@ -774,6 +775,61 @@ class Heat(unittest.TestCase):
             app.discord_api, app.run_full = orig
             app.DISCORD["owner"] = ""
 
+    # Betron's real file, 2026-12-29
+    REAL = {"Pump speed": 2315, "Fan speed 1": 574, "Fan speed 2": 580, "Fan speed 3": 589, "Fan speed 4": 380,
+            "Fan speed 5": 0, "Fan speed 6": 391, "Water temperature": 30.7}
+
+    def cool(self, age=0, **change):
+        """Write the cron job's file as if `age` seconds ago; pump=0 or fan3=0 changes a reading."""
+        now = dict(self.REAL)
+        for k, v in change.items():
+            now["Pump speed" if k == "pump" else f"Fan speed {k[3:]}"] = v
+        self.put("status.json", json.dumps([{"bus": "hid", "description": "Corsair Commander ST (broken)", "status": [
+            {"key": k, "value": v, "unit": "°C" if k.startswith("Water") else "rpm"} for k, v in now.items()]}]))
+        os.utime(app.COOLING, (time.time() - age,) * 2)
+
+    def test_cooling_line(self):
+        self.assertIn("Cooling readings unavailable", app.discord_status())              # no file
+        self.cool()
+        text = app.discord_status()                                     # what /status, the reports and the AI get
+        self.assertIn("💧 pump 2315 RPM · Corsair fan 1 574 RPM · Corsair fan 2 580 RPM", text)
+        self.assertIn("Corsair fan 5 0 RPM (never seen spinning, probably an empty port) · Corsair fan 6 391 RPM · "
+                      "water 30.7°C", text)
+        self.assertNotIn("broken", text)                                # that's in the device's name, not a reading
+        self.cool(age=901)
+        self.assertIn("Cooling readings unavailable", app.discord_status())
+        self.assertNotIn("RPM", app.cooling_line())
+        for junk in ("", "[]", "{}", '[{"status": [{"key": null, "value": 1}]}]'):
+            self.put("status.json", junk)
+            self.assertIn("unavailable", app.cooling_line(), junk)
+
+    def test_cooling_alerts(self):
+        st = {}
+        look = lambda: set(app.cooling_watch(st))
+        self.cool(age=800)
+        self.assertEqual(look(), set())
+        self.cool(age=700, pump=0, fan3=0)
+        self.assertEqual((look(), look()), (set(), set()))              # the same reading twice counts once
+        self.cool(age=600, pump=0, fan3=0)
+        self.assertEqual(look(), {"cooling:pump", "cooling:Corsair fan 3"})         # never fan 5, the empty port
+        self.cool(age=901, pump=0)
+        self.assertEqual(look(), {"cooling:pump", "cooling:Corsair fan 3"})         # old file: no "cleared"
+        self.cool(age=500, pump=0)
+        self.assertEqual(look(), {"cooling:pump"})
+        self.cool(age=400)
+        self.assertEqual(look(), set())
+        self.cool(age=300, fan3=0)
+        self.assertEqual(look(), set())
+        self.cool(age=200)
+        self.assertEqual(look(), set())
+        self.cool(age=100, fan3=0)
+        self.assertEqual(look(), set())                                 # 0, spinning, 0: not two in a row
+        st = {}                                                         # the dashboard restarted
+        self.cool(age=50, fan3=0)
+        look()
+        self.cool(age=0, fan3=0)
+        self.assertEqual(look(), {"cooling:Corsair fan 3"})             # it remembers which fans normally spin
+
     def test_the_bot_posts_it(self):
         """The real loop, three minutes long: a stopped fan and a hot CPU, then both fine again."""
         posts, asked = [], []
@@ -784,8 +840,10 @@ class Heat(unittest.TestCase):
         app.list_apps = lambda: [{"kind": "docker", "name": "jellyfin", "status": "active", "image": ""}]
         app.busiest = lambda: {"cpu": [("ffmpeg", 12.0, ("docker", "jellyfin"))], "disk": [], "docker": [], "gpu": []}
         app.ai_ask = lambda messages: asked.append(messages) or ("Restart Jellyfin.", "test-model")
-        steps, ticks = [lambda: self.cpu(78), lambda: (self.cpu(87), self.put("hw/hwmon4/fan5_input", 0)),
-                        lambda: (self.cpu(36), self.put("hw/hwmon4/fan5_input", 2200))], []
+        self.cool(age=300, pump=0)
+        steps, ticks = [lambda: (self.cpu(78), self.cool(age=0, pump=0)),
+                        lambda: (self.cpu(87), self.put("hw/hwmon4/fan5_input", 0)),
+                        lambda: (self.cpu(36), self.put("hw/hwmon4/fan5_input", 2200), self.cool(age=-1))], []
 
         def fake_sleep(seconds):
             ticks.append(1)
@@ -796,13 +854,13 @@ class Heat(unittest.TestCase):
                 elif len(ticks) >= 240:
                     app.DISCORD["gen"] = -1
         gen = app.DISCORD["gen"]
-        app.DISCORD.update(gen=7, ready=7)
+        app.DISCORD.update(gen=7, ready=7, owner="111")
         app.time.sleep = fake_sleep
         try:
             app.discord_watch(7, "1")
         finally:
             app.time.sleep = sleep
-            app.DISCORD.update(gen=gen, ready=-1)
+            app.DISCORD.update(gen=gen, ready=-1, owner="")
             for n, v in orig.items():
                 setattr(app, n, v)
         text = "\n".join(p.get("content", "") for p in posts)
@@ -815,6 +873,12 @@ class Heat(unittest.TestCase):
         self.assertIn("ffmpeg", asked[0][0]["content"])
         self.assertIn("✅ Cleared: 🌀 fan5 stopped", text)
         self.assertIn("✅ Cleared: 🌡️ Running hot", text)
+        pump = next(p for p in posts if "URGENT: the cooling pump stopped" in p.get("content", ""))
+        self.assertEqual(pump["allowed_mentions"], {"users": ["111"]})  # the only alert that pings
+        self.assertTrue(pump["content"].startswith("<@111> "))
+        self.assertEqual(pump["components"][0]["components"][0]["custom_id"], "poweroff")
+        self.assertEqual(hot["allowed_mentions"], app.QUIET)
+        self.assertIn("✅ Cleared: 🚨 URGENT", text)
 
 
 if __name__ == "__main__":
