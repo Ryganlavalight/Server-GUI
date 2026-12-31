@@ -20,7 +20,7 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   for Vaultwarden, Ollama, Gitea, databases, Docker, SSH, file sharing, fail2ban and WireGuard
 - **🎛️ Control Panel:** Users (add, password, admin, lock, delete), File sharing (Samba shares),
   Devices & drives, Hardware & power, Network (server name, addresses, Tailscale), Security
-  (firewall rules, SSH, failed sign-ins), Logs, Date & time, Docker, **🔧 Server commands** (processor,
+  (firewall rules, SSH, failed sign-ins), Logs, Date & time, **🤖 AI** (see below), Docker, **🔧 Server commands** (processor,
   memory sticks, graphics card, cable speed, slow startup, scheduled tasks, big files, RAID / ZFS health).
   **✎ Arrange** moves its sections, hides one (⊖) or puts it back; Ctrl+K still finds a hidden one
 - **🧰 All tools (in the Control Panel):** everyday server commands: health check, failed services, kernel warnings, disk health,
@@ -57,7 +57,9 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **🤖 Local AI (optional):** with Ollama on the server, chat with it on the dashboard's **🤖 AI chat** page, ask with
   **/ask** in Discord, or tap **🤖 Explain** under an alert, log or security summary for a plain-English answer.
   It runs on your own server, so there's no AI bill. **It remembers:** tell it something about your server ("6 fans pull
-  air in and 4 push it out") and it notes it by itself, for every new chat, on the page and in Discord
+  air in and 4 push it out") and it notes it by itself, for every new chat, on the page and in Discord.
+  **Control Panel → 🤖 AI** shows all of it: whether it's awake, its notes (fix one, forget one, add one), the files it
+  lives in, and everything it reads before an answer
 - **Files:** browse, edit, upload (button or drag & drop), new file/folder, rename, delete to trash. **🗑 Trash** shows where each
   thing was, and **↩ Restore** puts it back (never over something newer). In the editor, **🕘 Old versions** brings back an earlier save
 - **⚙ Settings:** choose what the home screen shows (clock, date, weather, CPU, memory, disk, temperature,
@@ -166,5 +168,6 @@ the server's status and app logs go to it and not to an AI company. Answers to *
 in your Discord channel like the bot's other messages; the AI chat page keeps your chat in that browser only.
 Its notes are in `/etc/server-gui/ai-notes.txt` on the server, one fact a line. It writes them after an answer, from your own
 messages only: not from logs, alerts or longer text you paste on the page. In Discord it can't tell what you pasted. Ask it
-"what do you remember?", or tell it to correct or forget something; `sudo journalctl -u server-gui | grep "AI notes"` shows every change. It can be wrong, so check a command it suggests before you run it.
+"what do you remember?", or tell it to correct or forget something. **Control Panel → 🤖 AI** lists them too, with buttons to fix or
+forget each one and **What changed in the AI's notes**, which shows the last 100 changes. It can be wrong, so check a command it suggests before you run it.
 **/security** only reads Wazuh's alert file.

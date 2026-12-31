@@ -798,6 +798,49 @@ class DiscordBot(unittest.TestCase):
                 self.assertEqual(f.read(), b"\xff\xfe")
             app.ai_open([{"role": "user", "content": "hi"}], app.AI_PAGE)     # and the AI still answers
 
+    def test_ai_section(self):
+        """The Control Panel's AI section: it shows what the AI really reads, and changes only the note you picked."""
+        said, brain = {}, "/nowhere/models/blobs/sha256-27cd"
+        gpt = {"name": "gpt-oss:20b", "size": 100, "size_vram": 95, "expires_at": "2026-12-31T03:36:49Z"}
+        ollama = {"tags": {"models": [{"name": "small:1b", "size": 5}, gpt]}, "ps": {"models": [gpt]}, "version": {"version": "0.40.26"},
+                  "show": {"modelfile": f"# FROM gpt-oss:20b\n\nFROM {brain}\nTEMPLATE x\n"}}
+
+        def fake_urlopen(req, timeout=None, context=None):
+            url = req if isinstance(req, str) else req.full_url
+            if url.endswith("/api/chat"):
+                said.update(json.loads(req.data))
+            return io.BytesIO(json.dumps(ollama.get(url.split("/api/")[1], {})).encode())
+        fix = lambda op, old="", new="": app.CP_OPS["ai"]({"op": op, "old": old, "new": new})["notes"]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(app, "CONFIG_PATH", os.path.join(d, "config.json")), \
+                mock.patch.object(app.urllib.request, "urlopen", fake_urlopen), contextlib.redirect_stdout(io.StringIO()) as log, \
+                mock.patch.object(app, "discord_status", lambda title: title), \
+                mock.patch.object(app, "list_apps", lambda: [{"kind": "docker", "name": "ai", "image": "ollama/ollama:latest", "status": "active"}]):
+            app.save_discord({"token": "s3cret", "model": "gpt-oss:20b"})
+            self.assertEqual(fix("add", new=" Six fans\npull air in. "), ["Six fans pull air in."])       # one note is one line
+            self.assertEqual(fix("add", new="Plex is for movies."), ["Six fans pull air in.", "Plex is for movies."])
+            info = app.cp_info("ai")
+            self.assertEqual((info["size"], info["awake"]["size_vram"], info["app"]), (100, 95, {"kind": "docker", "name": "ai"}))
+            self.assertIn([brain, False], [[p[1], p[3]] for p in info["places"]])                         # not a folder here: no link
+            self.assertIn(app.discord_path("ai-notes.txt"), [p[1] for p in info["places"]])
+            self.assertNotIn("s3cret", json.dumps(info))
+            app.ai_open([{"role": "user", "content": "hi"}], app.AI_PAGE)
+            read = [text for what, text in info["reads"] if text not in (app.AI_DISCORD, app.AI_LEARN)]
+            self.assertEqual("".join(read), said["messages"][0]["content"])                               # word for word
+            self.assertEqual(fix("fix", "Plex is for movies.", "plex is for movies."), ["Six fans pull air in.", "plex is for movies."])
+            for wrong in (("fix", "Not there.", "x"), ("forget", "Not there."), ("add", "", "PLEX is for movies."),
+                          ("fix", "Six fans pull air in.", " "), ("add", "", "x" * 301), ("reset",)):
+                with self.assertRaises(app.ApiError):
+                    fix(*wrong)
+            self.assertEqual(fix("forget", "Six fans pull air in."), ["plex is for movies."])
+            self.assertEqual(fix("read"), app.ai_notes())
+            self.assertIn("AI notes: - Six fans pull air in.", log.getvalue())                             # can be brought back
+            self.assertEqual(app.cp_info("overview")["notes"], 1)
+            app.save_file(app.discord_path("ai-notes.txt"), "".join(f"{i} {'x' * 290}\n" for i in range(20)))
+            with self.assertRaises(app.ApiError):                                                         # full
+                fix("add", new="y" * 200)
+            ollama.clear()                                                                                # Ollama stopped
+            self.assertEqual((app.cp_info("ai")["model"], len(app.cp_info("ai")["notes"])), ("", 20))
+
     def test_chat_page_streams(self):
         seen = {}
         lines = (b'{"message": {"content": "", "thinking": "hmm"}, "done": false}\n'
