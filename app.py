@@ -51,7 +51,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.22"
+VERSION = "0.9.23"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -1160,7 +1160,7 @@ ONCE = {                   # what a one-time button may do to the whole server: 
     "gui_back": ("⏪ Put the dashboard's previous version back? The bot goes offline for a moment too.", "Yes, go back")}
 # buttons that only show something, so /tool and /manage press them right away. Any other one asks first.
 LOOK_ONLY = set("""health failed dmesg smart sensors bigdirs dockerdf ips listening ping ufw who f2b lsblk lsusb lspci authlog errboot
-    errweek boots lastlog timeinfo about cpu board ram gpu link pi boot timers bigfiles raid zfs smbstatus smbtest tsstatus
+    errweek boots lastlog timeinfo ai_changes about cpu board ram gpu link pi boot timers bigfiles raid zfs smbstatus smbtest tsstatus
     check test status errors ports pkginfo stats top du noupdate ts_status ts_ip ts_netcheck ts_ping ts_exits ts_serve ts_version
     dk_ps dk_images dk_df ssh_logins ssh_keys smb_shares smb_files smb_users f2b_jails dns_status nm_devices snap_list
     snap_updates uu_log wg_show ngx_sites ph_status ph_query ph_version jf_health jf_info jf_gpu px_info px_gpu im_users
@@ -1177,7 +1177,9 @@ AI_SYSTEM = ("You look after a home server (Ubuntu Linux, apps in Docker) for it
              "the motherboard's own fan1 to fan5 are different fans, so always use the full names. If the cooling readings "
              "are unavailable, say just that: it doesn't mean the pump or a fan failed. You remember what the owner tells you: "
              "after each answer, lasting facts from their message go into your notes by themselves, and you see those notes "
-             "in every new chat, here and in Discord. If they ask you to forget something, it leaves your notes the same way.\n\n")
+             "in every new chat, here and in Discord. If they ask you to forget something, it leaves your notes the same way. You "
+             "live on this server yourself: you're an AI model run by Ollama, not by an AI company. In the dashboard, Control Panel "
+             "→ AI shows where your files are, all you read, and your notes, which they can fix there.\n\n")
 AI_NOTES_MAX = 6000                    # characters: more would push the question out of the AI's memory (num_ctx)
 AI_NOTES_LOCK = threading.Lock()       # one message at a time, so two can't overwrite each other's notes
 AI_LEARN = ("You keep the notes of an AI that looks after a home server. You get its notes and the owner's newest message. "
@@ -1601,7 +1603,7 @@ def discord_gui():
 def discord_tools():
     """The buttons /tool can press: All tools and the Control Panel's. Reboot and shut down have commands of their own."""
     acts = {a["id"]: a for a in server_tools()}
-    for section in ("shares", "devices", "security", "logs", "time", "server"):
+    for section in ("shares", "devices", "security", "logs", "time", "server", "ai"):
         acts.update((a["id"], a) for a in cp_actions(section))
     return [a for a in acts.values() if a["id"] not in ("reboot", "poweroff")]
 
@@ -1709,8 +1711,14 @@ def ai_open(messages, where, stream=False):
     if not model:
         raise ApiError(503, "The AI isn't running, or isn't set up yet. To start it: sudo systemctl restart ollama. "
                             "To set it up: Settings → 💬 Discord has the commands.")
-    system = AI_SYSTEM + where + ai_notes_text() + discord_status("The server right now") + history_line() + "\n\n" + discord_apps()
-    return ai_send(model, system, messages, stream), model
+    return ai_send(model, "".join(text for _, text in ai_reads(where)), messages, stream), model
+
+
+def ai_reads(where):
+    """All the AI reads before an answer, in this order: [what it is, the text]."""
+    return [["Its instructions", AI_SYSTEM], ["Where you're asking", where], ["Its notes", ai_notes_text()],
+            ["The server right now", discord_status("The server right now")],
+            ["The last 24 hours", history_line() + "\n\n"], ["Your apps", discord_apps()]]
 
 
 def ai_send(model, system, messages, stream=False):
@@ -1782,6 +1790,14 @@ def ai_edit_notes(notes, reply):
     return list(new.values())
 
 
+def ai_save_notes(old, new):
+    save_file(discord_path("ai-notes.txt"), "".join(n + "\n" for n in new))
+    for sign, a, b in (("-", old, new), ("+", new, old)):      # in the service's log, if one goes missing
+        for n in a:
+            if n not in b:
+                print(f"AI notes: {sign} {n}", flush=True)
+
+
 def ai_learn(said):
     """After an answer: let the AI note what the owner just taught it. `said` holds only the owner's own messages,
     newest last: never logs or the AI's answers, so a stranger's text in a log can't get into the notes."""
@@ -1798,13 +1814,37 @@ def ai_learn(said):
                    + "\n\nThe owner's newest message:\n" + said[-1][:6000])
             new = ai_edit_notes(notes, ai_text(ai_send(model, AI_LEARN, [{"role": "user", "content": ask}])))
             if new != notes:
-                save_file(discord_path("ai-notes.txt"), "".join(n + "\n" for n in new))
-                for sign, a, b in (("-", notes, new), ("+", new, notes)):      # in the service's log, if one goes missing
-                    for n in a:
-                        if n not in b:
-                            print(f"AI notes: {sign} {n}", flush=True)
+                ai_save_notes(notes, new)
     except Exception as e:
         print(f"AI notes: nothing saved: {e}", flush=True)
+
+
+def ai_info():
+    """For the Control Panel's AI section: how the AI is doing, its notes, where it lives and all it reads."""
+    model, brain, info, unit = ai_model(), "", {}, "/etc/systemd/system/ollama.service"
+    if model:
+        try:
+            tags = http_json(OLLAMA + "/api/tags")["models"]
+            awake = [m for m in http_json(OLLAMA + "/api/ps")["models"] if m["name"] == model]
+            info = {"models": [m["name"] for m in tags], "size": [m["size"] for m in tags if m["name"] == model][0],
+                    "version": http_json(OLLAMA + "/api/version")["version"], "awake": awake[0] if awake else None}
+            show = http_json(OLLAMA + "/api/show", {"Content-Type": "application/json"}, json.dumps({"model": model}).encode())
+            brain = (re.findall(r"(?m)^FROM (/.+)", show["modelfile"]) or [""])[0]
+        except (OSError, ValueError, LookupError, TypeError):      # it stopped just now: the rest is still worth showing
+            pass
+    places = [["📝 Its notes", discord_path("ai-notes.txt"), "What you taught it, one fact a line."],
+              ["🧠 Its brain", brain, "The AI model itself. Talking to it doesn't change it: what it learns goes in its notes."],
+              ["⚙️ The program that runs it", shutil.which("ollama"), "Ollama: it loads the brain and writes the answers."],
+              ["🔌 What starts it", os.path.exists(unit) and unit, "Starts Ollama together with the server."],
+              ["📋 Its instructions", gui_file(), "They're inside this dashboard's own program."],
+              ["📈 The history it reads", history_path(), "The last week of temperatures and load. It sees the last 24 hours."]]
+    reads = ai_reads(AI_PAGE)
+    reads.insert(2, ["In Discord it reads this instead", AI_DISCORD])
+    return {**info, "model": model, "busy": AI_NOTES_LOCK.locked(), "notes": ai_notes(), "max": AI_NOTES_MAX,   # busy: still noting
+            "app": next(({"kind": a["kind"], "name": a["name"]} for a in list_apps()      # the service, or a Docker app
+                         if re.search(r"^ollama$|(^|/)ollama/ollama(:|@|$)", a.get("image") or a["name"])), None),
+            "places": [[*p, os.path.isdir(os.path.dirname(p[1]))] for p in places if p[1]],      # not there: inside Docker
+            "reads": reads + [["After its answer, to take notes", AI_LEARN]]}
 
 
 def apps_named(text):
@@ -5067,7 +5107,35 @@ def cp_time(b):
     raise ApiError(400, "unknown action")
 
 
-CP_OPS = {"users": cp_users, "shares": cp_shares, "network": cp_network, "security": cp_security, "time": cp_time}
+def cp_ai(b):
+    """Your own changes to the AI's notes. `old` is the note as the page showed it, `new` what it should say.
+    "read" only waits until the AI has noted what you just told it."""
+    op, old, new = b.get("op"), str(b.get("old") or ""), " ".join(str(b.get("new") or "").split())
+    if op not in ("add", "fix", "forget", "read"):
+        raise ApiError(400, "unknown action")
+    if op in ("add", "fix") and not 0 < len(new) <= 300:
+        raise ApiError(400, "A note is one fact, up to 300 characters.")
+    if not AI_NOTES_LOCK.acquire(timeout=20):
+        raise ApiError(503, "The AI is writing in its notes right now. Try again in a moment.")
+    try:
+        notes = ai_notes()
+        if op == "read":
+            return {"notes": notes}
+        if op != "add" and old not in notes:
+            raise ApiError(409, "The AI changed that note in the meantime. Open this page again to see it.")
+        if op != "forget" and new.lower() in (n.lower() for n in notes if n != old):
+            raise ApiError(409, "It already has that note.")
+        changed = {"add": notes + [new], "fix": [new if n == old else n for n in notes],
+                   "forget": [n for n in notes if n != old]}[op]
+        if op != "forget" and len("\n".join(changed)) > AI_NOTES_MAX:
+            raise ApiError(409, "Its notes are full. Forget one first.")
+        ai_save_notes(notes, changed)
+    finally:
+        AI_NOTES_LOCK.release()
+    return {"notes": changed}
+
+
+CP_OPS = {"users": cp_users, "shares": cp_shares, "network": cp_network, "security": cp_security, "time": cp_time, "ai": cp_ai}
 
 
 def dmi(k):
@@ -5156,12 +5224,18 @@ def cp_info(section):
         return {"timezone": t.get("Timezone", local_tz()), "ntp": t.get("NTP") == "yes",
                 "synced": t.get("NTPSynchronized") == "yes", "now": time.strftime("%A %d %B %Y, %H:%M:%S %Z"),
                 "zones": run(["timedatectl", "list-timezones"]).split()}
+    if section == "ai":
+        return ai_info()
     if section in ("logs", "server"):
         return {}
     if section == "overview":
         s = system_info()
         u = people()
-        return {"users": len([x for x in u if not x["root"]]), "shares": len(smb_shares()) if shutil.which("smbd") else None,
+        try:
+            notes = len(ai_notes())
+        except (OSError, ValueError):              # unreadable: the other boxes still get their numbers
+            notes = None
+        return {"notes": notes, "users": len([x for x in u if not x["root"]]), "shares": len(smb_shares()) if shutil.which("smbd") else None,
                 "disks": len([1 for d in glob.glob("/sys/block/*") if not os.path.basename(d).startswith(("loop", "ram", "zram"))]),
                 "ip": next((x.split("/")[0] for a in cp_info("network")["ifaces"] for x in a["ips"] if "." in x and not x.startswith("100.")), ""),
                 "ufw_on": "Status: active" in (run(["ufw", "status"]) if shutil.which("ufw") else ""),
@@ -5220,6 +5294,9 @@ def cp_actions(section):
                pick("dmesg", "failed", "journal")
     if section == "time":
         return [act("timeinfo", "Clock details", "Time zone, sync status and the hardware clock.", [["timedatectl"]], group="Date & time")]
+    if section == "ai":
+        return [act("ai_changes", "What changed in the AI's notes", "The last 100 changes: what it learned (+) and lost (-), with the date. To bring one back, add it again.",
+                    [["sh", "-c", 'journalctl -u server-gui --no-pager | grep "AI notes: " | tail -n 100 | grep . || echo "Nothing yet."']], group="Its notes")]
     if section == "server":
         g = "About this machine"
         a = [act("about", "About this machine", "Its model, operating system and Linux version.", [["hostnamectl"]], group=g),
@@ -6159,6 +6236,9 @@ PAGE = r"""<!DOCTYPE html>
   .drv+.drv{border-top:6px solid #f3f4f8}
   .cpcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
   .ifc table{width:100%}
+  .where{font:13px/1.5 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}.where[href]{color:var(--accent);filter:brightness(.85)}
+  .reads details{border-top:1px solid #f0f0f0}
+  .reads details>div{padding:0 16px 14px;font-size:14px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
   #cpMain>*+*{margin-top:14px}
   @media (max-width:600px){
     .cpgrid{grid-template-columns:1fr 1fr;gap:10px}.cptile{padding:13px;min-height:116px;border-radius:16px}
@@ -6224,7 +6304,7 @@ PAGE = r"""<!DOCTYPE html>
   .ph{font-size:12px;color:#888;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .pfoot{display:flex;gap:16px;padding:8px 16px;font-size:12px;color:#999;border-top:1px solid #eee}
   .seg{display:inline-flex;gap:4px}
-  a.btn{text-decoration:none;display:inline-flex;align-items:center}
+  a.btn{text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
   .apphead>.icon{margin:0;flex-shrink:0}
   .card{overflow-x:auto}
   /* ---- phone layout ---- */
@@ -6722,7 +6802,7 @@ function paletteItems(q){
   const pages = [['🏠','Home / Apps','#/apps'],['📊','Monitor (Task Manager)','#/monitor'],['📁','Files','#/files'],
     ['🛍️','App Store','#/store'],['🐳','Docker apps','#/docker'],['💻','Terminal','#/terminal'],['🤖','AI chat','#/ai'],['🎛️','Control Panel','#/control'],['👤','Users','#/control/users'],['🗂️','File sharing','#/control/shares'],
     ['🔌','Devices & drives','#/control/devices'],['🖥️','Hardware & power','#/control/hardware'],['🔧','Server commands','#/control/server'],['🌐','Network','#/control/network'],
-    ['🛡️','Security & firewall','#/control/security'],['📜','Logs','#/control/logs'],['🕐','Date & time','#/control/time'],['📋','Processes','#/monitor/processes'],['📅','History graphs','#/monitor/history'],['🧰','All tools','#/control/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
+    ['🛡️','Security & firewall','#/control/security'],['📜','Logs','#/control/logs'],['🕐','Date & time','#/control/time'],['🧠','AI notes and files','#/control/ai'],['📋','Processes','#/monitor/processes'],['📅','History graphs','#/monitor/history'],['🧰','All tools','#/control/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
   pages.forEach(([i,l,h]) => items.push({icon:i, label:l, hint:'Page', run:() => go(h)}));
   items.push({icon:'＋', label:'New container', hint:'Docker', run:() => newContainerDialog()});
   Object.entries(HOME.folders).forEach(([id,f]) => items.push({icon:'🗂️', label:f.name, hint:'Folder', run:() => { go('#/apps'); setTimeout(() => openFolder(id), 100); }}));
@@ -7707,13 +7787,13 @@ async function openChat(){
     $('#vAI').innerHTML = `<div class="card form"><div class="fbody">
       <h3 style="margin:0">🤖 AI chat</h3>
       <p>Chat with a free AI that runs on this server, not at an AI company. It isn't running, or isn't set up yet.</p>
-      <p class="ms">Already installed Ollama? Start it on the server with <code>sudo systemctl restart ollama</code>, then reload this page.</p>
+      <p class="ms">Already installed Ollama? Press <b>Start it</b> in <a href="#/control/ai">Control Panel → AI</a>, then come back here.</p>
       <a class="btn blue" href="#/settings/discord" style="align-self:flex-start">See how in Settings</a></div></div>`;
     return;
   }
   $('#vAI').innerHTML = `<div class="chatwrap card">
     <div class="bar"><b>🤖 AI chat</b><span style="flex:1"></span>
-      <span class="ms">${esc(d.ai_model)}</span>
+      <a class="btn sm" href="#/control/ai" title="Its notes, where it lives and what it reads">🧠 ${esc(d.ai_model)}</a>
       <button class="btn sm" id="cnew">＋ New chat</button></div>
     <div id="clog"></div>
     <div class="cbox"><textarea id="cin" rows="1" placeholder="Message the AI on your server…"></textarea><button class="btn blue" id="csend">Send</button></div></div>`;
@@ -8230,7 +8310,7 @@ const CPT = [['users','👤','Users','Accounts, passwords and admins'],['shares'
   ['hardware','🖥️','Hardware & power','Your machine, restart and shut down'],['server','🔧','Server commands','Handy commands for this machine'],['network','🌐','Network','Addresses, server name, Tailscale'],
   ['security','🛡️','Security','Firewall, SSH and sign-in attempts'],
   ['logs','📜','Logs','Errors and system messages'],['time','🕐','Date & time','Time zone and clock sync'],
-  ['docker','🐳','Docker','Containers and compose apps'],['tools','🧰','All tools','Every one-click command']];
+  ['ai','🤖','AI','Its notes, where it lives and what it reads'],['docker','🐳','Docker','Containers and compose apps'],['tools','🧰','All tools','Every one-click command']];
 async function openControl(sec){
   if(!sec) return drawCPHome();
   const t = CPT.find(x => x[0]===sec); if(!t) return go('#/control');
@@ -8238,9 +8318,9 @@ async function openControl(sec){
     <div class="cphead"><span class="cpi">${t[1]}</span><div><h2>${esc(t[2])}</h2><p>${esc(t[3])}</p></div></div><div id="cpBody"><div class="empty" style="color:#ccc">Loading…</div></div>`;
   if(sec==='docker') return drawStacks($('#cpBody'));
   if(sec==='tools') return drawTools($('#cpBody'));
-  let r; try { r = await call('api/cp?s='+sec); } catch(e){ $('#cpBody').innerHTML = `<div class="card"><div class="empty">${esc(e.message)}</div></div>`; return; }
-  if(VIEW!=='control') return;
   const body = $('#cpBody');
+  let r; try { r = await call('api/cp?s='+sec); } catch(e){ body.innerHTML = `<div class="card"><div class="empty">${esc(e.message)}</div></div>`; return; }
+  if(VIEW!=='control' || !body.isConnected) return;      // you opened another section meanwhile
   body.innerHTML = (r.root===false ? '<div class="banner warn">The dashboard isn\'t running with sudo, so changes here will be refused.</div>' : '') +
     '<div id="cpMain"></div><div class="actions" id="cpActs" style="margin-top:18px"></div>';
   (CPV[sec] || (() => {}))($('#cpMain'), r, () => openControl(sec));
@@ -8293,7 +8373,7 @@ function drawCPNums(o){
   const set = (id, t) => { const e = $('#cps_'+id); if(e) e.textContent = t; };
   set('users', `${o.users} account${o.users!==1?'s':''}`); set('shares', o.shares===null ? 'Not installed' : `${o.shares} shared folder${o.shares!==1?'s':''}`);
   set('devices', `${o.disks} drive${o.disks!==1?'s':''}`); set('network', o.ip || ''); set('security', o.ufw_on ? '🟢 Firewall on' : '⚪ Firewall off');
-  set('time', o.tz); set('hardware', o.mem + ' memory');
+  set('time', o.tz); set('hardware', o.mem + ' memory'); if(o.notes!==null) set('ai', `${o.notes || 'No'} note${o.notes===1?'':'s'}`);
 }
 function formDialog(title, fields, submit, okText='Save'){
   const m = document.createElement('div'); m.className = 'modal';
@@ -8301,6 +8381,7 @@ function formDialog(title, fields, submit, okText='Save'){
     <div class="fbody">${fields.map(f => f.type==='check' ? `<label class="chk"><input type="checkbox" name="${f.name}" ${f.value?'checked':''}> ${esc(f.label)}</label>`
       : f.type==='select' ? `<label class="fld"><span>${esc(f.label)}</span><select name="${f.name}">${f.options.map(o => `<option ${o===f.value?'selected':''}>${esc(o)}</option>`).join('')}</select></label>`
       : f.type==='note' ? `<p class="ms" style="margin:0">${f.html}</p>`
+      : f.type==='area' ? `<label class="fld"><span>${esc(f.label)}</span><textarea name="${f.name}" rows="5" style="font:16px var(--font)">${esc(f.value||'')}</textarea></label>`
       : `<label class="fld"><span>${esc(f.label)}</span><input name="${f.name}" type="${f.type||'text'}" value="${esc(f.value||'')}" placeholder="${esc(f.ph||'')}" ${f.type==='password'?'autocomplete="new-password"':''}></label>`).join('')}</div>
     <div class="bar"><span style="flex:1"></span><button class="btn blue" data-ok>${esc(okText)}</button></div></div>`;
   document.body.appendChild(m);
@@ -8312,7 +8393,7 @@ function formDialog(title, fields, submit, okText='Save'){
     try { await submit(v); close(); } catch(e){ toast(e.message, true); } b.disabled = false;
   };
   m.querySelector('[data-ok]').onclick = ok; m.querySelectorAll('input').forEach(i => i.onkeydown = e => { if(e.key==='Enter') ok(); });
-  m.querySelector('input,select')?.focus();
+  m.querySelector('input,select,textarea')?.focus();
 }
 async function cpDo(sec, body, done){ const r = await call('api/cp', {s:sec, ...body}); toast(r.msg || 'Done ✓'); done && done(); return r; }
 const badge = (t, c) => `<span class="tag" style="background:${c}">${t}</span>`;
@@ -8431,6 +8512,50 @@ const CPV = {
         <label class="trow" style="border:0;flex:1"><span><b>Sync with internet time</b></span><input type="checkbox" class="tgl" id="ntp" ${r.ntp?'checked':''}></label></div></div></div>`;
     $('#tzSave').onclick = async () => { try { await cpDo('time', {op:'timezone', tz:$('#tzIn').value.trim()}, again); } catch(e){ toast(e.message, true); } };
     $('#ntp').onchange = async e => { try { await cpDo('time', {op:'ntp', on:e.target.checked}, again); } catch(err){ toast(err.message, true); } };
+  },
+  ai(el, r, again){
+    const a = r.app, w = r.awake, pct = w && Math.round(w.size_vram / w.size * 100), until = w && new Date(w.expires_at);
+    const state = !r.model ? ['off', '#95a5a6', 'It isn\'t running, or isn\'t set up yet. Settings → 💬 Discord shows how to set it up.']
+      : !w ? ['asleep', '#4b7bec', 'It isn\'t using the graphics card right now. Your next question wakes it up, which takes a few seconds.']
+      : ['awake', '#20bf6b', (pct >= 90 ? `It's using ${size(w.size_vram)} of the graphics card's memory.`
+          : pct ? `Only about ${pct}% of it fits in the graphics card, so it answers slower. Something else may be using the card.`
+          : 'It runs on the processor, not on a graphics card, so it answers slowly.')
+        + (until - Date.now() < 864e5 ? ` It falls asleep at ${until.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'})} unless you ask it something.` : '')];
+    el.innerHTML = `<div class="card"><div class="urow"><div class="uav" style="background:#8854d0">🧠</div>
+        <div class="un"><b>${esc(r.model || 'The AI on this server')}</b> ${badge(state[0], state[1])}<div class="ms">${state[2]}</div>
+          ${r.version ? `<div class="ms">${size(r.size)}, run by Ollama ${esc(r.version)} on this server. It only reads and answers: it can't change anything here.</div>` : ''}</div>
+        <div class="sa">${r.model ? '<a class="btn sm" href="#/ai">💬 Chat</a>' : ''}${a ? `<button class="btn sm" id="aiRe">${r.model ? '🔄 Restart' : '▶ Start it'}</button>
+          <a class="btn sm" href="#/app/${a.kind}/${enc(a.name)}/logs">📜 Its log</a>` : ''}</div></div>
+        ${r.models?.length > 1 ? `<label class="prow"><b>Model</b><select class="find" id="aiModel" style="max-width:260px">${r.models.map(m => `<option ${m===r.model?'selected':''}>${esc(m)}</option>`).join('')}</select></label>` : ''}</div>
+      <div class="card" id="aiNotes"></div>
+      <div class="card"><div class="bar"><b>📍 Where it lives</b></div>${r.places.map(([what, path, why, there]) => `<div class="prow" style="display:block"><b>${esc(what)}</b>
+          <div class="ms">${esc(why)}</div><a class="where" ${there ? `href="#/files?p=${enc(path.replace(/\/[^/]*$/, '') || '/')}" title="Show it in Files"` : ''}>${esc(path)}</a></div>`).join('')}
+        <div class="prow"><span class="ms">💬 Your chats aren't on the server. This browser keeps them until you press New chat or log out. In Discord it follows your last 3 questions, for 30 minutes.</span></div></div>
+      <div class="card reads"><div class="bar"><b>📖 What it reads before every answer</b></div>
+        ${r.reads.map(([what, text]) => `<details><summary class="psum">${esc(what)}</summary><div>${chatFmt(text.trim().replace(/\\([\\*_~`|>])/g, '$1')) || 'Nothing yet.'}</div></details>`).join('')}
+        <div class="prow"><span class="ms">It also reads the chat so far, the latest log lines of any app you name, and in Discord the alert or log you tap 🤖 Explain under.</span></div></div>`;
+    const draw = () => {
+      const box = $('#aiNotes'); if(!box) return;
+      const open = box.querySelector('details')?.open, full = Math.round(r.notes.join('\n').length / r.max * 100);
+      const rows = r.notes.map((n, i) => `<div class="prow"><span style="flex:1;min-width:0;overflow-wrap:anywhere">${esc(n)}</span>
+        <button class="btn sm" data-fix="${i}" title="Fix" aria-label="Fix this note">✎</button><button class="btn sm" data-forget="${i}" title="Forget" aria-label="Forget this note">🗑</button></div>`).reverse();
+      box.innerHTML = `<div class="bar"><b style="flex:1">📝 Its notes</b>${rows.length ? `<span class="ms">${full}% full</span>` : ''}<button class="btn blue" data-add>＋ Add a note</button></div>
+        ${r.busy ? '<div class="prow"><span class="ms">✍️ It\'s noting what you just told it…</span></div>' : ''}
+        ${rows.slice(0, 8).join('') || '<div class="empty">Nothing yet. Tell it about your server in the AI chat, and it notes that by itself.</div>'}
+        ${rows.length > 8 ? `<details ${open?'open':''}><summary class="psum">Show ${rows.length - 8} older notes</summary>${rows.slice(8).join('')}</details>` : ''}`;
+      const save = async b => { r.notes = (await cpDo('ai', b)).notes; draw(); };
+      const edit = old => formDialog(old ? 'Fix this note' : 'Add a note', [{name:'new', type:'area', label:'One fact about you or your server', value:old},
+        {type:'note', html:'It reads this before every answer, here and in Discord. Don\'t put passwords or codes in it.'}], v => save({op: old ? 'fix' : 'add', old, new:v.new}));
+      box.querySelector('[data-add]').onclick = () => edit();
+      box.querySelectorAll('[data-fix]').forEach(b => b.onclick = () => edit(r.notes[b.dataset.fix]));
+      box.querySelectorAll('[data-forget]').forEach(b => b.onclick = () => { const old = r.notes[b.dataset.forget];
+        if(confirm(`Forget this?\n\n${old}`)) save({op:'forget', old}).catch(e => toast(e.message, true)); });
+    };
+    const wait = () => call('api/cp', {s:'ai', op:'read'}).then(x => { r.notes = x.notes; r.busy = false; draw(); },
+      e => e.status===503 && $('#aiNotes') && wait());      // still writing after 20 seconds: keep waiting
+    draw(); if(r.busy) wait();
+    if(a) $('#aiRe').onclick = async () => { await quickAction(a, 'restart'); setTimeout(() => location.hash==='#/control/ai' && again(), 3000); };
+    if($('#aiModel')) $('#aiModel').onchange = async e => { try { await call('api/discord', {model:e.target.value}); toast('AI model saved ✓'); again(); } catch(err){ toast(err.message, true); } };
   },
 };
 
