@@ -51,7 +51,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.19"
+VERSION = "0.9.21"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -645,6 +645,122 @@ def drive_loop():
         except Exception as e:
             print(f"Drive health: {e}", flush=True)
         time.sleep(3600 if there else 60)            # soon after you install the tool, then every hour
+
+
+# ---------------------------------------------------------------- readings of the last week, for the History tab and the AI
+
+HISTORY = []              # [time, {reading: value}] every 5 minutes, oldest first; also in history.jsonl, one a line
+HISTORY_DAYS = 7
+
+
+def history_path():
+    return os.path.join(os.path.dirname(CONFIG_PATH), "history.jsonl")
+
+
+def history_now():
+    mem = {k: int(v) for k, v in re.findall(r"^(MemTotal|MemAvailable):\s+(\d+)", read("/proc/meminfo"), re.M)}
+    got = {"mem": 100 * (1 - mem["MemAvailable"] / mem["MemTotal"])} if len(mem) == 2 else {}
+    for t in temperatures() + gpu_temps():
+        if not t["off"]:
+            got["temp:" + t["part"]] = max(t["c"], got.get("temp:" + t["part"], 0))      # each part's hottest sensor
+    got.update(("fan:" + f["key"], f["speed"]) for f in fan_speeds())
+    got.update(("cool:" + n, v) for n, v in cooling()[0].items())
+    return got
+
+
+def history_join(samples):
+    """One value for each reading: the hottest temperature, the slowest fan, otherwise the average."""
+    out = {}
+    for k in dict.fromkeys(k for x in samples for k in x):
+        v = [x[k] for x in samples if k in x]
+        hot = k.startswith("temp:") or k == "cool:water"
+        out[k] = round(max(v) if hot else min(v) if k.startswith(("fan:", "cool:")) else sum(v) / len(v), 1)
+    return out
+
+
+def history_load():
+    """Read the saved week. Older lines go, and so does a half line left by a power cut."""
+    try:
+        with open(history_path(), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return
+    rows = []
+    for line in lines:
+        try:
+            t, got = json.loads(line)
+            if t > time.time() - HISTORY_DAYS * 86400 and isinstance(got, dict):
+                rows.append([t, got])
+        except (ValueError, TypeError):
+            pass
+    HISTORY[:] = rows
+    if len(rows) < len(lines):
+        history_save()
+
+
+def history_save():
+    save_file(history_path(), "".join(json.dumps(x) + "\n" for x in HISTORY))
+
+
+def history_add(t, got):
+    HISTORY.append([t, got])
+    old = sum(x[0] < t - HISTORY_DAYS * 86400 for x in HISTORY)
+    if old > 288:                                  # once a day: the whole file isn't rewritten every 5 minutes
+        del HISTORY[:old]
+        return history_save()
+    with open(history_path(), "a", encoding="utf-8") as f:
+        f.write(json.dumps([t, got]) + "\n")
+
+
+def history_loop():
+    try:
+        history_load()
+    except Exception as e:
+        print(f"History: {e}", flush=True)
+    samples, before = [], cpu_times().get("cpu")
+    while True:
+        time.sleep(60)
+        try:
+            samples.append(history_now())
+            if len(samples) >= 5:
+                got, samples, after = history_join(samples), [], cpu_times().get("cpu")
+                if before and after and after[0] > before[0]:
+                    got["cpu"] = round(100 * (1 - (after[1] - before[1]) / (after[0] - before[0])), 1)
+                before = after
+                history_add(int(time.time()), got)
+        except Exception as e:
+            print(f"History: {e}", flush=True)
+
+
+def history_view(days):
+    """The last day in 5-minute steps, or the week in 30-minute ones, with each reading's lowest and highest."""
+    step = 300 if days == 1 else 1800
+    rows = [x for x in list(HISTORY) if x[0] > time.time() - days * 86400]
+    groups = {}
+    for t, got in rows:
+        groups.setdefault(t // step, []).append((t, got))
+    points = [(g[-1][0], history_join([got for _, got in g])) for g in groups.values()]
+    names = {"fan:" + f["key"]: (f["name"], f["unit"]) for f in fan_speeds()}
+    order = ("cpu", "mem", "temp:", "cool:", "fan:")
+    series = []
+    for k in sorted({k for _, got in rows for k in got}, key=lambda k: ([k.startswith(o) for o in order].index(True), k)):
+        v = [(got[k], t) for t, got in rows if k in got]
+        (high, at), low = max(v), min(v)[0]
+        if k.startswith(("fan:", "cool:")) and not high:
+            continue                               # an empty connector
+        kind, _, name = k.partition(":")
+        label, unit = names.get(k) or {"cpu": ("CPU", "%"), "mem": ("Memory", "%"), "temp": (name + " temperature", "°C"),
+                                       "cool": (name, "°C" if name == "water" else "RPM"), "fan": (name, "RPM")}[kind]
+        series.append({"key": k, "label": label, "unit": unit, "low": low, "high": high, "at": at,
+                       "avg": round(sum(x for x, _ in v) / len(v), 1), "v": [got.get(k) for _, got in points]})
+    return {"t": [t for t, _ in points], "step": step, "from": time.time() - days * 86400, "to": time.time(), "series": series}
+
+
+def history_line():
+    """The last day in a few words, for the AI. Fans are left out: its memory is small."""
+    rows = [f"{x['label']} average {x['avg']:.0f}{x['unit']}, highest {x['high']:.0f}{x['unit']} at {time.strftime('%a %H:%M', time.localtime(x['at']))}"
+            for x in history_view(1)["series"] if x["unit"] != "RPM" and not x["key"].startswith("fan:")]
+    return "\n\nThe last 24 hours: " + "; ".join(rows) if rows else ""
 
 
 def users():
@@ -1383,7 +1499,7 @@ def ai_open(messages, where, stream=False):
     if not model:
         raise ApiError(503, "The AI isn't running, or isn't set up yet. To start it: sudo systemctl restart ollama. "
                             "To set it up: Settings → 💬 Discord has the commands.")
-    system = AI_SYSTEM + where + ai_notes_text() + discord_status("The server right now") + "\n\n" + discord_apps()
+    system = AI_SYSTEM + where + ai_notes_text() + discord_status("The server right now") + history_line() + "\n\n" + discord_apps()
     return ai_send(model, system, messages, stream), model
 
 
@@ -1955,6 +2071,72 @@ def to_trash(full, permanent=False):
         shutil.rmtree(full)
     else:
         os.remove(full)
+
+
+STAMP = "%Y%m%d-%H%M%S"             # what the folders in the trash and the backups are called: when it happened
+
+
+def stamp_time(stamp):
+    try:
+        return time.mktime(time.strptime(stamp, STAMP))
+    except ValueError:
+        return 0
+
+
+def trash_moves(src, dst):
+    """What putting src back at dst takes: [(from, to, something is there already)]. The trash keeps the whole path, so
+    folders that still exist are only walked through."""
+    if not os.path.lexists(dst):
+        return [(src, dst, False)]
+    if os.path.isdir(src) and not os.path.islink(src) and os.path.isdir(dst):
+        return [m for n in sorted(os.listdir(src)) for m in trash_moves(os.path.join(src, n), os.path.join(dst, n))]
+    return [(src, dst, True)]
+
+
+def list_trash():
+    try:
+        stamps = sorted((n for n in os.listdir(TRASH_DIR) if stamp_time(n)), reverse=True)
+    except FileNotFoundError:
+        stamps = []
+    items = []
+    for n in stamps[:200]:
+        moves = trash_moves(os.path.join(TRASH_DIR, n), "/")
+        if moves:
+            items.append({"id": n, "at": stamp_time(n), "path": moves[0][1], "more": len(moves) - 1,
+                          "dir": os.path.isdir(moves[0][0]), "taken": any(m[2] for m in moves)})
+    return {"items": items, "more": max(0, len(stamps) - 200)}
+
+
+def restore_trash(stamp):
+    if not stamp_time(str(stamp)):
+        raise ApiError(400, "bad request")
+    top = os.path.join(TRASH_DIR, stamp)
+    if not os.path.isdir(top):
+        raise ApiError(404, "It isn't in the trash anymore.")
+    moves = trash_moves(top, "/")
+    root = os.path.realpath(ROOT).rstrip("/") + "/"
+    for _, dst, taken in moves:
+        if not (os.path.realpath(os.path.dirname(dst)) + "/").startswith(root):
+            raise ApiError(403, "outside allowed folder")
+        if taken:                                 # checked before anything moves
+            raise ApiError(409, f"There's already something at {dst}. Rename or delete that first, then restore.")
+    try:
+        for src, dst, _ in moves:
+            shutil.move(src, dst)
+    except OSError as e:
+        raise ApiError(500, f"Couldn't put everything back: {e}")
+    for d, _, _ in os.walk(top, topdown=False):   # the folders it was in, now empty
+        os.rmdir(d)
+    return {"ok": True, "path": moves[0][1] if moves else ""}
+
+
+def old_versions(p):
+    """Copies kept by write_text() each time this file was saved, newest first."""
+    full = safe_path(p).lstrip("/")
+    found = [(stamp_time(n), os.path.join(BACKUP_DIR, n, full)) for n in
+             (os.listdir(BACKUP_DIR) if os.path.isdir(BACKUP_DIR) else [])]
+    found = sorted((x for x in found if x[0] and os.path.isfile(x[1])), reverse=True)[:50]
+    return {"versions": [{"at": t, "path": rel(os.path.realpath(f))} for t, f in found]}
 
 
 def check_name_only(name):
@@ -5810,6 +5992,7 @@ PAGE = r"""<!DOCTYPE html>
     .mgrid,.agrid{grid-template-columns:1fr}
     .modal{padding:0}
     .modal .card{height:100%;max-height:none;border-radius:0;padding-top:env(safe-area-inset-top)}
+    .modal .bar .path{flex:1 1 100%}
     .fmodal{padding:16px}
     .pal{padding:calc(10px + env(safe-area-inset-top)) 10px 0}
     .pbox input{font-size:16px}
@@ -6252,7 +6435,7 @@ function paletteItems(q){
   const pages = [['🏠','Home / Apps','#/apps'],['📊','Monitor (Task Manager)','#/monitor'],['📁','Files','#/files'],
     ['🛍️','App Store','#/store'],['🐳','Docker apps','#/docker'],['💻','Terminal','#/terminal'],['🤖','AI chat','#/ai'],['🎛️','Control Panel','#/control'],['👤','Users','#/control/users'],['🗂️','File sharing','#/control/shares'],
     ['🔌','Devices & drives','#/control/devices'],['🖥️','Hardware & power','#/control/hardware'],['🔧','Server commands','#/control/server'],['🌐','Network','#/control/network'],
-    ['🛡️','Security & firewall','#/control/security'],['📜','Logs','#/control/logs'],['🕐','Date & time','#/control/time'],['📋','Processes','#/monitor/processes'],['🧰','All tools','#/control/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
+    ['🛡️','Security & firewall','#/control/security'],['📜','Logs','#/control/logs'],['🕐','Date & time','#/control/time'],['📋','Processes','#/monitor/processes'],['📅','History graphs','#/monitor/history'],['🧰','All tools','#/control/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
   pages.forEach(([i,l,h]) => items.push({icon:i, label:l, hint:'Page', run:() => go(h)}));
   items.push({icon:'＋', label:'New container', hint:'Docker', run:() => newContainerDialog()});
   Object.entries(HOME.folders).forEach(([id,f]) => items.push({icon:'🗂️', label:f.name, hint:'Folder', run:() => { go('#/apps'); setTimeout(() => openFolder(id), 100); }}));
@@ -6435,6 +6618,7 @@ async function doAction(act){
 
 /* ---------- file manager + editor ---------- */
 async function browse(el, p, main){
+  if(p===TRASH) return drawTrash(el, main);
   let d;
   try { d = await call('api/files?path='+enc(p)); }
   catch(e){ el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
@@ -6486,6 +6670,36 @@ async function browse(el, p, main){
   el.ondragleave = e => { if(!el.contains(e.relatedTarget)) el.classList.remove('dragging'); };
   el.ondrop = e => { e.preventDefault(); el.classList.remove('dragging'); upload(e.dataTransfer.files, base, again, names); };
 }
+async function drawTrash(el, main){
+  let d; try { d = await call('api/trash'); } catch(e){ el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  const nav = q => main ? go('#/files?p='+enc(q)) : browse(el, q, main), again = () => drawTrash(el, main);
+  el.innerHTML = `<div class="bar"><div class="crumbs"><a data-p="/">/</a> <b>🗑 Trash</b></div></div>` + (d.items.map(x => `<div class="row" data-id="${esc(x.id)}" data-p="${esc(TRASH+'/'+x.id)}">
+      <div class="n">${x.dir?'📁':'📄'} ${esc(x.path)}${x.more ? ` <span class="ms">and ${x.more} more</span>` : ''}<div class="ms">Deleted ${new Date(x.at*1000).toLocaleString()}${x.taken ? ' · something else is there now' : ''}</div></div>
+      <div class="seg"><button class="btn sm" data-back>↩ Restore</button><button class="btn sm" title="Delete for good" data-del>🗑</button></div></div>`).join('') || '<div class="empty">The trash is empty.</div>')
+    + (d.more ? `<div class="empty">${d.more} older not shown</div>` : '');
+  el.querySelector('[data-p="/"]').onclick = () => nav('/');
+  el.querySelectorAll('.row').forEach(r => r.onclick = async e => {
+    try {
+      if(e.target.closest('[data-back]')) toast('Restored ' + (await call('api/restore', {id:r.dataset.id})).path);
+      else if(!e.target.closest('[data-del]')) return nav(r.dataset.p);
+      else if(!confirm("Delete it for good? This can't be undone.")) return;
+      else { await call('api/delete', {path:r.dataset.p, permanent:true}); toast('Deleted'); }
+      again();
+    } catch(err){ toast(err.message, true); }
+  });
+}
+async function oldVersions(sel, path, ta){       // a list of the copies kept at each save; picking one only fills the editor
+  let v = []; try { v = (await call('api/versions?path='+enc(path))).versions; } catch(e){}
+  sel.hidden = !v.length;
+  sel.innerHTML = '<option value="">🕘 Old versions</option>' + v.map(x => `<option value="${esc(x.path)}">Before ${new Date(x.at*1000).toLocaleString()}</option>`).join('');
+  let mine = ta.value;
+  sel.onchange = async () => {
+    if(!sel.value) return;
+    if(ta.value!==mine && !confirm('Replace what you typed with the old version?')){ sel.value = ''; return; }
+    try { mine = ta.value = (await call('api/read?path='+enc(sel.value))).text; toast('Old version loaded. Press Save to bring it back.'); }
+    catch(e){ toast(e.message, true); }
+  };
+}
 async function upload(files, base, done, names){
   for(const f of files){
     const ask = names.has(f.name);
@@ -6510,12 +6724,14 @@ async function openFile(path, onSaved){
   }
   const m = document.createElement('div'); m.className='modal';
   m.innerHTML = `<div class="card"><div class="bar"><div class="path">${esc(f.path)}</div>
+    <select class="btn" data-old hidden aria-label="Old versions"></select>
     <a class="btn" href="api/download?path=${enc(f.path)}" target="_blank">Download</a>
     <button class="btn blue" data-save>Save</button><button class="btn" data-close>Close</button></div><textarea spellcheck="false"></textarea></div>`;
   const ta = m.querySelector('textarea'); ta.value = f.text; let original = f.text;
+  const olds = () => oldVersions(m.querySelector('[data-old]'), f.path, ta); olds();
   const close = () => { if(ta.value!==original && !confirm('Close without saving your changes?')) return; m.remove(); };
   const save = async () => {
-    try { await call('api/write', {path:f.path, text:ta.value}); original = ta.value; toast('Saved ✓ (old copy kept in backups)'); onSaved && onSaved(); }
+    try { await call('api/write', {path:f.path, text:ta.value}); original = ta.value; toast('Saved ✓ (the old one is under Old versions)'); olds(); onSaved && onSaved(); }
     catch(e){ toast(e.message, true); }
   };
   m.querySelector('[data-save]').onclick = save; m.querySelector('[data-close]').onclick = close;
@@ -6744,15 +6960,50 @@ function drawProcs(s){
   });
 }
 let LASTSYS = null;
+let HDAYS = store.get('hdays', 1);
+async function loadHistory(){
+  let h; try { h = await call('api/history?days='+HDAYS); } catch(e){ return; }
+  const box = $('#history'); if(!box) return;
+  const at = t => new Date(t*1000).toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'});
+  const W = 300, H = 90, x = t => (t - h.from) / (h.to - h.from) * W;
+  box.innerHTML = h.series.map((s,i) => {
+    const pct = s.unit==='%', deg = s.unit==='°C', lo = deg ? s.low - 5 : 0, hi = pct ? 100 : deg ? s.high + 5 : s.high * 1.15;
+    const y = v => H - 4 - (v - lo) / (hi - lo) * (H - 8), lines = []; let last = -1e9;
+    h.t.forEach((t,j) => { if(s.v[j]==null) return;
+      if(t - last > h.step * 2.5) lines.push([]);          // the server was off, or the reading was missing: leave a gap
+      lines[lines.length-1].push(`${x(t).toFixed(1)},${y(s.v[j]).toFixed(1)}`); last = t; });
+    const now = s.v[s.v.length-1], f = v => (pct || deg ? v.toFixed(0) : Math.round(v)) + (deg || pct ? '' : ' ') + s.unit;
+    return `<div class="mcard"><div class="mh"><h3>${esc(s.label[0].toUpperCase() + s.label.slice(1))}</h3><span class="big">${now==null ? '–' : f(now)}</span></div>
+      <div class="ms">Lowest ${f(s.low)} · highest ${f(s.high)} (${at(s.at)})</div>
+      <div class="chart" data-i="${i}"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><line x1="0" y1="${H/2}" x2="${W}" y2="${H/2}" stroke="#e8e8ee" vector-effect="non-scaling-stroke"/>
+        ${lines.map(p => `<polyline points="${(p.length>1 ? p : [p[0], p[0]]).join(' ')}" fill="none" stroke="${C1}" stroke-width="2" stroke-linecap="round" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`).join('')}</svg>
+        <div class="tip" hidden></div><div class="axis"><span>${HDAYS===7 ? '7 days' : '24 hours'} ago</span><span>now</span></div></div></div>`; }).join('')
+    || '<div class="mcard">No readings yet. The first one is saved 5 minutes after the dashboard starts, and it keeps a week.</div>';
+  box.querySelectorAll('.chart').forEach(el => { const s = h.series[el.dataset.i], svg = el.querySelector('svg'), tip = el.querySelector('.tip');
+    svg.onpointermove = svg.onpointerdown = e => { const r = svg.getBoundingClientRect(), t = h.from + (e.clientX - r.left) / r.width * (h.to - h.from);
+      const j = h.t.reduce((a,v,k) => s.v[k]!=null && (a<0 || Math.abs(v-t) < Math.abs(h.t[a]-t)) ? k : a, -1);
+      tip.innerHTML = `<div class="t">${at(h.t[j])}</div><b>${Math.round(s.v[j])} ${s.unit}</b>`; tip.hidden = false;
+      tip.style.left = Math.min(Math.max(e.clientX - r.left + 12, 0), r.width - 150) + 'px'; };
+    svg.onpointerleave = () => tip.hidden = true; });
+}
 function openMonitor(tab){
-  tab = tab==='processes' ? 'processes' : 'performance';
+  tab = ['processes','history'].includes(tab) ? tab : 'performance';
   $('#vMon').innerHTML = `<div class="subtabs"><button class="pill ${tab==='performance'?'on':''}" data-mt="performance">📈 Performance</button>
+      <button class="pill ${tab==='history'?'on':''}" data-mt="history">📅 History</button>
       <button class="pill ${tab==='processes'?'on':''}" data-mt="processes">📋 Processes</button>
+      ${tab==='history' ? [[1,'Day'],[7,'Week']].map(([n,l]) => `<button class="pill ${n===HDAYS?'on':''}" data-days="${n}">${l}</button>`).join('') : ''}
       ${tab==='performance' ? '<button class="pill" id="monEdit">✎ Arrange</button><span id="monModes" hidden></span>' : ''}</div>` + (tab==='performance'
     ? `<div id="monBoxes" class="mgrid"></div><div id="monTray" class="tray" hidden></div>`
+    : tab==='history' ? '<div id="history" class="mgrid"></div>'
     : `<div class="card"><div class="bar"><b style="flex:1">Processes <span class="ms" id="procCount"></span></b>
       <input class="find" id="pFind" placeholder="Search processes…" style="max-width:260px"></div><div id="procs"><div class="empty">Loading…</div></div></div>`);
-  $('#vMon').querySelectorAll('[data-mt]').forEach(b => b.onclick = () => go('#/monitor' + (b.dataset.mt==='processes' ? '/processes' : '')));
+  $('#vMon').querySelectorAll('[data-mt]').forEach(b => b.onclick = () => go('#/monitor' + (b.dataset.mt==='performance' ? '' : '/' + b.dataset.mt)));
+  if(tab==='history'){
+    $('#vMon').querySelectorAll('[data-days]').forEach(b => b.onclick = () => { HDAYS = +b.dataset.days; store.set('hdays', HDAYS); openMonitor('history'); });
+    $('#vMon').onpointerdown = $('#vMon').onclick = null;
+    loadHistory(); clearInterval(MONTIMER); MONTIMER = setInterval(() => { if(!document.hidden) loadHistory(); }, 300000);
+    return;
+  }
   if($('#monEdit')){ $('#monEdit').onclick = () => setEdit(!EDIT); arrangeable($('#monBoxes'), hideMon, dropMon, monSpot); drawMonitor(); }
   $('#vMon').addEventListener('toggle', packBoxes, true);      // Temperatures opened or closed
   $('#vMon').onpointerdown = () => PRESSED = Date.now();
@@ -7412,14 +7663,16 @@ async function editStack(name, text, isNew){
   if(!isNew){ try { f = await call('api/stack?name='+enc(name)); } catch(e){ return toast(e.message, true); } }
   const m = document.createElement('div'); m.className = 'modal';
   m.innerHTML = `<div class="card"><div class="bar"><div class="path">🐳 ${esc(f.file)}</div>
+    <select class="btn" data-old hidden aria-label="Old versions"></select>
     <button class="btn" data-save>Save</button><button class="btn blue" data-deploy>🚀 Save &amp; deploy</button><button class="btn" data-close>Close</button></div>
     <textarea spellcheck="false"></textarea>
     <div class="bar ms">Deploy checks the file, then runs docker compose up -d. Containers restart only if something changed.</div></div>`;
   const ta = m.querySelector('textarea'); ta.value = f.text; let original = isNew ? '' : f.text, created = !isNew;
+  const olds = () => oldVersions(m.querySelector('[data-old]'), f.file, ta); olds();
   const close = () => { if(ta.value!==original && !confirm('Close without saving your changes?')) return; m.remove(); refreshStacks(); };
   const save = async deploy => {
     try { const r = await call('api/stack/save', {name, text:ta.value, create:!created, deploy});
-      created = true; original = ta.value; toast(deploy ? 'Saved, deploying…' : 'Saved ✓');
+      created = true; original = ta.value; olds(); toast(deploy ? 'Saved, deploying…' : 'Saved ✓');
       if(r.job) showJob(r.job, 'Deploy ' + name, () => { refreshStacks(); loadApps(); });
     } catch(e){ toast(e.message, true); }
   };
@@ -8202,6 +8455,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(app_logs(q.get("kind"), q.get("name"), q.get("lines")))
         elif url.path == "/api/files":
             self.send_json(list_dir(q.get("path", "/")))
+        elif url.path == "/api/trash":
+            self.send_json(list_trash())
+        elif url.path == "/api/versions":
+            self.send_json(old_versions(q.get("path", "")))
+        elif url.path == "/api/history":
+            self.send_json(history_view(7 if q.get("days") == "7" else 1))
         elif url.path == "/api/read":
             self.send_json(read_text(q.get("path", "")))
         elif url.path == "/api/download":
@@ -8311,6 +8570,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(gui_switch(path.endswith("back")))
         elif path == "/api/delete":
             self.send_json(delete_path(body.get("path", ""), body.get("permanent") is True))
+        elif path == "/api/restore":
+            self.send_json(restore_trash(body.get("id")))
         elif path == "/api/rename":
             self.send_json(rename_path(body.get("path", ""), body.get("name", "")))
         elif path == "/api/mkdir":
@@ -8440,6 +8701,7 @@ def main():
     threading.Thread(target=update_loop, daemon=True).start()
     threading.Thread(target=schedule_loop, daemon=True).start()
     threading.Thread(target=drive_loop, daemon=True).start()
+    threading.Thread(target=history_loop, daemon=True).start()
     discord_start()
     ThreadingHTTPServer((host, a.port), Handler).serve_forever()
 

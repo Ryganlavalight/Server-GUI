@@ -381,6 +381,100 @@ class Drives(unittest.TestCase):
         self.assertEqual([(x["title"], x["level"]) for x in items], [("Drive sda is failing", "bad")])
 
 
+class History(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        for name, value in (("CONFIG_PATH", os.path.join(d.name, "config.json")), ("HISTORY", []), ("fan_speeds", lambda: [
+                {"key": "nct:fan1", "name": "Front", "unit": "RPM"}])):
+            p = mock.patch.object(app, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_joined_readings(self):
+        got = app.history_join([{"cpu": 10, "temp:CPU": 50, "fan:a": 900}, {"cpu": 20, "temp:CPU": 71, "fan:a": 0, "cool:water": 30}])
+        self.assertEqual(got, {"cpu": 15, "temp:CPU": 71, "fan:a": 0, "cool:water": 30})      # a peak or a stopped fan stays visible
+
+    def test_saved_and_loaded(self):
+        now = int(time.time())
+        app.history_add(now - 9 * 86400, {"cpu": 1})
+        app.history_add(now - 60, {"cpu": 2})
+        with open(app.history_path(), "a") as f:
+            f.write('[179868')                                            # the power went out while writing
+        app.HISTORY.clear()
+        app.history_load()
+        self.assertEqual(app.HISTORY, [[now - 60, {"cpu": 2}]])
+        app.history_add(now, {"cpu": 3})                                  # the next line isn't glued to the broken one
+        app.history_load()
+        self.assertEqual([x[1]["cpu"] for x in app.HISTORY], [2, 3])
+
+    def test_views(self):
+        now = int(time.time())
+        for i in range(600):
+            app.HISTORY.append([now - (599 - i) * 300, {"cpu": 10, "temp:CPU": 90 if i == 5 else 50, "fan:nct:fan1": 800, "fan:nct:fan2": 0}])
+        day, week = app.history_view(1), app.history_view(7)
+        self.assertEqual([s["label"] for s in day["series"]], ["CPU", "CPU temperature", "Front"])     # and no empty connector
+        self.assertLessEqual(len(day["t"]), 289)
+        self.assertLess(len(week["t"]), 110)
+        self.assertEqual((day["series"][1]["high"], week["series"][1]["high"]), (50, 90))
+        self.assertIn(90, week["series"][1]["v"])
+        self.assertIn("CPU temperature average 50°C", app.history_line())
+        app.HISTORY.clear()
+        self.assertEqual((app.history_view(1)["series"], app.history_line()), ([], ""))
+
+
+class Restore(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.home = os.path.join(os.path.realpath(d.name), "home")
+        os.makedirs(self.home)
+        for name in ("TRASH_DIR", "BACKUP_DIR"):
+            p = mock.patch.object(app, name, os.path.join(d.name, name))
+            p.start()
+            self.addCleanup(p.stop)
+
+    def put(self, name, text):
+        path = os.path.join(self.home, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def test_back_from_the_trash(self):
+        f = self.put("docs/a.txt", "a")
+        self.put("docs/b.txt", "b")
+        app.delete_path(f)
+        item = app.list_trash()["items"][0]
+        self.assertEqual((item["path"], item["taken"], item["dir"]), (f, False, False))
+        self.put("docs/a.txt", "newer")
+        with self.assertRaises(app.ApiError):                             # never over a newer file
+            app.restore_trash(item["id"])
+        with open(f) as fh:
+            self.assertEqual(fh.read(), "newer")
+        os.remove(f)
+        app.restore_trash(item["id"])
+        with open(f) as fh:
+            self.assertEqual(fh.read(), "a")
+        self.assertEqual(app.list_trash()["items"], [])
+        self.assertEqual(os.listdir(app.TRASH_DIR), [])
+        app.delete_path(os.path.join(self.home, "docs"))                  # a whole folder
+        item = app.list_trash()["items"][0]
+        self.assertEqual((item["path"], item["dir"]), (os.path.join(self.home, "docs"), True))
+        app.restore_trash(item["id"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.home, "docs"))), ["a.txt", "b.txt"])
+        for bad in ("..", "", None, "../home", "20260101-000000"):
+            with self.assertRaises(app.ApiError):
+                app.restore_trash(bad)
+
+    def test_old_versions(self):
+        f = self.put("a.conf", "one")
+        self.assertEqual(app.old_versions(f), {"versions": []})
+        app.write_text(f, "two", False)
+        old = app.old_versions(f)["versions"]
+        self.assertEqual([app.read_text(v["path"])["text"] for v in old], ["one"])
+
+
 class NetworkBoxes(unittest.TestCase):
     def test_a_docker_card_goes_by_its_app(self):
         """Docker makes up a new veth name whenever an app restarts, so a hidden box has to go by the app's name."""

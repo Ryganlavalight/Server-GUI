@@ -30,6 +30,8 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   temperatures (tap the box for every sensor) and every fan (**✎ Name** a fan, or mute its alert). **✎ Arrange** moves
   the boxes where you want them, hides one (⊖) or puts it back;
   **🧲 Close gaps** lets the others move up, **📌 Free** leaves every box where you put it. Docker's networks go by the app's name; a Processes tab where you can end tasks (hold Shift to force kill)
+- **📅 History (on Monitor):** the last day or week of CPU, memory, temperatures, water and fans, with the lowest and highest of each.
+  Saved every 5 minutes and kept for 7 days. The AI sees the last day too, so ask it "did anything run hot last night?"
 - **💻 Terminal:** a real shell in the browser (like SSH), with extra keys on the phone (Esc, Tab, Ctrl, arrows).
   Off until you turn it on in Settings with your password; logs in as your normal account
 - **🛍️ App Store:** 25 popular self-hosted apps (Jellyfin, Plex, Pi-hole, Nextcloud, Immich, Syncthing,
@@ -53,7 +55,8 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   **/ask** in Discord, or tap **🤖 Explain** under an alert, log or security summary for a plain-English answer.
   It runs on your own server, so there's no AI bill. **It remembers:** tell it something about your server ("6 fans pull
   air in and 4 push it out") and it notes it by itself, for every new chat, on the page and in Discord
-- **Files:** browse, edit, upload (button or drag & drop), new file/folder, rename, delete to trash
+- **Files:** browse, edit, upload (button or drag & drop), new file/folder, rename, delete to trash. **🗑 Trash** shows where each
+  thing was, and **↩ Restore** puts it back (never over something newer). In the editor, **🕘 Old versions** brings back an earlier save
 - **⚙ Settings:** choose what the home screen shows (clock, date, weather, CPU, memory, disk, temperature,
   up time, live info, search), clock style and size, 12/24-hour, seconds, icon size, which apps appear,
   plus wallpapers, your own picture, accent color, font and icon shape
