@@ -56,7 +56,9 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   Nothing is changed or run until you tap the button
 - **🤖 Local AI (optional):** with Ollama on the server, chat with it on the dashboard's **🤖 AI chat** page, ask with
   **/ask** in Discord, or tap **🤖 Explain** under an alert, log or security summary for a plain-English answer.
-  It runs on your own server, so there's no AI bill. **It remembers:** tell it something about your server ("6 fans pull
+  It runs on your own server, so there's no AI bill. **It looks things up by itself:** ask "are my drives healthy?" or "why did
+  Sonarr stop?" and it presses the dashboard's look-only buttons and reads app logs until it knows, then says what it looked at.
+  It can't press a button that changes something. **It remembers:** tell it something about your server ("6 fans pull
   air in and 4 push it out") and it notes it by itself, for every new chat, on the page and in Discord.
   **Control Panel → 🤖 AI** shows all of it: whether it's awake, its notes (fix one, forget one, add one), the files it
   lives in, and everything it reads before an answer. Edit its instructions there to change how it talks or what it does;
@@ -167,8 +169,10 @@ your tap, and keeps its token in `/etc/server-gui/discord.json`, root only. It c
 **/run** is off until you turn it on with your dashboard password. It runs as the Terminal's account (not root
 unless you chose root there), shows the command and waits for your tap, and stops anything still running after 10 minutes.
 Since your Discord account can then run commands on the server, turn on two-factor login in Discord.
-The AI only answers: it can't run or change anything. It runs in Ollama on this server, so your questions,
-the server's status and app logs go to it and not to an AI company. Answers to **/ask** and **🤖 Explain** show up
+The AI looks and answers: by itself it can only press buttons that show something (the ones **/tool** presses without asking) and
+read app logs, up to 6 for each question. It can't change anything, or type commands of its own. A look that contacts an address, like Ping test, only
+takes one you typed yourself. **🤖 Explain** and heat alerts look nothing up. It runs in Ollama on this server, so your questions,
+the server's status, app logs and what it looks up go to it and not to an AI company. Answers to **/ask** and **🤖 Explain** show up
 in your Discord channel like the bot's other messages; the AI chat page keeps your chat in that browser only.
 If you edit one of the texts it reads, your version is kept in `/etc/server-gui` (`ai-instructions.txt`, `ai-page.txt`,
 `ai-discord.txt` or `ai-learn.txt`), and dashboard updates leave it alone. Its notes are in `/etc/server-gui/ai-notes.txt` on the server, one fact a line. It writes them after an answer, from your own

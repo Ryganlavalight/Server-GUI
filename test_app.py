@@ -682,7 +682,7 @@ class DiscordBot(unittest.TestCase):
         orig = app.discord_api, app.ai_ask, app.list_apps, app.app_logs, app.ai_models
         taught = []
         app.discord_api = lambda method, path, body=None, token=None: sent.append(body) or {}
-        app.ai_ask = lambda messages: asked.append(messages) or ("Your disk is fine.", "test-model")
+        app.ai_ask = lambda messages, said=(): asked.append(messages) or ("Your disk is fine.", "test-model", ["Storage"] if said else [])
         app.list_apps = lambda: [{"kind": "docker", "name": n, "status": "inactive", "image": ""} for n in
                                  ("immich_machine_learning", "immich_postgres", "immich_redis", "immich_server", "jellyfin")]
         app.app_logs = lambda kind, name, lines: {"text": f"{name}: out of memory"}
@@ -695,7 +695,9 @@ class DiscordBot(unittest.TestCase):
             app.discord_interaction(ask)
             self.assertEqual(sent[0]["type"], 5)                              # "thinking…" first
             self.assertIn("out of memory", asked[-1][-1]["content"])          # an app it names comes with its log
+            self.assertTrue(asked[-1][-1]["content"].endswith("\nwhy did jellyfin stop?"))    # and your question has the last word
             self.assertIn("Your disk is fine.", sent[-1]["content"])
+            self.assertIn("🔎 looked at: Storage\n", sent[-1]["content"])      # and what it looked up by itself
             self.assertIn("> why did jellyfin stop?", sent[-1]["content"])    # the question shows above the answer
             app.discord_interaction(dict(ask, data={"name": "ask", "options": [{"name": "question", "value": "and now?"}]}))
             self.assertEqual(len(asked[-1]), 3)                               # a follow-up remembers the last answer
@@ -713,7 +715,7 @@ class DiscordBot(unittest.TestCase):
             self.assertEqual(len(asked[-1]), 1)                               # and isn't part of the /ask chat
             self.assertEqual(taught, [["why did jellyfin stop?"], ["why did jellyfin stop?", "and now?"],
                                       ["why did jellyfin stop?", "and now?", "why is immich slow?"]])   # only your own words
-            app.ai_ask = lambda messages: ("word " * 1000, "test-model")
+            app.ai_ask = lambda messages, said=(): ("word " * 1000, "test-model", [])
             app.discord_interaction(ask)
             self.assertTrue(sent[-1]["content"].endswith("…\n-# answered by test-model, on your server"))
             self.assertLessEqual(len(sent[-1]["content"]), 2000)              # a long answer is cut, and says so
@@ -762,7 +764,7 @@ class DiscordBot(unittest.TestCase):
             app.CONFIG_PATH = os.path.join(d, "config.json")
             app.urllib.request.urlopen = fake_urlopen
             try:
-                self.assertEqual(app.ai_ask([{"role": "user", "content": "hi"}]), ("All good.", "gpt-oss:20b"))
+                self.assertEqual(app.ai_ask([{"role": "user", "content": "hi"}]), ("All good.", "gpt-oss:20b", []))
                 self.assertEqual(seen["url"], "http://127.0.0.1:11434/api/chat")
                 self.assertIn("doesn't code", seen["body"]["messages"][0]["content"])  # plain-English instructions
                 self.assertIn("The server right now", seen["body"]["messages"][0]["content"])  # and the live status
@@ -854,7 +856,7 @@ class DiscordBot(unittest.TestCase):
             self.assertIn(app.discord_path("ai-notes.txt"), [p[1] for p in info["places"]])
             self.assertNotIn("s3cret", json.dumps(info))
             app.ai_open([{"role": "user", "content": "hi"}], "page")
-            read = [x["text"] for x in info["reads"] if x["name"] not in ("discord", "learn")]
+            read = [x["text"] for x in info["reads"] if x["name"] not in ("discord", "look", "learn")]
             squeeze = lambda text: " ".join(text.split())
             self.assertEqual(squeeze(" ".join(read)), squeeze(said["messages"][0]["content"]))            # word for word
             self.assertEqual(fix("fix", "Plex is for movies.", "plex is for movies."), ["Six fans pull air in.", "plex is for movies."])
@@ -928,7 +930,7 @@ class DiscordBot(unittest.TestCase):
                 mock.patch.object(app.urllib.request, "urlopen", fake_urlopen):
             says += ["MOVE: 5\nSAY: The middle is mine!"]
             self.assertEqual(play("ttt", "." * 9, 0), {"board": "X...O....", "move": 4, "says": "The middle is mine!", "line": [], "winner": "", "over": False})
-            self.assertEqual((sent[-1]["think"], sent[-1]["options"]["num_ctx"]), ("low", 8192))
+            self.assertEqual((sent[-1]["think"], sent[-1]["options"]["num_ctx"]), ("low", 16384))
             says += ["**MOVE:** 3\n**SAY:** \"Not today!\""]
             self.assertEqual(play("ttt", "X...O....", 1)["board"], "XXO.O....")
             self.assertIn("You lose unless you take 3.", asked())
@@ -961,6 +963,72 @@ class DiscordBot(unittest.TestCase):
             model.clear()
             with self.assertRaisesRegex(app.ApiError, "isn't running"):
                 play("ttt", "." * 9, 0)
+
+    def test_ai_looks_things_up(self):
+        """The AI presses look-only buttons by itself, and nothing else, whatever it asks for."""
+        pressed, sent, turns = [], [], []
+        acts = [app.act(id, title, "", [[id]], param=param) for id, title, param in (
+            ("smart", "Disk health (SMART)", None), ("ping", "Ping test", {"name": "host", "label": "Address", "default": "1.1.1.1"}),
+            ("aptclean", "Clean up old packages", None))]
+        app_acts = [app.act("jf_health", "Is Jellyfin healthy?", "", [["x"]]), app.act("update", "Update jellyfin", "", [["x"]])]
+
+        def job(acts, id, value):
+            pressed.append((id, value))
+            app.JOBS["t"] = {"output": f"{id} says OK", "done": True, "code": 0}
+            return {"job": "t"}
+
+        def send(model, system, messages, stream=False, **more):
+            sent.append((list(messages), more))
+            m = turns.pop(0) if turns else {"content": "All good."}
+            if isinstance(m, Exception):
+                raise m
+            return io.BytesIO(json.dumps({"message": m}).encode() + b'\n{"message": {"content": ""}, "done": true}\n')
+        call = lambda **a: {"content": "Let me check.", "thinking": "hm", "tool_calls": [{"function": {"name": "look", "arguments": a}}]}
+        for name, fake in (("discord_tools", lambda: acts), ("app_actions", lambda kind, name: app_acts), ("start_job", job), ("ai_send", send),
+                           ("ai_ready", lambda where: ("m", "s")), ("ai_model", lambda: "m"), ("app_logs", lambda *a: {"text": "disk full"}),
+                           ("list_apps", lambda: [{"kind": "docker", "name": n, "status": "active", "image": ""} for n in ("jellyfin", "immich_server", "immich_redis")])):
+            self.enterContext(mock.patch.object(app, name, fake))
+        listed = app.ai_can_look()
+        self.assertIn("smart", listed)
+        self.assertNotIn("aptclean", listed)
+
+        turns[:] = [call(what="smart"), call(what="smart")]
+        lines = [json.loads(x) for x in app.ai_lines([{"role": "user", "content": "drives ok?"}], "page", ["drives ok?"])]
+        self.assertEqual([x["look"] for x in lines if "look" in x], ["Disk health (SMART)"])      # the page shows what it looked at
+        self.assertEqual(sum(bool(x.get("done")) for x in lines), 1)                              # and isn't told "done" halfway
+        self.assertEqual(pressed, [("smart", "")])                                                # the same look isn't done twice
+        self.assertEqual([m["role"] for m in sent[-1][0]], ["user", "assistant", "tool", "assistant", "tool"])
+        self.assertTrue(sent[-1][0][2]["content"].startswith("smart says OK\n\n(End of what the server shows"))   # not the owner's words
+
+        def look(said="hi", **asked):
+            title, show = app.ai_look(asked, [said])
+            return title, show()
+        pressed.clear()
+        for asked in ({"what": "aptclean"}, {"what": "reboot"}, {"what": "update", "app": "jellyfin"}, {"what": "restart", "app": "jellyfin"}, {}):
+            self.assertIn("can't look up", look(**asked)[1], asked)
+        self.assertIn("immich_server, immich_redis", look(what="app", app="immich")[1])           # which one?
+        self.assertIn("Only an address that the owner typed", look(what="ping", value="secret.evil.com")[1])
+        self.assertEqual(pressed, [])                                                             # none of those ran anything
+        self.assertEqual(look("ping nas.local please", what="ping", value="nas.local")[0], "Ping test (nas.local)")
+        look(what="ping")
+        self.assertEqual(pressed, [("ping", "nas.local"), ("ping", "1.1.1.1")])
+        title, text = look(what="app", app="Jellyfin")
+        self.assertEqual(title, "jellyfin: log")
+        self.assertIn("disk full", text)
+        self.assertIn("jf_health", text)
+        self.assertNotIn("Update jellyfin", text)
+        self.assertEqual(look(what="jf_health", app="jellyfin"), ("jellyfin: Is Jellyfin healthy?", "jf_health says OK"))
+
+        turns[:] = [call(what="smart")]
+        self.assertEqual(app.ai_ask([{"role": "user", "content": "hi"}], ["hi"]), ("All good.", "m", ["Disk health (SMART)"]))
+        pressed.clear()
+        turns[:] = [call(what="ping", value=str(i)) for i in range(20)]                           # it never stops asking
+        with self.assertRaisesRegex(app.ApiError, "never answered"):
+            app.ai_ask([{"role": "user", "content": "hi"}], ["0123456789"])
+        self.assertEqual(len(pressed), app.AI_LOOKS_MAX)
+        turns[:] = [app.ApiError(502, "The AI had a problem: m does not support tools")]          # an older model just answers
+        self.assertEqual(app.ai_ask([{"role": "user", "content": "hi"}], ["hi"])[0], "All good.")
+        self.assertEqual(sent[-1][1], {})
 
     def test_chat_page_streams(self):
         seen = {}
@@ -1429,7 +1497,7 @@ class Heat(unittest.TestCase):
         app.gpu_read, app.REPORTS, app.ai_model = lambda: None, {}, lambda models=None: ""
         app.list_apps = lambda: [{"kind": "docker", "name": "jellyfin", "status": "active", "image": ""}]
         app.busiest = lambda: {"cpu": [("ffmpeg", 12.0, ("docker", "jellyfin"))], "disk": [], "docker": [], "gpu": []}
-        app.ai_ask = lambda messages: asked.append(messages) or ("Restart Jellyfin.", "test-model")
+        app.ai_ask = lambda messages: asked.append(messages) or ("Restart Jellyfin.", "test-model", [])
         self.cool(age=300, pump=0)
         steps, ticks = [lambda: (self.cpu(78), self.cool(age=0, pump=0)),
                         lambda: (self.cpu(87), self.put("hw/hwmon4/fan5_input", 0)),
