@@ -43,7 +43,7 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **Updating Server GUI itself:** the Updates page has a button for the newest version and one to go back to the version
   you had before. You stay signed in while it restarts. It won't start while updates or a command are running
 - **Remote access:** Tailscale status and one-click HTTPS (`tailscale serve`), so it installs as a phone app
-- **🔔 Notifications:** updates waiting, restart required, failed apps, disk almost full, running hot
+- **🔔 Notifications:** updates waiting, restart required, failed apps, disk almost full, running hot, a drive that's failing or getting worse
 - **💬 Discord bot:** the same alerts on your phone, plus a stopped Docker app asks "Restart it?" with a
   button. Type **/status**, **/apps**, **/logs**, **/restart** or **/run** (any command, once you turn it on) in your
   channel, and get a report at 8 am and 5 pm. After the server was down, it tells you for how long.
@@ -129,6 +129,12 @@ readings are unavailable. It only reads that file, and never runs liquidctl or c
 
 The alert says what's hot, how fast the fans spin, what's working the server hardest and what to do. The local AI adds
 its own advice if it's running. **Restart** and **Shut down** only happen when you tap them, and Shut down asks again first.
+
+## Drive health
+
+Every hour it asks each drive how it's doing. The answer is in the drive's box on the Monitor page and in the daily reports, and
+the bell and the Discord bot warn you when a drive says it's failing, has damaged spots, or has used 90% of its expected life.
+It needs smartmontools: **Control Panel → Devices & drives → Install disk health tool**. Sleeping hard disks aren't woken up.
 
 ## Safety
 
