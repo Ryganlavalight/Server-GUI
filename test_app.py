@@ -109,7 +109,7 @@ class ReviewFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = os.path.join(d, "app.py")
             with open(f, "wb") as fh:
-                fh.write(b"old")
+                fh.write(b"# old")
             orig = app.urllib.request.urlopen, app.__file__, app.SERVICE_FILE, app.need_root, app.os.replace
             app.urllib.request.urlopen = lambda url, timeout=None: io.BytesIO(b'VERSION = "9.9.9"\n')
             app.__file__, app.SERVICE_FILE, app.need_root = f, os.path.join(d, "none"), lambda what: None
@@ -118,12 +118,22 @@ class ReviewFixes(unittest.TestCase):
                     app.os.replace = full_disk
                     with self.assertRaises(SystemExit):
                         app.self_update()
-                    self.assertEqual(body(f), b"old")                     # the dashboard that works stays
+                    self.assertEqual(body(f), b"# old")                     # the dashboard that works stays
                     self.assertEqual(os.listdir(d), ["app.py"])           # and no half copy is left behind
                     app.os.replace = orig[4]
                     app.self_update()
-                self.assertEqual(body(f), b'VERSION = "9.9.9"\n')
-                self.assertEqual(os.listdir(d), ["app.py"])
+                    self.assertEqual(body(f), b'VERSION = "9.9.9"\n')
+                    self.assertEqual(body(f + ".previous"), b"# old")
+                    app.self_update()                                     # the same version again
+                    self.assertEqual(body(f + ".previous"), b"# old")       # doesn't lose the one to go back to
+                    app.self_update(back=True)
+                    self.assertEqual(body(f), b"# old")
+                    self.assertEqual(body(f + ".previous"), b'VERSION = "9.9.9"\n')
+                    app.urllib.request.urlopen = lambda url, timeout=None: io.BytesIO(b"import not_a_module")
+                    with self.assertRaises(SystemExit):
+                        app.self_update()                                 # one that can't start is refused
+                self.assertEqual(body(f), b"# old")
+                self.assertEqual(sorted(os.listdir(d)), ["app.py", "app.py.previous"])
             finally:
                 app.urllib.request.urlopen, app.__file__, app.SERVICE_FILE, app.need_root, app.os.replace = orig
 
@@ -165,6 +175,8 @@ class ReviewFixes(unittest.TestCase):
             return h
         orig = app.check_login
         app.check_login = lambda user, pw: pw == "right"
+        saves = mock.patch.object(app, "save_file")                    # not this machine's real settings
+        saves.start()
         try:
             for _ in range(5):
                 visit("10.0.0.2", b"password=wrong").do_login()
@@ -175,6 +187,7 @@ class ReviewFixes(unittest.TestCase):
             self.assertTrue(visit("10.0.0.3", cookie=cookie).logged_in())
             self.assertFalse(visit("172.17.0.5", cookie=cookie).logged_in())   # another app on the server got the cookie
         finally:
+            saves.stop()
             app.check_login = orig
             app.FAILS.clear()
             app.SESSIONS.clear()
@@ -278,6 +291,55 @@ class ReviewFixes(unittest.TestCase):
             finally:
                 os.environ["PATH"] = old
         self.assertEqual(text.splitlines(), ["1 start", "2 error", "3 Am\ufffdlie"])
+
+
+class Restarts(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        for name, value in (("CONFIG_PATH", os.path.join(d.name, "config.json")), ("CONFIG", {"hash": "h1"}),
+                            ("TOKEN", "page"), ("SESSIONS", {}), ("SESSIONS_SAVED", {"t": 0})):
+            p = mock.patch.object(app, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_sign_ins_survive_a_restart(self):
+        h = app.Handler.__new__(app.Handler)
+        h.client_address, h.headers = ("10.0.0.2", 0), {"Cookie": "sgui=cookie"}
+        app.SESSIONS[app.sid_key("cookie")] = (time.time() + 60, "10.0.0.2")
+        self.assertTrue(h.logged_in())                                    # using it saves the longer time
+        with open(app.sessions_path()) as f:
+            self.assertNotIn("cookie", f.read())                          # only a scrambled copy on disk
+        self.assertEqual(os.stat(app.sessions_path()).st_mode & 0o777, 0o600)
+        app.SESSIONS.clear()
+        app.TOKEN = "new"
+        app.load_sessions()
+        self.assertEqual(app.TOKEN, "page")
+        self.assertGreater(app.SESSIONS[app.sid_key("cookie")][0], time.time() + 3600)
+        self.assertTrue(h.logged_in())
+        h.client_address = ("172.17.0.5", 0)
+        self.assertFalse(h.logged_in())                                   # still only from where you signed in
+
+    def test_new_password_signs_everyone_out(self):
+        app.SESSIONS["x"] = (time.time() + 60, "10.0.0.2")
+        app.save_sessions()
+        app.SESSIONS.clear()
+        app.CONFIG = {"hash": "h2"}
+        app.load_sessions()
+        self.assertEqual(app.SESSIONS, {})
+
+    def test_buttons_wait_for_running_work(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "app.py")
+            with open(f, "wb") as fh:
+                fh.write(b"old")
+            with mock.patch.object(app, "gui_file", lambda: f), mock.patch.object(app, "gui_info", lambda: {"can": True}), \
+                    mock.patch.object(app, "download_version", lambda: b"new"), \
+                    mock.patch.dict(app.UPD, installing=True), mock.patch.object(app, "put_version") as put:
+                with self.assertRaises(app.ApiError):
+                    app.gui_switch(back=False)
+                put.assert_not_called()
+            self.assertFalse(app.GUI_LOCK.locked())                       # and you can try again
 
 
 class NetworkBoxes(unittest.TestCase):
