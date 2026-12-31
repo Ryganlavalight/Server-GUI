@@ -40,6 +40,8 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **Live info:** Pi-hole / AdGuard ads blocked, Jellyfin / Plex who's watching, on the home screen
 - **Updates:** see available system updates (security ones flagged) and install them with one click,
   or schedule automatic OS + Docker app updates on the days and time you choose
+- **Updating Server GUI itself:** the Updates page has a button for the newest version and one to go back to the version
+  you had before. You stay signed in while it restarts. It won't start while updates or a command are running
 - **Remote access:** Tailscale status and one-click HTTPS (`tailscale serve`), so it installs as a phone app
 - **🔔 Notifications:** updates waiting, restart required, failed apps, disk almost full, running hot
 - **💬 Discord bot:** the same alerts on your phone, plus a stopped Docker app asks "Restart it?" with a
@@ -102,6 +104,7 @@ For an NVIDIA graphics card with 16 GB of memory. On the server:
 | Command | What it does |
 |---|---|
 | `sudo python3 /opt/server-gui/app.py --update` | Download the newest version from GitHub and restart |
+| `sudo python3 /opt/server-gui/app.py --go-back` | Put back the version you had before the last update |
 | `sudo python3 app.py --setup` | Change name / username / password (then `sudo systemctl restart server-gui`) |
 | `sudo python3 app.py --uninstall` | Remove the background service |
 | `sudo python3 app.py` | Run it by hand (Ctrl+C to stop) |
@@ -139,6 +142,7 @@ let you remove, lock or demote the last working admin account. Live-info API key
 With Tailscale, you can reach the dashboard from your phone anywhere without opening any ports.
 A sign-in only works from the device address it was made from, since the other web apps on the server see the
 dashboard's cookie too. If your device's address changes, it asks you to sign in again.
+Sign-ins are kept in `/etc/server-gui/sessions.json` (root only, scrambled) so a restart doesn't sign you out.
 The terminal downloads xterm.js once from registry.npmjs.org and checks it against a fixed checksum before using it.
 The Discord bot only obeys the person who made it (anyone else gets a polite no), restarts nothing without
 your tap, and keeps its token in `/etc/server-gui/discord.json`, root only. It connects out to Discord, so no port is opened.
