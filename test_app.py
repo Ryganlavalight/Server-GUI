@@ -1019,6 +1019,164 @@ class Heat(unittest.TestCase):
         self.assertIn(name, ("sh", "dash", "bash"))
         self.assertGreater(cores, 0.4)
 
+    def ask(self, name, app_="", type=2):
+        """Type a slash command (type 4: still typing the app's name) as the owner, and get the bot's last answer."""
+        app.discord_interaction({"id": "1", "token": "t", "application_id": "9", "type": type,
+                                 "member": {"user": {"id": "111"}},
+                                 "data": {"name": name, "options": [{"name": "app", "value": app_}] if app_ or type == 4 else []}})
+        return self.sent[-1].get("data") or self.sent[-1]
+
+    def tap(self, msg, button=0):
+        app.discord_interaction({"id": "1", "token": "t", "application_id": "9", "type": 3, "member": {"user": {"id": "111"}},
+                                 "data": {"custom_id": msg["components"][0]["components"][button]["custom_id"]},
+                                 "message": {"content": msg["content"]}})
+        return self.sent[-1].get("data") or self.sent[-1]
+
+    def bot(self, **fakes):
+        self.sent = []
+        fakes = {"discord_api": lambda method, path, body=None, token=None: self.sent.append(body) or {},
+                 "list_apps": lambda: [{"kind": "docker", "name": "jellyfin", "status": "active", "image": ""},
+                                       {"kind": "docker", "name": "plex", "status": "inactive", "image": ""},
+                                       {"kind": "service", "name": "ssh", "status": "active"},
+                                       {"kind": "service", "name": "server-gui", "status": "active"}], **fakes}
+        for n, v in fakes.items():
+            p = mock.patch.object(app, n, v)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.dict(app.DISCORD, owner="111")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_commands_that_only_look(self):
+        journal = "\n".join([
+            f"{time.time() - 7200:.6f} rygan sshd-session[9]: Accepted publickey for betron from 192.168.1.5 port 50000 ssh2",
+            f"{time.time() - 60:.6f} rygan sshd[8]: Failed password for invalid user admin from 203.0.113.7 port 4 ssh2",
+            f"{time.time() - 50:.6f} rygan sshd[8]: Failed password for root from 203.0.113.7 port 5 ssh2"])
+        real = app.run_full
+        self.bot(run_full=lambda cmd, **k: (0, journal, "") if cmd[0] == "journalctl" else real(cmd, **k), gpu_read=lambda: None,
+                 check_gui=lambda: None, live_info=lambda: {"docker:jellyfin": {"rows": [("Watching now", "2")], "error": ""},
+                                    "docker:pihole": {"rows": [], "error": "wrong password or API key"}},
+                 ai_notes=lambda: ["6 fans pull air in"])
+        self.cool()
+        want = {"status": "Up ", "apps": "🟢 jellyfin", "temps": "🟢 CPU: **36°C** (limit about 90°C)",
+                "fans": "Corsair fan 1 574 RPM\n", "top": "🧠 Memory: ", "storage": "free of", "network": "At home: http://",
+                "logins": "betron from 192.168.1.5\n🚫 2 failed tries in the last 24 hours, most from 203.0.113.7",
+                "live": "**jellyfin**: Watching now 2\n**pihole**: ⚠️ wrong password", "notes": "• 6 fans pull air in",
+                "updates": "", "gui": f"Server GUI {app.VERSION}", "help": "**/shutdown** Turn the server off"}
+        self.assertEqual(set(want), set(app.LOOKS))
+        with mock.patch.dict(app.DRIVES, nvme0n1={"level": "ok", "text": "Healthy · 3% worn", "model": ""}):
+            self.assertIn("💽 nvme0n1: Healthy · 3% worn", self.ask("storage")["content"])
+        for name, text in want.items():
+            self.assertIn(text, self.ask(name)["content"], name)
+        self.assertIn("fan5: **2288 RPM**", self.ask("fans")["content"])
+        self.put("hw/hwmon1/temp1_input", 82_000)                       # near its limit, while another sensor is hotter
+        self.put("hw/hwmon1/temp3_input", 95_000)
+        self.assertIn("🔴 drive Samsung SSD 990 PRO 2TB (nvme0): **95°C** (limit about 85°C)", self.ask("temps")["content"])
+
+    def test_every_command_fits_discord(self):
+        self.assertEqual(len({c["name"] for c in app.DISCORD_COMMANDS}), len(app.DISCORD_COMMANDS))
+        for c in app.DISCORD_COMMANDS:
+            self.assertRegex(c["name"], r"^[a-z]{1,32}$")
+            self.assertLessEqual(len(c["description"]), 100)
+            self.assertIn(f"**/{c['name']}**", app.discord_help())
+
+    def test_start_and_stop_ask_first(self):
+        did = []
+        self.bot(app_action=lambda *a: did.append(a))
+        names = lambda cmd: [c["value"] for c in self.ask(cmd, type=4)["choices"]]
+        self.assertEqual(names("start"), ["docker:plex"])               # only what can be started
+        self.assertEqual(names("stop"), ["docker:jellyfin", "service:ssh", "service:server-gui"])
+        msg = self.ask("stop", "docker:jellyfin")
+        self.assertEqual(did, [])
+        self.tap(msg, 1)
+        self.assertEqual(did, [])                                       # No
+        self.assertIn("✅ Stopped **jellyfin**", self.tap(msg)["content"])
+        self.assertEqual(app.STOPPED, {("docker", "jellyfin")})          # the bot's loop won't alert about it
+        app.STOPPED.clear()
+        self.tap(self.ask("start", "plex"))
+        self.assertEqual(did, [("docker", "jellyfin", "stop"), ("docker", "plex", "start")])
+        self.assertIn("other things may need it", self.ask("stop", "ssh")["content"])
+        self.assertNotIn("components", self.ask("stop", "server-gui"))  # it would take the bot down with it
+        self.assertIn("can't find", self.ask("stop", "nope")["content"])
+
+    def test_reboot_and_updates_ask_first(self):
+        ran, installs = [], []
+
+        def install():
+            installs.append(1)
+            app.UPD["log"] = "Setting up curl\n\nDone."
+        self.bot(run_full=lambda cmd, **k: ran.append(cmd) or (0, "", ""), install_updates=install)
+        msg = self.ask("reboot")
+        self.assertEqual(ran, [])
+        self.tap(msg)
+        self.assertIn("Too old", self.tap(msg)["content"])              # each Yes works once
+        self.assertEqual(ran, [["systemctl", "reboot"]])
+        pk = [{"name": "curl", "from": "1", "to": "2", "security": False}, {"name": "openssl", "from": "1", "to": "2", "security": True}]
+        with mock.patch.dict(app.UPD, packages=pk, checked=1, installing=False, log=""):
+            msg = self.ask("updates")
+            self.assertIn("2 system updates waiting**, 1 for security\n• openssl 🛡️\n• curl", msg["content"])
+            sure = self.tap(msg)
+            self.assertEqual(installs, [])
+            self.assertIn("✅ Updates installed", self.tap(sure)["content"])
+            self.assertEqual(installs, [1])
+            app.UPD["packages"] = []
+            self.assertEqual(self.ask("updates")["components"], [])     # nothing to install: no button
+
+    def pick(self, cmd, typing=False, **opts):
+        """/tool or /manage with these options; typing=True asks for the action suggestions instead."""
+        app.discord_interaction({"id": "1", "token": "t", "application_id": "9", "type": 4 if typing else 2,
+                                 "member": {"user": {"id": "111"}}, "data": {"name": cmd, "options": [
+                                     {"name": k, "value": v, "focused": typing and k == "action"} for k, v in opts.items()]}})
+        return self.sent[-1].get("data") or self.sent[-1]
+
+    def test_tool_presses_the_dashboards_buttons(self):
+        did = []
+        fake = [app.act("ping", "Ping test", "Is it there?", [lambda host: (f"pong ``` {host}", 0)], group="Network",
+                        param={"name": "host", "label": "Address", "default": "1.1.1.1"}),
+                app.act("aptclean", "Clean up old packages", "Frees space.", [lambda: did.append("clean") or ("freed", 0)], group="Disk"),
+                app.act("reboot", "Restart server", "", [lambda: did.append("reboot") or ("", 0)])]
+        self.bot(server_tools=lambda: fake, cp_actions=lambda section: [], ai_model=lambda models=None: "",
+                 app_actions=lambda kind, name: [app.act("update", f"Update {name}", "", [lambda: did.append(name) or ("ok", 0)],
+                                                         confirm="It restarts for a moment.", group="Update")])
+        self.assertEqual([c["value"] for c in self.pick("tool", typing=True, action="space")["choices"]], ["aptclean"])
+        out = self.pick("tool", action="ping", value="example.com")["content"]       # only looks: runs at once
+        self.assertIn("pong ''' example.com", out)
+        self.assertIn("✅ Done", out)
+        self.assertIn("1.1.1.1", self.pick("tool", action="Ping test")["content"])
+        ask = self.pick("tool", action="aptclean")
+        self.assertEqual(did, [])                                       # changes something: asks first
+        self.assertIn("freed", self.tap(ask)["content"])
+        self.assertIn("Too old", self.tap(ask)["content"])
+        self.assertEqual(did, ["clean"])
+        self.assertIn("• Ping test\n• Clean up", self.pick("tool")["content"])         # empty: the list
+        self.assertNotIn("Restart server", self.pick("tool", action="reboot")["content"])
+        self.assertEqual([c["value"] for c in self.pick("manage", typing=True, app="docker:plex", action="")["choices"]], ["update"])
+        ask = self.pick("manage", app="docker:plex", action="update")
+        self.assertIn("It restarts for a moment", ask["content"])
+        self.tap(ask)
+        self.assertEqual(did, ["clean", "plex"])
+        self.assertIn("can't find", self.pick("manage", app="nope", action="update")["content"])
+
+    def test_buttons_that_change_something_ask_first(self):
+        acts = [app.act(c[0], c[1], c[2], [c[3]], **({"confirm": c[4].get("confirm", "")} if len(c) > 4 else {}))
+                for _, _, cmds in app.APP_COMMANDS for c in cmds] + app.discord_tools()
+        for a in acts:
+            if a["id"] in app.LOOK_ONLY:
+                self.assertFalse(a["confirm"] or a["danger"], a["id"])
+                cmds = " ".join(app.shown(s) for s in a["steps"])
+                self.assertNotRegex(cmds, r"\b(install|prune|remove|vacuum|flush|restart|unban|enable|disable|set|reload|save-all|pull)\b", a["id"])
+
+    def test_gui_version_buttons(self):
+        did = []
+        self.bot(check_gui=lambda: None, gui_info=lambda: {"latest": "9.9.9", "previous": "0.9.1", "can": True}, gui_switch=lambda back: did.append(back))
+        msg = self.ask("gui")
+        self.assertIn("9.9.9 is out.\n⏪ You can go back to 0.9.1", msg["content"])
+        self.assertEqual([b["label"] for b in msg["components"][0]["components"]], ["Update", "Go back"])
+        sure = self.tap(msg, 1)
+        self.assertEqual(did, [])
+        self.assertIn("I'll post here when I'm back", self.tap(sure)["content"])
+        self.assertEqual(did, [True])
+
     def test_shut_down_asks_first(self):
         sent, ran = [], []
         orig = app.discord_api, app.run_full
