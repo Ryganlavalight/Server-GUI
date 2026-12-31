@@ -2103,7 +2103,7 @@ def card_play(b):
         if bust:                       # when a card can't hurt, there's nothing to decide
             said = game_ask(f"You're playing Blackjack against the owner. Closest to 21 wins, over 21 loses. Your cards are worth {total}. "
                             f"The owner stopped at {len(mine)} cards. One is face down, and the others are worth {card_sum(mine[1:])}. "
-                            f"Another card takes you over 21 with a chance of {bust}%. Most players stop at 17 or more.\n"
+                            f"Another card takes you over 21 with a chance of {bust}%.{' Stopping is the smart move here.' if total >= 17 else ''}\n"
                             "Answer with these two lines and nothing else:\nMOVE: HIT for another card, or STAND to stop\n"
                             "SAY: one short, playful sentence to the owner that doesn't tell what your cards are worth")
             says, move = game_said(said, "SAY"), re.search(r"MOVE\W*(HIT|STAND)", said)
@@ -2155,7 +2155,7 @@ def twenty_play(b):
                         + (f"So far:\n{log}\n\n" if log else "")
                         + ("This is your last question, so guess the thing. " if left == 1 else
                            f"You have {left} questions left. Ask what splits what's still possible in half, from broad to narrow, and never "
-                           "something you already know. Guess once only a few things are left. ")
+                           "something you already know. Use everyday words that a child knows. Guess once only a few things are left. ")
                         + "Answer with one line and nothing else:\n"
                         + ("" if left == 1 else "ASK: a short yes-or-no question\nor\n") + "GUESS: the thing you think it is, with a or an", "medium")
         guess, question = game_said(said, "GUESS"), game_said(said, "ASK")
@@ -7948,8 +7948,9 @@ async function nextQuestion(){                       // the AI asks
 }
 function answerIt(a){
   const G = PLAY.twenty;
-  G.asked.push([G.question, a]); G.question = '';
-  if(G.guess && a==='Yes') endTwenty(G, 1); else if(G.asked.length >= 20) endTwenty(G, 0); else return nextQuestion();
+  const found = a==='That\'s it!' || G.guess && a==='Yes';          // it sometimes names the thing without calling it a guess
+  G.asked.push([G.question, found ? 'Yes' : a]); G.question = '';
+  if(found) endTwenty(G, 1); else if(G.asked.length >= 20) endTwenty(G, 0); else return nextQuestion();
   drawGame('twenty');
 }
 async function askIt(question){                      // you ask
@@ -7972,7 +7973,7 @@ function drawTwenty(el, G){
     + log + (G.over || !G.thing ? '' : `<div class="gacts"><button class="btn sm" data-up ${G.busy ? 'disabled' : ''}>🏳️ Give up</button></div>`) + gameFoot('twenty');
   else el.innerHTML = gameBar(G.over ? (G.winner ? `🤖 The AI got it in ${n}!` : '🎉 You win: it didn\'t find out!') : G.busy ? '🤖 Thinking…' : `Its question ${n + 1} of 20`)
     + (G.over ? '' : gameSays(G.question || (G.busy ? n ? '' : 'Think of something, and don\'t tell me!' : 'I lost my train of thought.')))
-    + (G.over || G.busy ? '' : `<div class="gacts">${G.question ? (G.guess ? ['Yes','No'] : ['Yes','No','Sometimes','Not sure']).map(a => `<button class="btn ${a==='Yes' ? 'blue' : ''}" data-a="${a}">${a}</button>`).join('') : '<button class="btn blue" data-again>Try again</button>'}</div>`)
+    + (G.over || G.busy ? '' : `<div class="gacts">${G.question ? (G.guess ? ['Yes','No'] : ['Yes','No','Sometimes','Not sure','That\'s it!']).map(a => `<button class="btn ${a==='Yes' ? 'blue' : ''}" data-a="${a}">${a}</button>`).join('') : '<button class="btn blue" data-again>Try again</button>'}</div>`)
     + log + gameFoot('twenty');
   const on = (what, fn) => el.querySelectorAll(what).forEach(b => b.onclick = () => fn(b));
   on('[data-new]', newTwenty); on('[data-mode]', b => startTwenty(b.dataset.mode)); on('[data-a]', b => answerIt(b.dataset.a)); on('[data-again]', nextQuestion);
