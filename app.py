@@ -931,8 +931,21 @@ APP_OPTION = [{"type": 3, "name": "app", "description": "Which app", "required":
 DISCORD_COMMANDS = [
     {"name": "status", "description": "How the server is doing right now"},
     {"name": "apps", "description": "Your Docker apps and whether they're running"},
+    {"name": "temps", "description": "How warm each part is, and how hot it may get"},
+    {"name": "fans", "description": "The pump, water and every fan's speed"},
+    {"name": "top", "description": "What's working the server hardest right now"},
+    {"name": "storage", "description": "How full each drive is"},
+    {"name": "network", "description": "The server's addresses, Tailscale and network use"},
+    {"name": "logins", "description": "Who signed in over SSH, and failed tries in the last 24 hours"},
+    {"name": "live", "description": "Who's watching Jellyfin or Plex, and ads blocked by Pi-hole or AdGuard"},
+    {"name": "notes", "description": "What the AI remembers about your server"},
     {"name": "logs", "description": "The last lines of an app's log", "options": APP_OPTION},
     {"name": "restart", "description": "Restart an app (asks you first)", "options": APP_OPTION},
+    {"name": "start", "description": "Start an app that's stopped (asks you first)", "options": APP_OPTION},
+    {"name": "stop", "description": "Stop an app (asks you first)", "options": APP_OPTION},
+    {"name": "updates", "description": "System updates that are waiting, with a button to install them"},
+    {"name": "reboot", "description": "Restart the whole server (asks you first)"},
+    {"name": "shutdown", "description": "Turn the server off (asks you first)"},
     {"name": "run", "description": "Run a command on the server, like df -h (asks you first)",
      "options": [{"type": 3, "name": "command", "description": "The command to run", "required": True,
                   "max_length": 1000}]},
@@ -940,9 +953,18 @@ DISCORD_COMMANDS = [
      "options": [{"type": 3, "name": "question", "description": "Your question", "required": True,
                   "max_length": 1000}]},
     {"name": "security", "description": "Wazuh's security alerts from the last 24 hours"},
+    {"name": "help", "description": "Everything I can do"},
 ]
 QUIET = {"parse": []}      # a log line saying @everyone must not ping anyone
 RUNS = {}                  # typed commands waiting for their Run button: {random key: command}
+ACTIONS = {"restart": ("🔄", "Restarting", "Restarted"), "start": ("▶️", "Starting", "Started"),
+           "stop": ("⏹️", "Stopping", "Stopped")}
+STOPPED = set()            # Docker apps you just stopped from Discord: no "it stopped" alert for those
+ONCE = {                   # what a one-time button may do to the whole server: (question, its Yes button)
+    "poweroff": ("⏻ Really shut the server down? You'll have to press its power button to turn it back on.", "Yes, shut down"),
+    "reboot": ("🔁 Really restart the whole server? Every app stops for a few minutes. I'll post here when I'm back.",
+               "Yes, restart it"),
+    "updates": ("⬆️ Install the waiting system updates now? Some apps may restart for a moment.", "Yes, install")}
 REPORTS = {8: "☀️ Good morning! Here's how the server is doing", 17: "🌆 End of the day: here's how the server is doing"}
 OLLAMA = "http://127.0.0.1:11434"      # the free AI engine, installed on the server itself
 AI_CHAT = {"at": 0, "messages": []}   # the last few /ask questions and answers, so follow-ups make sense
@@ -982,8 +1004,8 @@ AI_LEARN = ("You keep the notes of an AI that looks after a home server. You get
 # Where a pasted log or command output starts: a date or time, a [tag], JSON, HTML, a ``` block or a $ prompt
 PASTED = re.compile(r"(?m)^\s*(?:```|[\[{<$]|\S+@\S+[:~]|\d{4}-\d\d-\d\d|\d\d?:\d\d:\d\d|[A-Z][a-z]{2} +\d+ \d\d:\d\d)")
 AI_DISCORD = ("You're answering in Discord: keep it short, under 150 words, or up to 250 if asked for more, because "
-              "Discord cuts longer messages. There the owner can use /restart, /logs and /run, and each asks them "
-              "before doing anything.\n\n")
+              "Discord cuts longer messages. There the owner can use /start, /stop, /restart, /logs, /updates, /reboot and /run, "
+              "and each asks them before changing anything.\n\n")
 AI_PAGE = ("You're answering in the AI chat page of the owner's server dashboard. There each app has a page with "
            "Start, Stop, Restart and Logs buttons, and the Terminal page runs commands.\n\n")
 SHUTDOWN = {"type": 2, "style": 4, "label": "Shut down", "custom_id": "poweroff"}
@@ -1270,6 +1292,107 @@ def discord_status(title="📊 How the server is doing"):
     return "\n".join(lines)[:2000]
 
 
+def discord_temps():
+    gpu_read()
+    parts, rows = {}, []
+    for t in sorted(system_info()["temps"], key=lambda t: -t["c"]):
+        parts.setdefault(t["part"], []).append(t)             # hottest first
+    for part, ts in parts.items():
+        room, limit = min(((temp_limit(t) - t["c"], temp_limit(t)) for t in ts if temp_limit(t)), default=(99, 0))
+        dot = "🟢" if room > 15 else "🟠" if room > 5 else "🔴"      # by its sensor closest to a limit, like the alerts
+        rows.append(f"{dot} {md(part)}: **{ts[0]['c']:.0f}°C**" + (f" (limit about {limit:.0f}°C)" if limit else ""))
+    return "\n".join(["**🌡️ Temperatures**"] + (rows or ["No temperature sensors found."]))[:2000]
+
+
+def discord_fans():
+    gpu_read()
+    fans = [f"{md(f['name'])}: " + (f"**{f['speed']:.0f} {f['unit']}**" if f["speed"] else "not spinning") for f in fan_speeds()]
+    return "\n".join(["**🌀 Corsair cooling**"] + cooling_line()[2:].split(" · ")
+                     + ["**🌀 Motherboard and graphics fans**"] + (fans or ["No fans found."]))[:2000]
+
+
+def discord_top():
+    mem = {}
+    for p in processes(0, {}, os.sysconf("SC_CLK_TCK"))[0]:
+        mem[p["name"]] = mem.get(p["name"], 0) + p["mem"]
+    top = sorted(mem.items(), key=lambda x: -x[1])[:3]
+    return "\n".join(["**🔥 Working hardest right now**"] + (busy_lines(busiest()) or ["Nothing much: the server is idle."])
+                     + ["🧠 Memory: " + ", ".join(f"{md(n)} {human_bytes(b)}" for n, b in top)])[:2000]
+
+
+def discord_storage():
+    rows = [f"{'🔴' if m['used'] / m['total'] > 0.9 else '🟢'} **{md(m['mount'])}** {m['used'] * 100 // m['total']}% full, "
+            f"{human_bytes(m['total'] - m['used'])} free of {human_bytes(m['total'])}" for m in system_info()["mounts"] if m["total"]]
+    return "\n".join(["**💾 Storage**"] + (rows or ["No drives found."]))[:2000]
+
+
+def discord_network():
+    ts, lines = tailscale_info(), ["**🌐 Network**", f"🏠 At home: http://{server_ip()}:{LISTEN_PORT}"]
+    if ts["installed"]:
+        lines.append(f"🔗 Tailscale: on, {', '.join(ts['ips'][:1] + [ts['name']] * bool(ts['name']))}" if ts["running"]
+                     else "🔗 Tailscale: off")
+    lines += [f"📶 {md(n['name'])} since the last start: ↓ {human_bytes(n['rx'])} · ↑ {human_bytes(n['tx'])}"
+              for n in system_info()["net"] if n["up"] and not re.match(r"lo$|veth|br-|docker|virbr|tailscale", n["name"])]
+    return "\n".join(lines)[:2000]
+
+
+def discord_logins():
+    _, log, err = run_full(["journalctl", "-t", "sshd", "-t", "sshd-session", "-g", "Accepted|Failed", "--since=-7d",
+                            "--no-pager", "-o", "short-unix"], timeout=60)
+    if err.strip():                                           # finding nothing also gives an error code, but no error text
+        return f"Couldn't read the sign-in log: {md(err.strip()[:300])}"
+    good, bad = [], {}
+    for at, how, user, ip in re.findall(r"^(\d+)\S* .*?: (Accepted|Failed) \S+ for (?:invalid user )?(.*?) from (\S+) port", log, re.M):
+        if how == "Accepted":
+            good.append(f"• {time.strftime('%a %b %-d, %-I:%M %p', time.localtime(int(at)))}: {md(user)} from {md(ip)}")
+        elif time.time() - int(at) < 86400:
+            bad[ip] = bad.get(ip, 0) + 1
+    lines = ["**🔑 SSH sign-ins in the last 7 days**"] + (good[-8:][::-1] or ["None."])
+    lines.append(f"🚫 {sum(bad.values())} failed tries in the last 24 hours"
+                 + (", most from " + md(max(bad, key=bad.get)) if bad else ""))
+    return "\n".join(lines)[:2000]
+
+
+def discord_live():
+    rows = [f"**{md(key.split(':', 1)[-1])}**: " + (f"⚠️ {md(w['error'])}" if w["error"] else
+            " · ".join(f"{k} {md(v)}" for k, v in w["rows"])) for key, w in live_info().items()]
+    return "\n".join(["**📺 Live**"] + (rows or ["Nothing is connected yet. On the dashboard, open Jellyfin, Plex, Pi-hole or "
+                                                "AdGuard and set up its **Live info**."]))[:2000]
+
+
+def discord_updates():
+    pk = UPD["packages"]
+    if UPD["installing"]:
+        return "⏳ Updates are being installed right now."
+    if not UPD["checked"]:
+        return "I haven't been able to check for updates yet." + (f" {md(UPD['error'])}" if UPD["error"] else "")
+    lines = [f"**⬆️ {len(pk)} system update{'' if len(pk) == 1 else 's'} waiting**, {sum(p['security'] for p in pk)} for security"
+             if pk else "✅ The system is up to date."]
+    lines += [f"• {md(p['name'])}{' 🛡️' if p['security'] else ''}" for p in sorted(pk, key=lambda p: not p["security"])[:20]]
+    if len(pk) > 20:
+        lines.append(f"…and {len(pk) - 20} more")
+    if UPD["gui_latest"] and newer(UPD["gui_latest"], VERSION):
+        lines.append(f"✨ Server GUI {UPD['gui_latest']} is out (you have {VERSION}).")
+    return "\n".join(lines)[:2000]
+
+
+def discord_notes():
+    return "\n".join(["**📝 What the AI remembers**"] + ([f"• {md(n)}" for n in ai_notes()]
+                     or ["Nothing yet. Tell it about your server with **/ask** or in the AI chat."]))[:2000]
+
+
+def discord_help():
+    return "\n".join(["**🤖 What I can do**"] + [f"**/{c['name']}** {c['description']}" for c in DISCORD_COMMANDS])[:2000]
+
+
+def discord_once(i, what):
+    """Ask before doing something to the whole server. Each Yes button works once, so an old one does nothing."""
+    key = secrets.token_hex(6)
+    RUNS[key] = what
+    question, yes = ONCE[what]
+    discord_reply(i, 4, {"content": question, "components": discord_buttons("off:" + key, yes, "No")})
+
+
 def discord_apps():
     apps, dot = list_apps(), {"active": "🟢", "failed": "🔴"}
     lines = ["**🐳 Docker apps**"] + ([f"{dot.get(a['status'], '⚪')} {md(a['name'])}" for a in apps
@@ -1278,6 +1401,11 @@ def discord_apps():
     if bad:
         lines += ["**⛔ Failed system services**"] + [f"🔴 {n}" for n in bad]
     return "\n".join(lines)[:2000]
+
+
+LOOKS = {"status": discord_status, "apps": discord_apps, "temps": discord_temps, "fans": discord_fans, "top": discord_top, "storage": discord_storage,
+         "network": discord_network, "logins": discord_logins, "live": discord_live, "updates": discord_updates,
+         "notes": discord_notes, "help": discord_help}      # commands that only show something
 
 
 def discord_alerts(items, apps, watched):
@@ -1644,19 +1772,25 @@ def heat_advice(part, why, slow, busy, use, apps):
             "then how warm the room is.", None, False)
 
 
-def heat_report(part, st, temps, fans):
-    """The facts and advice under a heat alert: (text, app or None, offer shutdown)."""
-    busy, why = busiest(), st["why"].get(part, {})
-    use = next((c["use"] for c in gpu_cards() if c["part"] == part), None)
-    now = [f"{md(t['label'])} {t['c']:.0f}°C" for t in temps if t["part"] == part and not t["off"]]
-    spin = [f"{md(f['name'])} {f['speed']:.0f} {f['unit']}" for f in fans if f["speed"] or f["key"] in st["spun"]]
-    lines = [f"🌡️ {', '.join(now)}", "🌀 " + (", ".join(spin) or "no fan speeds found")]
+def busy_lines(busy):
+    """What busiest() found, one line for each kind."""
+    lines = []
     if busy["cpu"]:
         lines.append("🖥️ Busiest: " + ", ".join(f"{md(n)} {c:.1f} cores" for n, c, _ in busy["cpu"]))
     if busy["docker"]:
         lines.append("🐳 Apps: " + ", ".join(f"{md(n)} {c:.1f} cores" for n, c in busy["docker"]))
     if busy["disk"]:
         lines.append("💾 Drives: " + ", ".join(f"{md(n)} {human_bytes(b)}/s" for n, b in busy["disk"]))
+    return lines
+
+
+def heat_report(part, st, temps, fans):
+    """The facts and advice under a heat alert: (text, app or None, offer shutdown)."""
+    busy, why = busiest(), st["why"].get(part, {})
+    use = next((c["use"] for c in gpu_cards() if c["part"] == part), None)
+    now = [f"{md(t['label'])} {t['c']:.0f}°C" for t in temps if t["part"] == part and not t["off"]]
+    spin = [f"{md(f['name'])} {f['speed']:.0f} {f['unit']}" for f in fans if f["speed"] or f["key"] in st["spun"]]
+    lines = [f"🌡️ {', '.join(now)}", "🌀 " + (", ".join(spin) or "no fan speeds found")] + busy_lines(busy)
     if use is not None:
         lines.append(f"🎮 Graphics card {use:.0f}% busy")
     advice, app, off = heat_advice(part, why, st["slow"], busy, use, list_apps())
@@ -1700,6 +1834,8 @@ def discord_watch(gen, channel):
             if not hello:
                 discord_post(channel, {"content": discord_hello(last, start, boot)})
                 hello = True
+            watched -= STOPPED
+            STOPPED.clear()
             now = {**cooling_watch(cool), **warm, **discord_alerts(notifications()["items"], list_apps(), watched)}
             for k, (title, detail, app) in now.items():
                 if k not in shown:
@@ -1752,9 +1888,11 @@ def discord_interaction(i):
         opts = {o["name"]: str(o.get("value", "")) for o in data.get("options", [])}
         if i.get("type") == 4:                       # typing an app name: suggest matching apps
             q = opts.get("app", "").lower()
+            fits = {"start": lambda a: a["status"] != "active", "stop": lambda a: a["status"] == "active"}.get(
+                data.get("name"), lambda a: True)
             choices = [{"name": f"{a['name']} ({'Docker' if a['kind'] == 'docker' else 'service'})"[:100],
                         "value": f"{a['kind']}:{a['name']}"[:100]}
-                       for a in (list_apps() if mine else []) if q in a["name"].lower()]
+                       for a in (list_apps() if mine else []) if q in a["name"].lower() and fits(a)]
             return discord_reply(i, 8, {"choices": choices[:25]})
         if not mine:
             return discord_reply(i, 4, {"content": "Sorry, I only take orders from the person who set me up.",
@@ -1762,15 +1900,21 @@ def discord_interaction(i):
         if i.get("type") == 3:
             return discord_button(i, data.get("custom_id", ""))
         cmd, a = data.get("name"), None
-        if cmd in ("logs", "restart"):
+        if cmd in ("logs", "restart", "start", "stop"):
             a = discord_find(opts.get("app", ""))
             if not a:
                 return discord_reply(i, 4, {"content": f"I can't find an app called **{md(opts.get('app', ''))}**. "
                                                        "Try **/apps**.", "flags": 64})
-        if cmd == "restart":
-            return discord_reply(i, 4, {"content": f"🔄 Restart **{md(a['name'])}**?",
-                                        "components": discord_buttons(f"restart:{a['kind']}:{a['name']}",
-                                                                      "Yes, restart", "No")})
+        if cmd in ("reboot", "shutdown"):
+            return discord_once(i, "poweroff" if cmd == "shutdown" else cmd)
+        if cmd == "stop" and a["name"] == "server-gui":
+            return discord_reply(i, 4, {"content": "That's me and the dashboard: stopped, I couldn't start it again. "
+                                                   "Try **/restart**.", "flags": 64})
+        if cmd in ("restart", "start", "stop"):
+            warn = "\n⚠️ It's a system service, so other things may need it." if cmd == "stop" and a["kind"] == "service" else ""
+            return discord_reply(i, 4, {"content": f"{ACTIONS[cmd][0]} {cmd.capitalize()} **{md(a['name'])}**?{warn}",
+                                        "components": discord_buttons(f"{cmd}:{a['kind']}:{a['name']}",
+                                                                      f"Yes, {cmd}", "No")})
         if cmd == "run":
             if not get_discord().get("run"):
                 return discord_reply(i, 4, {"content": "Commands are off. Turn them on in the dashboard: "
@@ -1792,10 +1936,11 @@ def discord_interaction(i):
                                                                     {"role": "assistant", "content": answer}])[-6:])
                 ai_learn([m["content"] for m in history if m["role"] == "user"] + [q])
             return
-        if cmd == "status":
-            text = discord_status()
-        elif cmd == "apps":
-            text = discord_apps()
+        rows = []
+        if cmd in LOOKS:
+            text = LOOKS[cmd]()
+            if cmd == "updates" and UPD["packages"] and not UPD["installing"]:
+                rows = discord_buttons("updates", "Install them", "Not now")
         elif cmd == "security":
             text = wazuh_report() or "I can't find a running Wazuh manager container."
         else:
@@ -1804,7 +1949,7 @@ def discord_interaction(i):
                 text = f"📜 **{md(a['name'])}**, last lines:\n```\n{log[-1850:]}\n```"
             except ApiError as e:
                 text = f"Couldn't read the log of **{md(a['name'])}**: {e}"
-        discord_edit(i, {"content": text, "components": explain_buttons([]) if cmd in ("logs", "security") else []})
+        discord_edit(i, {"content": text, "components": explain_buttons([]) if cmd in ("logs", "security") else rows})
     except Exception as e:
         print(f"Discord bot: {e}", flush=True)
 
@@ -1819,18 +1964,19 @@ def discord_button(i, cid):
         apps = [dict(zip(("kind", "name"), x.split(":", 2)[1:])) for x in ids if x.startswith("restart:")]  # its own app
         return ai_reply(i, "Explain this in plain English: what it means, whether I should worry, and what to do.\n\n"
                         + full, apps=apps)
-    if cid == "poweroff":                            # asks again, because someone has to press the power button after it
-        key = secrets.token_hex(6)
-        RUNS[key] = "poweroff"
-        return discord_reply(i, 4, {"content": "⏻ Really shut the server down? You'll have to press its power button to turn "
-                                               "it back on.", "components": discord_buttons("off:" + key, "Yes, shut down", "No")})
+    if cid in ("poweroff", "updates"):               # asks again: an alert's or a list's button is easy to tap by mistake
+        return discord_once(i, cid)
     if cid.startswith("off:"):
-        if RUNS.pop(cid[4:], None) != "poweroff":    # an old button, from before a restart
+        what = RUNS.pop(cid[4:], None)
+        if what not in ONCE:                         # an old button, from before a restart
             return discord_reply(i, 7, {"content": text + "\n⌛ Too old, nothing done.", "components": []})
-        discord_reply(i, 7, {"content": text + "\n⏻ Shutting down…", "components": []})
-        code, out, err = run_full(["systemctl", "poweroff"])
+        if what == "updates":
+            return discord_install(i, text)
+        discord_reply(i, 7, {"content": text + ("\n⏻ Shutting down…" if what == "poweroff" else "\n🔁 Restarting…"),
+                             "components": []})
+        code, out, err = run_full(["systemctl", what])
         if code:
-            discord_edit(i, {"content": text + f"\n❌ Couldn't shut down: {(err or out).strip()[:300]}"})
+            discord_edit(i, {"content": text + f"\n❌ That didn't work: {(err or out).strip()[:300]}"})
         return
     if cid.startswith("run:"):
         cmd = RUNS.pop(cid[4:], None) if get_discord().get("run") else None
@@ -1843,17 +1989,37 @@ def discord_button(i, cid):
         end = "✅ Done" if code == 0 else "⏱️ Stopped: it ran for 10 minutes" if code == 124 else f"❌ Exit code {code}"
         room = 1900 - len(text) - len(end)          # Discord's 2000-character limit: keep the end of the output
         return discord_edit(i, {"content": f"{text}\n```\n{out[max(0, len(out) - room):]}\n```\n{end}"})
-    m = re.fullmatch(r"restart:(docker|service):(.+)", cid)
+    m = re.fullmatch(r"(restart|start|stop):(docker|service):(.+)", cid)
     if not m:                                        # "No" or "Ignore"
         return discord_reply(i, 7, {"content": text + "\n➖ Left alone.", "components": []})
-    kind, name = m.groups()
-    discord_reply(i, 7, {"content": text + f"\n🔄 Restarting **{md(name)}**…", "components": []})
+    action, kind, name = m.groups()
+    icon, doing, did = ACTIONS[action]
+    discord_reply(i, 7, {"content": text + f"\n{icon} {doing} **{md(name)}**…", "components": []})
     try:
-        app_action(kind, name, "restart")
-        done = f"\n✅ Restarted **{md(name)}**."
+        app_action(kind, name, action)
+        if action == "stop":
+            STOPPED.add((kind, name))
+        done = f"\n✅ {did} **{md(name)}**." + (" **/start** brings it back." if action == "stop" else "")
     except ApiError as e:
-        done = f"\n❌ Couldn't restart **{md(name)}**: {e}"
+        done = f"\n❌ Couldn't {action} **{md(name)}**: {e}"
     discord_edit(i, {"content": text + done})
+
+
+def discord_install(i, text):
+    """Install the system updates and say how it went, within the 15 minutes Discord lets a message be changed."""
+    try:
+        install_updates()
+    except ApiError as e:
+        return discord_reply(i, 7, {"content": text + f"\n❌ {e}", "components": []})
+    discord_reply(i, 7, {"content": text + "\n⏳ Installing…", "components": []})
+    end = time.time() + 840
+    while UPD["installing"] and time.time() < end:
+        time.sleep(2)
+    last = UPD["log"].strip().splitlines()[-1:] or [""]
+    done = ("⏳ Still installing. **/updates** shows when it's done." if UPD["installing"] else
+            f"✅ Updates installed.{' 🔁 The server needs a restart: **/reboot**.' if os.path.exists('/var/run/reboot-required') else ''}"
+            if last[0] == "Done." else f"❌ {md(last[0][:300])} The dashboard's Updates page has the details.")
+    discord_edit(i, {"content": f"{text}\n{done}"})
 
 
 def discord_run(text):
@@ -6894,7 +7060,7 @@ async function setDiscord(el){
   const on = d.status.startsWith('online');
   el.innerHTML = `<div class="card settings">
     <h3>💬 Discord</h3>
-    <p>Get alerts on your phone and run your server from a Discord channel: <b>/status</b>, <b>/apps</b>, <b>/logs</b>, <b>/restart</b>, <b>/run</b>, <b>/security</b> and <b>/ask</b>.
+    <p>Get alerts on your phone and run your server from a Discord channel: <b>/status</b>, <b>/apps</b>, <b>/logs</b>, <b>/restart</b>, <b>/updates</b>, <b>/ask</b> and more. <b>/help</b> lists them all.
       Only you can use it, and nothing is restarted or run until you tap the button.</p>
     <div class="trow"><span><b>Bot</b><span class="ms">${esc(d.status)}</span></span>
       <span class="status" style="background:${on?'#2ecc71':'#95a5a6'};color:#fff">${on?'on':'off'}</span></div>

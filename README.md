@@ -43,10 +43,12 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
 - **Remote access:** Tailscale status and one-click HTTPS (`tailscale serve`), so it installs as a phone app
 - **🔔 Notifications:** updates waiting, restart required, failed apps, disk almost full, running hot
 - **💬 Discord bot:** the same alerts on your phone, plus a stopped Docker app asks "Restart it?" with a
-  button. Type **/status**, **/apps**, **/logs**, **/restart** or **/run** (any command, once you turn it on) in your
-  channel, and get a report at 8 am and 5 pm. After the server was down, it tells you for how long.
+  button. Look things up in your channel with **/status**, **/apps**, **/temps**, **/fans**, **/top**, **/storage**,
+  **/network**, **/logins** (SSH), **/live** (Jellyfin, Plex, Pi-hole, AdGuard), **/logs** and **/notes** (what the AI remembers).
+  Do things with **/start**, **/stop**, **/restart**, **/updates**, **/reboot**, **/shutdown** or **/run** (any command,
+  once you turn it on). **/help** lists them all. You also get a report at 8 am and 5 pm. After the server was down, it tells you for how long.
   With Wazuh, **/security** and the 8 am report sum up the last day's security alerts.
-  Nothing is restarted or run until you tap the button
+  Nothing is changed or run until you tap the button
 - **🤖 Local AI (optional):** with Ollama on the server, chat with it on the dashboard's **🤖 AI chat** page, ask with
   **/ask** in Discord, or tap **🤖 Explain** under an alert, log or security summary for a plain-English answer.
   It runs on your own server, so there's no AI bill. **It remembers:** tell it something about your server ("6 fans pull
