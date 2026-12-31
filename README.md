@@ -60,7 +60,9 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   air in and 4 push it out") and it notes it by itself, for every new chat, on the page and in Discord.
   **Control Panel → 🤖 AI** shows all of it: whether it's awake, its notes (fix one, forget one, add one), the files it
   lives in, and everything it reads before an answer. Edit its instructions there to change how it talks or what it does;
-  **Put the original back** undoes that
+  **Put the original back** undoes that. **🎮 Games** above the chat has tic-tac-toe, Connect Four and hangman against it.
+  The AI picks its moves and words, and the dashboard keeps the board and warns it about wins and traps, because it
+  overlooks those by itself. Your scores stay in that browser
 - **Files:** browse, edit, upload (button or drag & drop), new file/folder, rename, delete to trash. **🗑 Trash** shows where each
   thing was, and **↩ Restore** puts it back (never over something newer). In the editor, **🕘 Old versions** brings back an earlier save
 - **⚙ Settings:** choose what the home screen shows (clock, date, weather, CPU, memory, disk, temperature,
