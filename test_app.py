@@ -342,6 +342,45 @@ class Restarts(unittest.TestCase):
             self.assertFalse(app.GUI_LOCK.locked())                       # and you can try again
 
 
+class Drives(unittest.TestCase):
+    def test_health(self):
+        nvme = lambda **k: app.drive_health({"smart_status": {"passed": not k.get("critical_warning")},
+            "nvme_smart_health_information_log": {"critical_warning": 0, "percentage_used": 3, "media_errors": 0, **k}})
+        ata = lambda passed=True, **ids: app.drive_health({"smart_status": {"passed": passed}, "ata_smart_attributes": {
+            "table": [{"id": int(k[1:]), "raw": {"value": v}} for k, v in ids.items()]}})
+        self.assertEqual(nvme(), {"level": "ok", "text": "Healthy · 3% worn"})
+        self.assertEqual(nvme(critical_warning=2)["level"], "ok")         # only hot: that has its own alert
+        self.assertEqual(nvme(critical_warning=4)["level"], "bad")
+        self.assertIn("1 damaged spot or", nvme(media_errors=1)["text"])
+        self.assertIn("95%", nvme(percentage_used=95)["text"])
+        self.assertEqual(ata(i5=0, i197=0, i9=40000), {"level": "ok", "text": "Healthy"})
+        self.assertIn("5 damaged", ata(i5=2, i197=3, i198=3)["text"])     # 197 and 198 count the same spots
+        self.assertEqual(ata(passed=False)["level"], "bad")
+        self.assertIsNone(app.drive_health({"smartctl": {"exit_status": 1}}))       # no answer is not a failing drive
+
+    def test_check_and_alert(self):
+        disks = {"sda": {"model": "Big Disk", "size": 1, "ssd": False}, "nvme0n1": {"model": "990 PRO", "size": 1, "ssd": True}}
+        answers = {"/dev/sda": {"smart_status": {"passed": False}},
+                   "/dev/nvme0n1": {"nvme_smart_health_information_log": {"critical_warning": 0}}}
+        ran = []
+
+        def fake(cmd, timeout=15):
+            ran.append(cmd)
+            return 0, json.dumps(answers[cmd[-1]]), ""
+        with mock.patch.dict(app.DRIVES, {"gone": {}}, clear=True), mock.patch.object(app, "disk_models", lambda: disks), \
+                mock.patch.object(app, "run_full", fake):
+            app.check_drives()
+            self.assertEqual({n: d["level"] for n, d in app.DRIVES.items()}, {"sda": "bad", "nvme0n1": "ok"})
+            self.assertEqual(["standby" in c for c in ran], [True, False])
+            answers["/dev/sda"] = {}                                      # asleep now
+            app.check_drives()
+            self.assertEqual(app.DRIVES["sda"]["level"], "bad")
+            with mock.patch.object(app, "list_apps", lambda: []), mock.patch.object(app, "system_info", lambda: {
+                    "mounts": [], "temps": [], "mem_total": 0}):
+                items = [x for x in app.notifications()["items"] if x["key"].startswith("drive:")]
+        self.assertEqual([(x["title"], x["level"]) for x in items], [("Drive sda is failing", "bad")])
+
+
 class NetworkBoxes(unittest.TestCase):
     def test_a_docker_card_goes_by_its_app(self):
         """Docker makes up a new veth name whenever an app restarts, so a hidden box has to go by the app's name."""
