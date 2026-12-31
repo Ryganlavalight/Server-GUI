@@ -973,7 +973,7 @@ class DiscordBot(unittest.TestCase):
         pressed, sent, turns = [], [], []
         acts = [app.act(id, title, "", [[id]], param=param) for id, title, param in (
             ("smart", "Disk health (SMART)", None), ("ping", "Ping test", {"name": "host", "label": "Address", "default": "1.1.1.1"}),
-            ("aptclean", "Clean up old packages", None))]
+            ("aptclean", "Clean up old packages", None), ("bigfiles", "Big files", None))]
         app_acts = [app.act("jf_health", "Is Jellyfin healthy?", "", [["x"]]), app.act("update", "Update jellyfin", "", [["x"]])]
 
         def job(acts, id, value):
@@ -1016,6 +1016,7 @@ class DiscordBot(unittest.TestCase):
         self.assertEqual(look("ping nas.local please", what="ping", value="nas.local")[0], "Ping test (nas.local)")
         look(what="ping")
         self.assertEqual(pressed, [("ping", "nas.local"), ("ping", "1.1.1.1")])
+        self.assertEqual(look(what="bigfiles")[1], "bigfiles says OK" + app.AI_KEEP)                # it must not suggest deleting programs
         title, text = look(what="app", app="Jellyfin")
         self.assertEqual(title, "jellyfin: log")
         self.assertIn("disk full", text)
