@@ -6,8 +6,10 @@ import io
 import json
 import os
 import re
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -216,6 +218,11 @@ class ReviewFixes(unittest.TestCase):
             h, sent = app.Handler.__new__(app.Handler), []
             h.command, h.headers = "GET", {"Host": "localhost"}
             h.send = lambda code, body, ctype="application/json", cache="": sent.append((code, body, ctype))
+
+            def send_file(path, ctype, cache=""):
+                with open(path, "rb") as f:
+                    sent.append((200, f.read(), ctype))
+            h.send_file = send_file
 
             def ask(path):
                 h.path = path
@@ -1467,7 +1474,7 @@ class Heat(unittest.TestCase):
                         param={"name": "host", "label": "Address", "default": "1.1.1.1"}),
                 app.act("aptclean", "Clean up old packages", "Frees space.", [lambda: did.append("clean") or ("freed", 0)], group="Disk"),
                 app.act("reboot", "Restart server", "", [lambda: did.append("reboot") or ("", 0)])]
-        self.bot(server_tools=lambda: fake, cp_actions=lambda section: [], ai_model=lambda models=None: "",
+        self.bot(server_tools=lambda: fake, cp_actions=lambda section, tools: [], ai_model=lambda models=None: "",
                  app_actions=lambda kind, name: [app.act("update", f"Update {name}", "", [lambda: did.append(name) or ("ok", 0)],
                                                          confirm="It restarts for a moment.", group="Update")])
         self.assertEqual([c["value"] for c in self.pick("tool", typing=True, action="space")["choices"]], ["aptclean"])
@@ -1637,6 +1644,264 @@ class Heat(unittest.TestCase):
         self.assertEqual(pump["components"][0]["components"][0]["custom_id"], "poweroff")
         self.assertEqual(hot["allowed_mentions"], app.QUIET)
         self.assertIn("✅ Cleared: 🚨 URGENT", text)
+
+
+class Audit(unittest.TestCase):
+    """One check for each thing the audit of 0.9.27 found."""
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.d = os.path.realpath(d.name)
+        self.patch(CONFIG_PATH=self.d + "/etc/config.json", TRASH_DIR=self.d + "/trash", BACKUP_DIR=self.d + "/backups",
+                   STACKS_DIR=self.d + "/apps", CONFIG={}, SESSIONS={}, FAILS={}, TERMS={})
+
+    def patch(self, **new):
+        for name, value in new.items():
+            p = mock.patch.object(app, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def file(self, name, data=b"old"):
+        path = os.path.join(self.d, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def data(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def refused(self, code, fn, *args):
+        with self.assertRaises(app.ApiError) as e:
+            fn(*args)
+        self.assertEqual(e.exception.code, code)
+        return str(e.exception)
+
+    def test_a_program_with_an_odd_file_name(self):
+        p = subprocess.Popen([b"python3", b"-c", b"import time; time.sleep(30)", b"Am\xe9lie.mkv"])
+        try:
+            while b"lie.mkv" not in self.data(f"/proc/{p.pid}/cmdline"):
+                time.sleep(0.02)
+            self.assertIn("Am\ufffdlie.mkv", next(x["cmd"] for x in app.processes(0, {}, 100)[0] if x["pid"] == p.pid))
+        finally:
+            p.kill()
+            p.wait()
+
+    def upload(self, path, overwrite, data=b"new", permanent=False):
+        h = app.Handler.__new__(app.Handler)
+        h.rfile = io.BytesIO(data)
+        return h.receive_upload(path, overwrite, len(data), permanent)
+
+    def test_replacing_a_file(self):
+        f = self.file("media/list.txt")
+        with mock.patch.object(app, "trash_takes", lambda full: False):            # on another drive
+            self.assertIn("another drive", self.refused(409, self.upload, f, True))
+            self.assertEqual(self.data(f), b"old")
+            self.upload(f, True, permanent=True)                                   # you said yes to "for good"
+            self.assertEqual(self.data(f), b"new")
+        self.assertFalse(os.path.exists(app.TRASH_DIR))
+        self.upload(f, True, b"newer")
+        self.assertEqual(app.list_trash()["items"][0]["path"], f)                  # on the system drive it's in the trash
+        self.assertEqual(os.listdir(os.path.dirname(f)), ["list.txt"])
+
+    @unittest.skipIf(os.geteuid(), "needs root")
+    def test_files_arent_roots(self):
+        owner = lambda p: (os.stat(p).st_uid, os.stat(p).st_gid, os.stat(p).st_mode & 0o777)
+        f = self.file("web/config.php")
+        os.chown(self.d + "/web", 1000, 1001)
+        os.chown(f, 33, 34)
+        os.chmod(f, 0o640)
+        self.upload(f, True)
+        self.assertEqual(owner(f), (33, 34, 0o640))                                # still private, and still the app's
+        self.upload(self.d + "/web/up", False)
+        app.write_text(self.d + "/web/new", "x", True)
+        app.make_dir(self.d + "/web/dir")
+        for name in ("up", "new", "dir"):
+            self.assertEqual(owner(f"{self.d}/web/{name}")[:2], (1000, 1001), name)
+
+    def test_a_windows_file_stays_one(self):
+        f = self.file("run.bat", b"one\r\ntwo\r\n")
+        app.write_text(f, "one\n2\n", False)                                       # what the browser sends
+        self.assertEqual(self.data(f), b"one\r\n2\r\n")
+        f = self.file("mixed", b"one\r\ntwo\n")
+        app.write_text(f, "one\ntwo\n", False)
+        self.assertEqual(self.data(f), b"one\ntwo\n")
+
+    def test_drives_and_system_folders_stay(self):
+        disk = self.file("mnt/my disk/film").rsplit("/", 1)[0]
+        real = app.read
+        self.patch(read=lambda p, default="": "/dev/sdb1 " + disk.replace(" ", "\\040") + " ext4 rw 0 0\n" if p == "/proc/mounts" else real(p, default),
+                   to_trash=lambda *a: self.fail("deleted"))
+        for bad in ("/usr/lib", "/var/lib", "/mnt", disk, os.path.dirname(disk)):
+            self.refused(403, app.delete_path, bad, True)
+            self.refused(403, app.rename_path, bad, "x")
+        app.rename_path(disk + "/film", "movie")                                   # what's on the drive is yours to change
+        self.assertTrue(os.path.exists(disk + "/movie"))
+
+    def test_reinstalling_keeps_the_password(self):
+        jobs = []
+        self.patch(compose_cmd=lambda: ["docker", "compose"], start_job=lambda *a: jobs.append(a) or {"job": "x"}, run=lambda cmd: "",
+                   used_ports=lambda: set())
+        photos = {"photos": self.d + "/photos"}
+        with mock.patch.object(app.os, "geteuid", lambda: 0):
+            app.store_install("immich", photos)
+            f = app.STACKS_DIR + "/immich/compose.yaml"
+            first = self.data(f)
+            r = app.store_render("immich", photos)
+            self.assertIn("used again", " ".join(r["warnings"]))
+            self.assertEqual(r["compose"].encode(), first)
+            app.store_install("immich", photos)
+            self.assertEqual(self.data(f), first)
+            app.store_install("immich", photos, "services: {}")                    # you edited it: the old one is kept
+            self.assertEqual(self.data(f), b"services: {}")
+        self.assertEqual(len(app.old_versions(f)["versions"]), 1)
+        self.assertEqual(len(jobs), 3)
+
+    def test_two_compose_files_with_one_name(self):
+        a, b = self.file("x/a.yml"), self.file("x/b.yml")
+        rows = f"web\trunning\tmedia\t{a}\t{self.d}/x\nworker\trunning\tmedia\t{{}}\t{self.d}/x\n"
+        jobs = []
+        self.patch(compose_cmd=lambda: ["docker", "compose"], start_job=lambda acts, *a: jobs.extend(acts[0]["steps"]))
+        with mock.patch.object(app.shutil, "which", lambda x: x):
+            for other, removes in ((b, False), (a, True)):
+                self.patch(run=lambda cmd, other=other: rows.format(other))
+                jobs.clear()
+                app.stack_job("media", "deploy")
+                self.assertEqual("--remove-orphans" in jobs[-1], removes)         # a service you took out of its only file
+                app.stack_job("media", "update")
+                self.assertNotIn("--remove-orphans", jobs[-1] + app.docker_update_steps()[-1])
+
+    def test_sign_in_through_tailscale(self):
+        self.patch(check_login=lambda user, pw: pw == "right")
+        seen = []
+
+        def visit(ip, cookie="", local="127.0.0.1", proto="https", form=b""):
+            h = app.Handler.__new__(app.Handler)
+            h.client_address, h.rfile = (local, 0), io.BytesIO(form)
+            h.headers = {"Cookie": cookie, "X-Forwarded-For": ip, "X-Forwarded-Proto": proto, "Content-Length": str(len(form))}
+            h.login_page = seen.append
+            h.redirect = lambda where, cookie=None: seen.append(cookie)
+            return h
+        visit("100.64.0.1", form=b"password=right").do_login()
+        self.assertRegex(seen[-1], r"^__Host-sgui=.*; Secure$")                    # so the http:// apps never get it
+        cookie = seen[-1].split(";")[0]
+        self.assertTrue(visit("100.64.0.1", cookie).logged_in())
+        self.assertFalse(visit("100.64.0.2", cookie).logged_in())                  # another device, or an app on this server
+        for _ in range(5):
+            visit("100.64.0.3", form=b"password=wrong").do_login()
+        visit("100.64.0.1", form=b"password=right").do_login()
+        self.assertIn("__Host-sgui", seen[-1])                                     # one device's wrong tries don't lock out the others
+        visit("", local="192.168.1.9", form=b"password=right").do_login()
+        stolen = "__Host-" + seen[-1].split(";")[0]                                 # an app on this server got a http:// sign-in
+        self.assertFalse(visit("192.168.1.9", stolen).logged_in())
+        self.assertEqual(visit("100.64.0.1", local="192.168.1.9").visitor(), ("192.168.1.9", False))      # it can't claim to be someone else
+
+    def server(self):
+        self.patch(CHECK_HOST=False)
+        s = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+        return s.server_port
+
+    def ask(self, port, text):
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as c:
+            c.sendall(text.replace("\n", "\r\n").encode())
+            got = b""
+            while part := c.recv(65536):
+                got += part
+        head, _, body = got.partition(b"\r\n\r\n")
+        return int(head.split()[1]), head.decode(), body
+
+    def test_strangers_cant_hold_the_server_up(self):
+        self.patch(CONFIG={"hash": "set"})
+        port = self.server()
+        self.assertEqual(self.ask(port, "POST /login HTTP/1.0\nContent-Length: -1\n\n")[0], 400)      # it answers without reading on
+        with mock.patch.object(app.Handler, "timeout", 0.3), socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+            self.assertEqual(c.recv(1), b"")                                       # says nothing: we hang up
+
+    def test_part_of_a_file(self):
+        f, port = self.file("film.mp4", b"0123456789"), self.server()
+        get = lambda path, part="": self.ask(port, f"GET /api/download?path={path} HTTP/1.0\n{part and 'Range: bytes=' + part}\n\n".replace("\n\n\n", "\n\n"))
+        self.assertEqual(get(f)[::2], (200, b"0123456789"))
+        for part, want in (("2-4", b"234"), ("7-", b"789"), ("-3", b"789"), ("5-99", b"56789"), ("0-0", b"0"), ("-99", b"0123456789")):
+            code, head, body = get(f, part)
+            self.assertEqual((code, body), (206, want), part)
+            self.assertIn("/10\r\n", head)
+        self.assertEqual(get(f, "10-")[::2], (416, b""))
+        self.assertEqual(get(f, "1-2,4-5")[::2], (200, b"0123456789"))             # several parts at once: it gets all of it
+        self.assertEqual(get(self.file("empty", b""))[::2], (200, b""))
+
+    def test_tool_list_is_made_once(self):
+        with mock.patch.object(app, "server_tools", side_effect=lambda: [app.act("reboot", "", "", [])]) as made:
+            app.discord_tools()
+        self.assertEqual(made.call_count, 1)
+
+    def test_firewall_keeps_your_ssh_port(self):
+        done = []
+        self.patch(need_admin=lambda: None, run=lambda cmd: "port 22\nlistenaddress 0.0.0.0:2222\nlistenaddress [::]:2222\nlistenaddress 0.0.0.0:22\n", run_ok=done.append)
+        app.cp_security({"op": "enable"})
+        self.assertEqual(done, [["ufw", "allow", "2222/tcp"], ["ufw", "allow", "22/tcp"], ["ufw", "allow", f"{app.LISTEN_PORT}/tcp"],
+                                ["ufw", "allow", "41641/udp"], ["ufw", "--force", "enable"]])
+
+    def test_a_restart_doesnt_repeat_the_report(self):
+        posts = []
+        os.makedirs(self.d + "/etc")
+        self.patch(gpu_read=lambda: None, temperatures=lambda: [], fan_speeds=lambda: [], notifications=lambda: {"items": []}, list_apps=lambda: [],
+                   discord_post=lambda channel, msg: posts.append(msg["content"]) or {}, discord_status=lambda title: title, wazuh_report=lambda: "",
+                   REPORTS={h: "report" for h in range(24)}, DISCORD={"gen": 1, "ready": 1, "owner": ""})
+        rests = []
+
+        def rest(seconds):
+            rests.append(seconds)
+            if len(rests) % 5 == 0:
+                app.DISCORD["gen"] = 2                                             # the dashboard stops
+        with mock.patch.object(app.time, "sleep", rest):
+            for _ in range(2):
+                app.DISCORD["gen"] = 1
+                app.discord_watch(1, "c")
+        self.assertEqual(posts.count("report"), 1)
+
+    def test_updates_wait_their_turn(self):
+        for cmd in (app.APT + ["upgrade"], app.apt_steps("nginx")[0]):
+            self.assertIn("DPkg::Lock::Timeout=300", cmd)
+
+    def test_the_last_admin_stays(self):
+        done, people = [], [{"name": "root", "root": True, "admin": True, "locked": False, "groups": []},
+                            {"name": "sam", "root": False, "admin": True, "locked": False, "groups": ["sudo"], "home": "/home/sam"},
+                            {"name": "kim", "root": False, "admin": True, "locked": True, "groups": ["sudo"]}]
+        self.patch(need_admin=lambda: None, people=lambda: people, run_ok=lambda cmd, stdin=None: done.append(cmd))
+        for b in ({"op": "admin"}, {"op": "lock", "on": True}, {"op": "delete"}):
+            self.assertIn("only admin", self.refused(400, app.cp_users, {**b, "name": "sam"}))        # kim is locked, root doesn't count
+            self.refused(400, app.cp_users, {**b, "name": "root"})
+        self.assertEqual(done, [])
+        people[2]["locked"] = False
+        app.cp_users({"op": "delete", "name": "sam"})
+        self.assertEqual(done, [["userdel", "sam"]])
+
+    def test_shares_are_undone_when_samba_says_no(self):
+        old = b"[global]\n   workgroup = HOME\n\n[Films]\n   path = /srv/films\n\n[Docs]\n   path = /srv/docs\n"
+        f, code = self.file("smb.conf", old), [0]
+        self.patch(SMB_CONF=f, need_admin=lambda: None, run_full=lambda cmd, **k: (code[0], "", "bad"))
+        app.cp_shares({"op": "remove", "name": "Films"})
+        self.assertEqual(self.data(f), old.replace(b"[Films]\n   path = /srv/films\n\n", b""))         # only that one
+        now, code[0] = self.data(f), 1
+        self.refused(400, app.cp_shares, {"op": "add", "name": "New", "path": self.d + "/share"})
+        self.assertEqual(self.data(f), now)
+        for bad in ("/etc", "/var/lib", "relative", "/srv/../etc"):
+            self.assertIn("folder", self.refused(400, app.cp_shares, {"op": "add", "name": "X", "path": bad}))
+
+    def test_terminal_guards(self):
+        self.patch(CONFIG={"terminal": True}, TOKEN="page", spawn_shell=lambda *a: self.fail("opened a shell"))
+        h = app.Handler.__new__(app.Handler)
+        good = {"Host": "nas:8080", "Origin": "http://nas:8080", "Upgrade": "websocket", "Sec-WebSocket-Key": "k"}
+        for code, token, headers in ((403, "guess", {}), (403, "page", {"Origin": "http://evil.example"}), (403, "page", {"Origin": "http://nas:8096"}),
+                                     (400, "page", {"Upgrade": ""})):
+            h.headers = {**good, **headers}
+            self.refused(code, h.terminal_ws, {"token": token})
+        h.headers, app.CONFIG = good, {}
+        self.assertIn("turned off", self.refused(403, h.terminal_ws, {"token": "page"}))
 
 
 if __name__ == "__main__":

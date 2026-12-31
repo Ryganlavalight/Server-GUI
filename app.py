@@ -40,6 +40,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import string
 import struct
 import subprocess
@@ -53,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.28"
+VERSION = "0.9.29"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -64,6 +65,7 @@ ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 CHECK_HOST = True
 BACKUP_DIR = os.path.expanduser("~/.server-gui-backups")
 TRASH_DIR = os.path.expanduser("~/.server-gui-trash")
+STAMP = "%Y%m%d-%H%M%S"                    # what the folders in the trash and the backups are called: when it happened
 MAX_EDIT = 2 * 1024 * 1024                 # don't open files bigger than 2 MB in the editor
 NAME_RE = re.compile(r"[A-Za-z0-9@._:\-]+")
 CONFIG_PATH = ("/etc/server-gui/config.json" if os.geteuid() == 0
@@ -137,6 +139,16 @@ def save_file(path, text):
     finally:
         if os.path.exists(new):          # only there when saving failed
             os.remove(new)
+
+
+def hand_over(fd, like, mode=None):
+    """The dashboard is root, but the files are for you and your apps: something new gets the owner of `like`, not root."""
+    try:
+        os.fchown(fd, like.st_uid, like.st_gid)
+        if mode is not None:
+            os.fchmod(fd, mode)
+    except OSError:
+        pass                     # a USB stick may not know owners, and without root there's nothing to hand over
 
 
 def human_bytes(n):
@@ -305,7 +317,7 @@ def list_dir(p):
         except OSError:
             continue
     entries.sort(key=lambda e: (not e["dir"], e["name"].lower()))
-    return {"path": rel(full), "entries": entries}
+    return {"path": rel(full), "entries": entries, "trash": trash_takes(full)}
 
 
 def read_text(p):
@@ -329,7 +341,7 @@ def read_text(p):
 
 def keep_old(full):
     """Copy a file before it changes, just in case: 🕘 Old versions lists these."""
-    dest = os.path.join(BACKUP_DIR, time.strftime("%Y%m%d-%H%M%S"), full.lstrip("/"))
+    dest = os.path.join(BACKUP_DIR, time.strftime(STAMP), full.lstrip("/"))
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     shutil.copy2(full, dest)
 
@@ -345,9 +357,17 @@ def write_text(p, text, create):
         raise ApiError(404, "folder not found")
     if exists:
         keep_old(full)
+        with open(full, "rb") as f:
+            old = f.read()
+        if b"\r\n" in old and old.count(b"\n") == old.count(b"\r\n"):      # a Windows file stays one: browsers only send \n
+            text = text.replace("\r\n", "\n").replace("\n", "\r\n")
     try:
-        with open(full, "w", encoding="utf-8") as f:
+        with open(full, "x" if create else "w", encoding="utf-8") as f:
+            if create:
+                hand_over(f.fileno(), os.stat(os.path.dirname(full)))
             f.write(text)
+    except FileExistsError:
+        raise ApiError(409, "a file with that name already exists")
     except PermissionError:
         raise ApiError(403, "permission denied (try running with sudo)")
     return {"ok": True, "path": rel(full)}
@@ -374,7 +394,7 @@ FS_TYPES = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "vfat", "exfat", "ntf
 
 def read(path, default=""):
     try:
-        with open(path) as f:
+        with open(path, errors="replace") as f:      # a running program can have a file name that isn't UTF-8
             return f.read()
     except OSError:
         return default
@@ -1026,6 +1046,11 @@ def check_updates(refresh=True):
         UPD["checking"] = False
 
 
+# waits for its turn, up to 5 minutes, if Ubuntu is installing something itself; and keeps your config files
+APT = ["apt-get", "-y", "-o", "DPkg::Lock::Timeout=300", "-o", "Dpkg::Options::=--force-confdef",
+       "-o", "Dpkg::Options::=--force-confold"]
+
+
 def install_updates():
     if os.geteuid() != 0:
         raise ApiError(403, "Run the dashboard with sudo to install updates.")
@@ -1037,9 +1062,8 @@ def install_updates():
     def work():
         try:
             env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
-            p = subprocess.Popen(["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef",
-                                  "-o", "Dpkg::Options::=--force-confold", "upgrade"],
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
+            p = subprocess.Popen(APT + ["upgrade"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 errors="replace", env=env)
             for line in p.stdout:
                 UPD["log"] = (UPD["log"] + line)[-60_000:]
             p.wait()
@@ -1630,9 +1654,10 @@ def discord_gui():
 
 def discord_tools():
     """The buttons /tool can press: All tools and the Control Panel's. Reboot and shut down have commands of their own."""
-    acts = {a["id"]: a for a in server_tools()}
+    tools = server_tools()
+    acts = {a["id"]: a for a in tools}
     for section in ("shares", "devices", "security", "logs", "time", "server", "ai"):
-        acts.update((a["id"], a) for a in cp_actions(section))
+        acts.update((a["id"], a) for a in cp_actions(section, tools))
     return [a for a in acts.values() if a["id"] not in ("reboot", "poweroff")]
 
 
@@ -2595,11 +2620,14 @@ def discord_watch(gen, channel):
         if DISCORD["gen"] != gen:
             return
         time.sleep(1)
-    watched, shown, hello, report = set(), {}, False, ""
+    def seen():
+        with open(alive, "w") as f:
+            f.write(report)
+    watched, shown, hello, report = set(), {}, False, read(alive)      # which report it sent last, so a restart doesn't repeat it
     heat, cool = {"temps": {}, "fans": {}, "spun": {}, "open": {}, "why": {}, "slow": []}, {}
     while DISCORD["gen"] == gen:
         try:
-            open(alive, "w").close()
+            seen()
             gpu_read()
             temps, fans = temperatures() + gpu_temps(), fan_speeds()
             warm = heat_watch(temps, fans, heat, time.time())
@@ -2641,6 +2669,7 @@ def discord_watch(gen, channel):
             if hour in REPORTS and report != time.strftime("%Y-%m-%d %H"):
                 discord_post(channel, {"content": discord_status(REPORTS[hour])})
                 report = time.strftime("%Y-%m-%d %H")
+                seen()
                 security = wazuh_report() if hour == 8 else ""      # once a day, with the morning report
                 if security:
                     discord_post(channel, {"content": security, "components": explain_buttons([])})
@@ -2843,27 +2872,41 @@ def discord_run(text):
 # ---------------------------------------------------------------- file actions
 
 PROTECTED = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root",
-             "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var"}
+             "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
+             "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/local", "/usr/share",
+             "/var/lib", "/var/lib/dpkg", "/var/log", "/etc/systemd"}
+
+
+def check_not_system(full, what):
+    """Refuse to delete or rename what the server needs, and whole drives: rmtree would empty those, too."""
+    if full in PROTECTED or full == os.path.realpath(ROOT) or full.count("/") < 2:
+        raise ApiError(403, f"that's a system folder, it can't be {what} from here")
+    for line in read("/proc/mounts").splitlines():
+        mount = re.sub(r"\\(\d{3})", lambda m: chr(int(m[1], 8)), line.split()[1])      # a space is written as \040
+        if mount == full or mount.startswith(full + "/"):
+            raise ApiError(403, f"a drive is connected at {mount}, so this can't be {what} from here")
+
+
+def trash_takes(full):
+    """Things on another drive don't go to the trash: moving them would copy them onto the system disk."""
+    os.makedirs(TRASH_DIR, exist_ok=True)
+    return os.lstat(full).st_dev == os.stat(TRASH_DIR).st_dev
 
 
 def to_trash(full, permanent=False):
     """Move to the trash. Things already in the trash are deleted for good, and so is anything when permanent is
-    set. Things on another drive are refused: moving them would copy them onto the system disk."""
+    set. Things on another drive are refused."""
     trash = os.path.realpath(TRASH_DIR)
-    os.makedirs(trash, exist_ok=True)
     if not permanent and full != trash and not full.startswith(trash + "/"):
-        if os.lstat(full).st_dev != os.stat(trash).st_dev:
+        if not trash_takes(full):
             raise ApiError(409, "This is on another drive, so it can't go to the trash.")
-        dest = os.path.join(trash, time.strftime("%Y%m%d-%H%M%S"), full.lstrip("/"))
+        dest = os.path.join(trash, time.strftime(STAMP), full.lstrip("/"))
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         return shutil.move(full, dest)
     if os.path.isdir(full) and not os.path.islink(full):
         shutil.rmtree(full)
     else:
         os.remove(full)
-
-
-STAMP = "%Y%m%d-%H%M%S"             # what the folders in the trash and the backups are called: when it happened
 
 
 def stamp_time(stamp):
@@ -2937,8 +2980,7 @@ def check_name_only(name):
 def delete_path(p, permanent=False):
     p = os.path.normpath("/" + (p or ""))
     full = os.path.join(safe_path(os.path.dirname(p)), os.path.basename(p))   # a link itself, not what it points to
-    if full in PROTECTED or full == os.path.realpath(ROOT) or full.count("/") < 2:
-        raise ApiError(403, "that's a system folder, it can't be deleted from here")
+    check_not_system(full, "deleted")
     if not os.path.lexists(full):
         raise ApiError(404, "not found")
     try:
@@ -2952,8 +2994,7 @@ def rename_path(p, name):
     check_name_only(name)
     p = os.path.normpath("/" + (p or ""))
     full = os.path.join(safe_path(os.path.dirname(p)), os.path.basename(p))   # a link itself, not what it points to
-    if full in PROTECTED:
-        raise ApiError(403, "that's a system folder, it can't be renamed")
+    check_not_system(full, "renamed")
     dest = os.path.join(os.path.dirname(full), name)
     if os.path.lexists(dest):
         raise ApiError(409, "something with that name already exists")
@@ -2973,6 +3014,11 @@ def make_dir(p):
         raise ApiError(409, "something with that name already exists")
     try:
         os.mkdir(full)
+        fd = os.open(full, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            hand_over(fd, os.stat(os.path.dirname(full)))
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         raise ApiError(404, "folder not found")
     except PermissionError:
@@ -3151,7 +3197,7 @@ def act(id, title, desc, steps, confirm="", danger=False, group="", param=None):
 
 
 def apt_steps(pkg):
-    return [["apt-get", "install", "--only-upgrade", "-y", "-o", "Dpkg::Options::=--force-confold", pkg]]
+    return [APT + ["install", "--only-upgrade", pkg]]
 
 
 # (pattern, group, commands): extra commands for one app, shown first on its Actions tab. The pattern is matched
@@ -3378,8 +3424,7 @@ def app_actions(kind, name):
         wd = labels.get("com.docker.compose.project.working_dir")
         files = labels.get("com.docker.compose.project.config_files")
         proj = labels.get("com.docker.compose.project")
-        compose = ["docker", "compose"] if run_full(["docker", "compose", "version"])[0] == 0 else (
-            ["docker-compose"] if shutil.which("docker-compose") else None)
+        compose = compose_cmd()
         if wd and files and proj and compose:
             fargs = sum((["-f", f] for f in files.split(",")), [])
             base = compose + ["--project-directory", wd] + fargs + ["-p", proj]
@@ -4601,11 +4646,16 @@ def local_tz():
     return tz or "UTC"
 
 
+def is_person(p):
+    """Is this line of /etc/passwd (split up) somebody's account, and not a program's?"""
+    return len(p) > 6 and p[2].isdigit() and 1000 <= int(p[2]) < 60000 and not p[6].endswith(("nologin", "false"))
+
+
 def owner_ids():
     """UID/GID of the main person on this server (first normal user), so app files are theirs."""
     for line in read("/etc/passwd").splitlines():
         p = line.split(":")
-        if len(p) > 6 and p[2].isdigit() and 1000 <= int(p[2]) < 60000 and not p[6].endswith(("nologin", "false")):
+        if is_person(p):
             return p[2], p[3]
     return "1000", "1000"
 
@@ -4652,15 +4702,20 @@ def store_render(app_id, values, check=True):
             if not re.fullmatch(r"[\w .:/@+-]{0,200}", val):
                 raise ApiError(400, f"{label}: contains characters that aren't allowed")
         v[key] = val
-    if os.path.exists(v["dir"]) and check:
+    before = os.path.join(v["dir"], "compose.yaml")      # from an earlier install: only its passwords open the data next to it
+    again = check and os.path.exists(before)
+    if again:
+        warnings.append(f"{v['dir']} is still there from before, so its own compose file is used again: that keeps its data and "
+                        "passwords working. The other boxes here aren't used. To change something, edit the compose file.")
+    elif os.path.exists(v["dir"]) and check:
         warnings.append(f"{v['dir']} already exists; installing will reuse it.")
     if check and shutil.which("docker") and run(["docker", "ps", "-a", "--format", "{{.Names}}"]).split().count(name):
         raise ApiError(409, f"a container called {name} already exists. Choose another name.")
     if a["id"] in ("pihole", "adguard") and 53 in taken:
         warnings.append("Port 53 is in use (usually Ubuntu's systemd-resolved). See the note below to free it first.")
     text = string.Template(a["compose"]).substitute(v)
-    return {"compose": f"# {a['name']} — installed from the Server GUI app store\n" + text,
-            "warnings": warnings, "values": v}
+    return {"compose": read(before) if again else f"# {a['name']} — installed from the Server GUI app store\n" + text,
+            "warnings": warnings, "values": v, "again": again}
 
 
 def store_install(app_id, values, compose=None):
@@ -4675,7 +4730,15 @@ def store_install(app_id, values, compose=None):
         if "services:" not in compose or len(compose) > 200_000:
             raise ApiError(400, "the compose file needs a 'services:' section")
         text = compose
-    save_file(os.path.join(v["dir"], "compose.yaml"), text)
+    path = os.path.join(v["dir"], "compose.yaml")
+    if r["again"] and text != r["compose"]:
+        keep_old(path)
+    if not r["again"] or text != r["compose"]:
+        save_file(path, text)
+    cmd = compose_cmd() + ["-f", path, "-p", v["name"]]
+    steps = [act("install", f"Install {a['name']}", "", [cmd + ["pull"], cmd + ["up", "-d"]])]
+    if r["again"]:           # its folders, web address and live info are in the old file, not in the boxes
+        return start_job(steps, "install", None) | {"key": "docker:" + v["name"]}
     for key, label, typ, default in a["fields"]:
         if typ == F_PATH and not os.path.exists(v[key]):     # only new folders are handed to you; existing ones are left alone
             os.makedirs(v[key])
@@ -4696,10 +4759,7 @@ def store_install(app_id, values, compose=None):
         port = v.get("port", "80")
         set_widget("docker:" + v["name"], {"type": a["widget"], "url": f"http://127.0.0.1:{port}",
                                             "secret": v.get("password", "")})
-    cmd = compose_cmd() + ["-f", os.path.join(v["dir"], "compose.yaml"), "-p", v["name"]]
-    job = start_job([act("install", f"Install {a['name']}", "", [cmd + ["pull"], cmd + ["up", "-d"]])],
-                    "install", None)
-    return job | {"key": "docker:" + v["name"]}
+    return start_job(steps, "install", None) | {"key": "docker:" + v["name"]}
 
 
 def list_stacks():
@@ -4711,7 +4771,7 @@ def list_stacks():
                 f = os.path.join(STACKS_DIR, n, fn)
                 if STACK_RE.fullmatch(n) and os.path.isfile(f):
                     stacks[n] = {"name": n, "file": f, "files": [f], "dir": os.path.dirname(f), "ours": True,
-                                 "containers": []}
+                                 "shared": False, "containers": []}
                     break
     if shutil.which("docker"):
         fmt = '{{.Names}}\t{{.State}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.config_files"}}\t{{.Label "com.docker.compose.project.working_dir"}}'
@@ -4721,7 +4781,8 @@ def list_stacks():
                 continue
             fl = [f for f in files.split(",") if f]      # every file, so override files aren't dropped
             s = stacks.setdefault(proj, {"name": proj, "file": fl[0] if fl else "", "files": fl, "dir": wd,
-                                         "ours": False, "containers": []})
+                                         "ours": False, "shared": False, "containers": []})
+            s["shared"] |= fl != s["files"]      # another compose file started some of these, under the same name
             s["containers"].append({"name": n, "state": state})
     for s in stacks.values():
         s["running"] = sum(c["state"] == "running" for c in s["containers"])
@@ -4768,8 +4829,8 @@ def stack_job(name, action):
     if not s["editable"]:
         raise ApiError(400, "this stack's compose file can't be found on disk")
     base = compose_base(cc, s)
-    steps = {"deploy": [base + ["config", "-q"], base + ["up", "-d", "--remove-orphans"]],
-             "update": [base + ["pull"], base + ["up", "-d", "--remove-orphans"]],
+    steps = {"deploy": [base + ["config", "-q"], base + ["up", "-d"] + ["--remove-orphans"] * (not s["shared"])],
+             "update": [base + ["pull"], base + ["up", "-d"]],
              "stop": [base + ["stop"]], "start": [base + ["up", "-d"]], "restart": [base + ["restart"]],
              "remove": [base + ["down"]], "check": [base + ["config"]]}.get(action)
     if not steps:
@@ -5012,7 +5073,7 @@ def docker_update_steps():
     for s in list_stacks():
         if cc and s["editable"] and s["running"]:      # "up" would start an app you stopped or removed
             base = compose_base(cc, s)
-            steps += [base + ["pull"], base + ["up", "-d", "--remove-orphans"]]
+            steps += [base + ["pull"], base + ["up", "-d"]]
     return steps
 
 
@@ -5032,9 +5093,7 @@ def run_scheduled(manual=False):
         try:
             steps = []
             if s["os"]:
-                steps += [["apt-get", "update", "-q"],
-                          ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef", "-o",
-                           "Dpkg::Options::=--force-confold", "upgrade"]]
+                steps += [["apt-get", "update", "-q"], APT + ["upgrade"]]
             if s["docker"]:
                 steps += docker_update_steps() + ([["docker", "image", "prune", "-f"]] if shutil.which("docker") else [])
             env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
@@ -5178,7 +5237,7 @@ def login_users():
     out = []
     for line in read("/etc/passwd").splitlines():
         p = line.split(":")
-        if len(p) > 6 and p[2].isdigit() and 1000 <= int(p[2]) < 60000 and not p[6].endswith(("nologin", "false")):
+        if is_person(p):
             out.append(p[0])
     return out + ["root"]
 
@@ -5386,7 +5445,7 @@ def people():
         if len(p) < 7 or not p[2].isdigit():
             continue
         uid = int(p[2])
-        if uid == 0 or (1000 <= uid < 60000 and not p[6].endswith(("nologin", "false"))):
+        if uid == 0 or is_person(p):
             out.append({"name": p[0], "uid": uid, "home": p[5], "shell": p[6], "root": uid == 0,
                         "admin": uid == 0 or p[0] in admins, "locked": status.get(p[0], "").startswith("L"),
                         "groups": sorted(gname for gname, m in groups.items() if p[0] in m)})
@@ -5553,8 +5612,9 @@ def cp_security(b):
         return {"ok": True}
     if op == "enable":
         # never lock yourself out: keep SSH, this dashboard and Tailscale open first
-        for r in (["allow", "OpenSSH"], ["allow", f"{LISTEN_PORT}/tcp"], ["allow", "41641/udp"]):
-            run_full(["ufw"] + r)
+        ssh = dict.fromkeys(re.findall(r"(?m)^listenaddress .*:(\d+)$", run(["sshd", "-T"]))) or ["22"]
+        for rule in [f"{p}/tcp" for p in ssh] + [f"{LISTEN_PORT}/tcp", "41641/udp"]:
+            run_ok(["ufw", "allow", rule])
         run_ok(["ufw", "--force", "enable"])
         return {"ok": True, "msg": "Firewall on. SSH, this dashboard and Tailscale stay allowed."}
     if op == "disable":
@@ -5717,9 +5777,9 @@ def cp_info(section):
     raise ApiError(404, "unknown section")
 
 
-def cp_actions(section):
+def cp_actions(section, tools=None):
     """One-click commands shown at the bottom of each control panel section."""
-    t = {x["id"]: x for x in server_tools()}
+    t = {x["id"]: x for x in tools or server_tools()}
     pick = lambda *ids: [t[i] for i in ids if i in t]
     if section == "users":
         return [act("whoon", "Who's logged in", "People connected right now and recent logins.", WHO, group="Users")]
@@ -7135,10 +7195,10 @@ async function browse(el, p, main){
   const input = el.querySelector('input[type=file]');
   el.querySelector('[data-up]').onclick = () => input.click();
   const names = new Set(d.entries.map(e => e.name));
-  input.onchange = () => upload(input.files, base, again, names);
+  input.onchange = () => upload(input.files, base, again, names, d.trash);
   el.ondragover = e => { e.preventDefault(); el.classList.add('dragging'); };
   el.ondragleave = e => { if(!el.contains(e.relatedTarget)) el.classList.remove('dragging'); };
-  el.ondrop = e => { e.preventDefault(); el.classList.remove('dragging'); upload(e.dataTransfer.files, base, again, names); };
+  el.ondrop = e => { e.preventDefault(); el.classList.remove('dragging'); upload(e.dataTransfer.files, base, again, names, d.trash); };
 }
 async function drawTrash(el, main){
   let d; try { d = await call('api/trash'); } catch(e){ el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
@@ -7166,22 +7226,23 @@ async function oldVersions(sel, path, ta){       // a list of the copies kept at
   sel.onchange = async () => {
     if(!sel.value) return;
     if(ta.value!==mine && !confirm('Replace what you typed with the old version?')){ sel.value = ''; return; }
-    try { mine = ta.value = (await call('api/read?path='+enc(sel.value))).text; ta.dispatchEvent(new Event('input')); toast('Old version loaded. Press Save to bring it back.'); }
+    try { ta.value = (await call('api/read?path='+enc(sel.value))).text; mine = ta.value; ta.dispatchEvent(new Event('input')); toast('Old version loaded. Press Save to bring it back.'); }
     catch(e){ toast(e.message, true); }
   };
 }
-async function upload(files, base, done, names){
+async function upload(files, base, done, names, bin){      // bin: does the old one go to the trash? Not on another drive
   for(const f of files){
-    const ask = names.has(f.name);
-    if(ask && !confirm(`"${f.name}" already exists. Replace it? (the old one goes to the trash)`)) continue;
-    const send = overwrite => fetch(`api/upload?path=${enc(base+'/'+f.name)}${overwrite?'&overwrite=1':''}`,
+    const ask = names.has(f.name), sure = () => confirm(`"${f.name}" already exists. ` + (bin ? 'Replace it? (the old one goes to the trash)'
+      : 'Replace it for good? It\'s on another drive, so the old one can\'t go to the trash. This can\'t be undone.'));
+    if(ask && !sure()) continue;
+    const send = overwrite => fetch(`api/upload?path=${enc(base+'/'+f.name)}${overwrite?'&overwrite=1':''}${overwrite && !bin?'&permanent=1':''}`,
                                    {method:'POST', headers:{'X-Token':TOKEN}, body:f});
     toast(`Uploading ${f.name}…`);
-    let r = await send(ask);
-    if(r.status===409 && confirm(`"${f.name}" already exists. Replace it? (the old one goes to the trash)`)) r = await send(true);
+    let r = await send(ask), sent = ask;
+    if(r.status===409 && !ask && sure()){ r = await send(true); sent = true; }
     if(r.status===401){ location.href='login'; return; }
     if(r.ok) toast(`Uploaded ${f.name} ✓`);
-    else if(r.status!==409) toast(`${f.name}: ${(await r.json().catch(()=>({}))).error || r.status}`, true);
+    else if(r.status!==409 || sent) toast(`${f.name}: ${(await r.json().catch(()=>({}))).error || r.status}`, true);
   }
   done();
 }
@@ -7197,7 +7258,7 @@ async function openFile(path, onSaved){
     <select class="btn" data-old hidden aria-label="Old versions"></select>
     <a class="btn" href="api/download?path=${enc(f.path)}" target="_blank">Download</a>
     <button class="btn blue" data-save>Save</button><button class="btn" data-close>Close</button></div><textarea spellcheck="false"></textarea></div>`;
-  const ta = m.querySelector('textarea'); ta.value = f.text; let original = f.text;
+  const ta = m.querySelector('textarea'); ta.value = f.text; let original = ta.value;      // not f.text: the box turns Windows line ends into \n
   const olds = () => oldVersions(m.querySelector('[data-old]'), f.path, ta); olds();
   const close = () => { if(ta.value!==original && !confirm('Close without saving your changes?')) return; m.remove(); };
   const save = async () => {
@@ -8354,7 +8415,7 @@ async function editStack(name, text, isNew){
     <button class="btn" data-save>Save</button><button class="btn blue" data-deploy>🚀 Save &amp; deploy</button><button class="btn" data-close>Close</button></div>
     <textarea spellcheck="false"></textarea>
     <div class="bar ms">Deploy checks the file, then runs docker compose up -d. Containers restart only if something changed.</div></div>`;
-  const ta = m.querySelector('textarea'); ta.value = f.text; let original = isNew ? '' : f.text, created = !isNew;
+  const ta = m.querySelector('textarea'); ta.value = f.text; let original = isNew ? '' : ta.value, created = !isNew;
   const olds = () => oldVersions(m.querySelector('[data-old]'), f.file, ta); olds();
   const close = () => { if(ta.value!==original && !confirm('Close without saving your changes?')) return; m.remove(); refreshStacks(); };
   const save = async deploy => {
@@ -8924,6 +8985,8 @@ if('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWork
 # ---------------------------------------------------------------- server
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 30                             # seconds of silence before we hang up, until you're signed in
+
     def send(self, code, body, ctype="application/json", cache="no-store"):
         data = body if isinstance(body, bytes) else body.encode()
         self.send_response(code)
@@ -8932,6 +8995,35 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache)
         self.end_headers()
         self.wfile.write(data)
+
+    def send_file(self, path, ctype, cache="no-store", **headers):
+        """A file straight from disk: a 20 GB movie never fills memory. Players ask for a part of it to skip ahead."""
+        try:
+            f = open(path, "rb")
+        except PermissionError:
+            raise ApiError(403, "permission denied")
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            start, end = 0, size
+            part = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+            part = part if part and (part[1] or part[2]) else None
+            if part and part[1]:
+                start, end = int(part[1]), min(int(part[2] or size) + 1, size)
+            elif part:                       # "bytes=-500": the last 500
+                start = max(0, size - int(part[2]))
+            bad = part and start >= end
+            self.send_response(416 if bad else 206 if part else 200)
+            if part:
+                self.send_header("Content-Range", f"bytes */{size}" if bad else f"bytes {start}-{end - 1}/{size}")
+            for k, v in {"Content-Type": ctype, "Content-Length": 0 if bad else end - start, "Accept-Ranges": "bytes",
+                         "Cache-Control": cache, "X-Content-Type-Options": "nosniff", **headers}.items():
+                self.send_header(k.replace("_", "-"), str(v))
+            self.end_headers()
+            if end > start:
+                try:
+                    self.connection.sendfile(f, start, end - start)
+                except OSError:
+                    pass                     # the browser stopped reading (Safari does this with videos)
 
     def send_json(self, obj, code=200):
         self.send(code, json.dumps(obj))
@@ -8943,18 +9035,41 @@ class Handler(BaseHTTPRequestHandler):
         h = h[:h.index("]") + 1] if h.startswith("[") and "]" in h else h.split(":")[0]
         return h in ALLOWED_HOSTS
 
+    def visitor(self):
+        """(address, over HTTPS?) of who's asking. Through `tailscale serve` everyone seems to be this server itself, so
+        there we take the address that Tailscale adds."""
+        ip = self.client_address[0]
+        if ip not in ("127.0.0.1", "::1"):
+            return ip, False                 # these headers only count from a program on this server
+        # "via": a sign-in made directly isn't valid here, or an app on this server could replay it with a made-up address
+        # shortcut: such an app can also dodge the 5-tries lockout, ask `tailscale whois` if you ever run apps you don't trust
+        given = self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()
+        return f"via {given}" if given else ip, self.headers.get("X-Forwarded-Proto") == "https"
+
+    def cookie(self):
+        return "__Host-sgui" if self.visitor()[1] else "sgui"       # __Host-: browsers keep it off the http:// apps
+
     def session_id(self):
         for part in self.headers.get("Cookie", "").split(";"):
             k, _, v = part.strip().partition("=")
-            if k == "sgui":
+            if k == self.cookie():
                 return v
         return ""
+
+    def body_length(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n < 0:                            # read(-1) would take in everything they send
+            raise ApiError(400, "bad request")
+        return n
 
     def logged_in(self):
         key = sid_key(self.session_id())
         exp, ip = SESSIONS.get(key, (0, ""))
         # other web apps on this server get the cookie too (cookies ignore ports): it only works from where you signed in
-        if exp > time.time() and ip == self.client_address[0]:
+        if exp > time.time() and ip == self.visitor()[0]:
             SESSIONS[key] = (time.time() + SESSION_HOURS * 3600, ip)   # stay signed in while active
             if time.time() - SESSIONS_SAVED["t"] > 600:      # the longer time goes to disk every 10 minutes
                 save_sessions()
@@ -8985,8 +9100,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send(401 if err else 200, page, "text/html; charset=utf-8")
 
     def do_login(self):
-        ip = self.client_address[0]
-        length = min(int(self.headers.get("Content-Length") or 0), 4096)
+        ip = self.visitor()[0]
+        length = min(self.body_length(), 4096)
         form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode(errors="replace")).items()}
         with LOGIN_LOCK:
             count, until = FAILS.get(ip, (0, 0))
@@ -9003,7 +9118,8 @@ class Handler(BaseHTTPRequestHandler):
             sid = secrets.token_urlsafe(32)
             SESSIONS[sid_key(sid)] = (time.time() + SESSION_HOURS * 3600, ip)
             save_sessions()
-            return self.redirect("./", f"sgui={sid}; HttpOnly; SameSite=Strict; Path=/")
+            return self.redirect("./", f"{self.cookie()}={sid}; HttpOnly; SameSite=Strict; Path=/"
+                                 + ("; Secure" if self.visitor()[1] else ""))
         self.login_page("Wrong username or password.")
 
     def handle_api(self, fn):
@@ -9028,23 +9144,23 @@ class Handler(BaseHTTPRequestHandler):
                 name = url[6:].removesuffix(".mp4")
                 if name not in FILMS or not os.path.isfile(film_file(name)):
                     raise ApiError(404, "no such film")
-                with open(film_file(name), "rb") as fh:
-                    return self.send(200, fh.read(), "video/mp4", "max-age=31536000, immutable")
+                return self.send_file(film_file(name), "video/mp4", "max-age=31536000, immutable")
             if url == "/avatar":         # your profile picture is shown on the sign-in page too
                 f = avatar_file()
                 if not f:
                     raise ApiError(404, "no picture")
-                with open(f, "rb") as fh:
-                    return self.send(200, fh.read(), mimetypes.guess_type(f)[0] or "image/jpeg")
+                return self.send_file(f, mimetypes.guess_type(f)[0] or "image/jpeg")
             if url == "/logout":
                 close_terminals(self.session_id())
                 SESSIONS.pop(sid_key(self.session_id()), None)
                 save_sessions()
-                return self.redirect("login", "sgui=; Max-Age=0; Path=/")
+                return self.redirect("login", f"{self.cookie()}=; Max-Age=0; Path=/"
+                                     + ("; Secure" if self.visitor()[1] else ""))
             if CONFIG.get("hash") and not self.logged_in():
                 if url == "/":
                     return self.redirect("login")
                 raise ApiError(401, "please sign in")
+            self.connection.settimeout(None)
             fn()
         except ApiError as e:
             self.send_json({"error": str(e)}, e.code)
@@ -9155,8 +9271,7 @@ class Handler(BaseHTTPRequestHandler):
             f = wallpaper_file()
             if not f:
                 raise ApiError(404, "no wallpaper")
-            with open(f, "rb") as fh:
-                self.send(200, fh.read(), mimetypes.guess_type(f)[0] or "image/jpeg")
+            self.send_file(f, mimetypes.guess_type(f)[0] or "image/jpeg")
         elif url.path == "/api/actions":
             self.send_json({"actions": public(app_actions(q.get("kind"), q.get("name")))})
         elif url.path == "/api/tools":
@@ -9237,24 +9352,8 @@ class Handler(BaseHTTPRequestHandler):
             full = safe_path(q.get("path", ""))
             if not os.path.isfile(full):
                 raise ApiError(404, "file not found")
-            try:
-                f = open(full, "rb")
-            except PermissionError:
-                raise ApiError(403, "permission denied")
-            with f:
-                size = os.fstat(f.fileno()).st_size
-                ctype, disposition = download_headers(full)
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(size))
-                self.send_header("Content-Disposition", disposition)
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                try:
-                    self.connection.sendfile(f, 0, size)    # straight from disk: a 20 GB movie never fills memory
-                except OSError:
-                    pass                                    # the browser stopped reading (Safari does this with videos)
+            ctype, disposition = download_headers(full)
+            self.send_file(full, ctype, Content_Disposition=disposition)
         else:
             raise ApiError(404, "not found")
 
@@ -9263,10 +9362,11 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(403, "bad token - reload the page")
         url = urlparse(self.path)
         path = url.path
-        length = int(self.headers.get("Content-Length") or 0)
+        length = self.body_length()
         if path == "/api/upload":
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
-            return self.send_json(self.receive_upload(q.get("path", ""), q.get("overwrite") == "1", length))
+            return self.send_json(self.receive_upload(q.get("path", ""), q.get("overwrite") == "1", length,
+                                                      q.get("permanent") == "1"))
         if path == "/api/avatar":
             if length > 10 * 1024 * 1024:
                 raise ApiError(413, "picture is too big (10 MB max)")
@@ -9389,27 +9489,27 @@ class Handler(BaseHTTPRequestHandler):
                 pass     # Stop was pressed, or the page or Ollama went away
         threading.Thread(target=ai_learn, args=(said,), daemon=True).start()      # the page needn't wait for it
 
-    def receive_upload(self, p, overwrite, length):
+    def receive_upload(self, p, overwrite, length, permanent=False):
         full = safe_path(p)
         check_name_only(os.path.basename(full))
         if not os.path.isdir(os.path.dirname(full)):
             raise ApiError(404, "folder not found")
         if os.path.isdir(full):
-            raise ApiError(409, "a folder with that name already exists")
-        if os.path.exists(full) and not overwrite:
+            raise ApiError(400, "a folder with that name already exists")
+        old = os.stat(full) if os.path.exists(full) else None
+        if old and not (overwrite and (permanent or trash_takes(full))):
             self.copy_body(length, None)             # drain the body in chunks, never all at once
-            raise ApiError(409, "a file with that name already exists")
-        tmp = full + ".uploading"
+            raise ApiError(409, "This is on another drive, so the old file can't go to the trash." if overwrite else
+                           "a file with that name already exists")
+        tmp = f"{full}.{secrets.token_hex(4)}.uploading"
         try:
-            with open(tmp, "wb") as f:
+            with open(tmp, "xb") as f:
+                hand_over(f.fileno(), old or os.stat(os.path.dirname(full)), old and stat.S_IMODE(old.st_mode))
                 left = self.copy_body(length, f)
             if left:
                 raise ApiError(400, "upload was cut off")
-            if os.path.exists(full):
-                try:
-                    to_trash(full)
-                except ApiError:
-                    pass                             # on another drive: the rename below replaces it
+            if os.path.exists(full) and trash_takes(full):      # on another drive you said yes to replacing it for good
+                to_trash(full)
             os.rename(tmp, full)
         except PermissionError:
             raise ApiError(403, "permission denied (try running with sudo)")

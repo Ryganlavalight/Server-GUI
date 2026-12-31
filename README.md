@@ -126,6 +126,8 @@ For an NVIDIA graphics card with 16 GB of memory. On the server:
 
 Deleted files go to `/root/.server-gui-trash/` and every edited file keeps its old version in
 `/root/.server-gui-backups/`, so mistakes can be undone.
+Files on another drive can't go to the trash: deleting or replacing one there is for good, and it asks you first.
+Whole drives and the folders the system needs can't be deleted or renamed. New files get the owner of the folder they're in, so your apps can use them.
 
 Case fans don't show up? On most ASUS boards this turns the motherboard's sensors on, now and at every start:
 `sudo modprobe nct6775` and `echo nct6775 | sudo tee /etc/modules-load.d/nct6775.conf`.
@@ -162,7 +164,7 @@ Control Panel changes use fixed commands with checked input, never a typed shell
 let you remove, lock or demote the last working admin account. Live-info API keys are kept in `/etc/server-gui/widgets.json`, also root only.
 With Tailscale, you can reach the dashboard from your phone anywhere without opening any ports.
 A sign-in only works from the device address it was made from, since the other web apps on the server see the
-dashboard's cookie too. If your device's address changes, it asks you to sign in again.
+dashboard's cookie too. This also works through Tailscale's HTTPS. If your device's address changes, it asks you to sign in again.
 Sign-ins are kept in `/etc/server-gui/sessions.json` (root only, scrambled) so a restart doesn't sign you out.
 The terminal downloads xterm.js once from registry.npmjs.org and checks it against a fixed checksum before using it.
 The Discord bot only obeys the person who made it (anyone else gets a polite no), restarts nothing without
