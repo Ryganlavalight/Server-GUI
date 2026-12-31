@@ -774,7 +774,7 @@ class DiscordBot(unittest.TestCase):
             app.ai_learn(["hi", "6 fans pull air in and 4 push it out"])
             self.assertIn("newest message:\n6 fans pull air in", asked[-1][1])
             self.assertEqual(app.ai_notes(), ["Six fans pull air in and four push it out."])
-            for where in (app.AI_PAGE, app.AI_DISCORD):                       # a new chat, on the page and in Discord
+            for where in ("page", "discord"):                                 # a new chat, on the page and in Discord
                 app.ai_open([{"role": "user", "content": "hi"}], where)
                 self.assertIn("- Six fans pull air in and four push it out.", asked[-1][0])
             for paste in ("Dec 29 12:01:07 rygan sshd[22]: hi", "2026-12-29T12:01 hi", "```\nhi", "[INFO] hi", '{"a": 1}',
@@ -796,7 +796,7 @@ class DiscordBot(unittest.TestCase):
             app.ai_learn(["the case is black"])                                # unreadable: left alone, not replaced
             with open(app.discord_path("ai-notes.txt"), "rb") as f:
                 self.assertEqual(f.read(), b"\xff\xfe")
-            app.ai_open([{"role": "user", "content": "hi"}], app.AI_PAGE)     # and the AI still answers
+            app.ai_open([{"role": "user", "content": "hi"}], "page")          # and the AI still answers
 
     def test_ai_section(self):
         """The Control Panel's AI section: it shows what the AI really reads, and changes only the note you picked."""
@@ -823,9 +823,10 @@ class DiscordBot(unittest.TestCase):
             self.assertIn([brain, False], [[p[1], p[3]] for p in info["places"]])                         # not a folder here: no link
             self.assertIn(app.discord_path("ai-notes.txt"), [p[1] for p in info["places"]])
             self.assertNotIn("s3cret", json.dumps(info))
-            app.ai_open([{"role": "user", "content": "hi"}], app.AI_PAGE)
-            read = [text for what, text in info["reads"] if text not in (app.AI_DISCORD, app.AI_LEARN)]
-            self.assertEqual("".join(read), said["messages"][0]["content"])                               # word for word
+            app.ai_open([{"role": "user", "content": "hi"}], "page")
+            read = [x["text"] for x in info["reads"] if x["name"] not in ("discord", "learn")]
+            squeeze = lambda text: " ".join(text.split())
+            self.assertEqual(squeeze(" ".join(read)), squeeze(said["messages"][0]["content"]))            # word for word
             self.assertEqual(fix("fix", "Plex is for movies.", "plex is for movies."), ["Six fans pull air in.", "plex is for movies."])
             for wrong in (("fix", "Not there.", "x"), ("forget", "Not there."), ("add", "", "PLEX is for movies."),
                           ("fix", "Six fans pull air in.", " "), ("add", "", "x" * 301), ("reset",)):
@@ -840,6 +841,38 @@ class DiscordBot(unittest.TestCase):
                 fix("add", new="y" * 200)
             ollama.clear()                                                                                # Ollama stopped
             self.assertEqual((app.cp_info("ai")["model"], len(app.cp_info("ai")["notes"])), ("", 20))
+
+    def test_edited_instructions(self):
+        """You can reword what the AI reads: it follows your text, and the dashboard's own one can come back."""
+        said = []
+
+        def fake_urlopen(req, timeout=None):
+            if isinstance(req, str):
+                return io.BytesIO(b'{"models": [{"name": "gpt-oss:20b"}]}')
+            said.append(json.loads(req.data)["messages"][0]["content"])
+            return io.BytesIO(b'{"message": {"content": "NONE"}}')
+        words = lambda name, text=None: app.CP_OPS["ai"]({"op": "words", "name": name, "text": text})["text"].strip()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(app, "CONFIG_PATH", os.path.join(d, "etc", "config.json")), \
+                mock.patch.object(app, "BACKUP_DIR", os.path.join(d, "old")), mock.patch.object(app.urllib.request, "urlopen", fake_urlopen):
+            self.assertEqual(words("instructions", " Talk like a pirate.\r\nBe short. \n"), "Talk like a pirate.\nBe short.")
+            words("discord", "One line only.")
+            for where, other in (("page", app.AI_PAGE), ("discord", "One line only.")):
+                app.ai_open([{"role": "user", "content": "hi"}], where)
+                self.assertTrue(said[-1].startswith("Talk like a pirate.\nBe short.\n\n" + other.strip()), where)
+            for name, text in (("instructions", " \n"), ("page", "x" * (app.AI_TEXT_MAX + 1)), ("learn", "Note all I say."), ("../x", "x"), ("page", 5)):
+                with self.assertRaises(app.ApiError):
+                    words(name, text)
+            words("learn", app.AI_LEARN + "\nAlso keep the movies they like.")
+            app.ai_learn(["I like Dune"])
+            self.assertIn("Also keep the movies they like.", said[-1])
+            self.assertEqual(words("instructions"), app.AI_SYSTEM.strip())
+            self.assertFalse(os.path.exists(app.discord_path("ai-instructions.txt")))       # so a dashboard update can change it again
+            old = app.old_versions(app.discord_path("ai-instructions.txt"))["versions"]
+            with open(old[0]["path"]) as f:
+                self.assertEqual(f.read(), "Talk like a pirate.\nBe short.\n")              # yours can come back, too
+            with open(app.discord_path("ai-page.txt"), "wb") as f:
+                f.write(b"\xff\xfe")
+            self.assertEqual(app.ai_words("page").strip(), app.AI_PAGE.strip())             # unreadable: it still answers
 
     def test_chat_page_streams(self):
         seen = {}
