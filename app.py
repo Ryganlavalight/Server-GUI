@@ -51,7 +51,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.23"
+VERSION = "0.9.24"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -325,6 +325,13 @@ def read_text(p):
         raise ApiError(415, "not a text file")
 
 
+def keep_old(full):
+    """Copy a file before it changes, just in case: 🕘 Old versions lists these."""
+    dest = os.path.join(BACKUP_DIR, time.strftime("%Y%m%d-%H%M%S"), full.lstrip("/"))
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    shutil.copy2(full, dest)
+
+
 def write_text(p, text, create):
     full = safe_path(p)
     exists = os.path.exists(full)
@@ -334,10 +341,8 @@ def write_text(p, text, create):
         raise ApiError(404, "file not found")
     if not os.path.isdir(os.path.dirname(full)):
         raise ApiError(404, "folder not found")
-    if exists:   # keep a copy of the old version, just in case
-        dest = os.path.join(BACKUP_DIR, time.strftime("%Y%m%d-%H%M%S"), full.lstrip("/"))
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        shutil.copy2(full, dest)
+    if exists:
+        keep_old(full)
     try:
         with open(full, "w", encoding="utf-8") as f:
             f.write(text)
@@ -1179,7 +1184,7 @@ AI_SYSTEM = ("You look after a home server (Ubuntu Linux, apps in Docker) for it
              "after each answer, lasting facts from their message go into your notes by themselves, and you see those notes "
              "in every new chat, here and in Discord. If they ask you to forget something, it leaves your notes the same way. You "
              "live on this server yourself: you're an AI model run by Ollama, not by an AI company. In the dashboard, Control Panel "
-             "→ AI shows where your files are, all you read, and your notes, which they can fix there.\n\n")
+             "→ AI shows where your files are and all you read. The owner can edit your notes and these instructions there.\n\n")
 AI_NOTES_MAX = 6000                    # characters: more would push the question out of the AI's memory (num_ctx)
 AI_NOTES_LOCK = threading.Lock()       # one message at a time, so two can't overwrite each other's notes
 AI_LEARN = ("You keep the notes of an AI that looks after a home server. You get its notes and the owner's newest message. "
@@ -1211,6 +1216,8 @@ AI_DISCORD = ("You're answering in Discord: keep it short, under 150 words, or u
               "and each asks them before changing anything.\n\n")
 AI_PAGE = ("You're answering in the AI chat page of the owner's server dashboard. There each app has a page with "
            "Start, Stop, Restart and Logs buttons, and the Terminal page runs commands.\n\n")
+AI_TEXTS = {"instructions": AI_SYSTEM, "page": AI_PAGE, "discord": AI_DISCORD, "learn": AI_LEARN}     # yours to edit, in the Control Panel
+AI_TEXT_MAX = 4000                     # characters each: the notes, logs and chat need room in the AI's memory too
 SHUTDOWN = {"type": 2, "style": 4, "label": "Shut down", "custom_id": "poweroff"}
 EXPLAIN = {"type": 2, "style": 1, "label": "🤖 Explain", "custom_id": "explain"}
 
@@ -1711,14 +1718,42 @@ def ai_open(messages, where, stream=False):
     if not model:
         raise ApiError(503, "The AI isn't running, or isn't set up yet. To start it: sudo systemctl restart ollama. "
                             "To set it up: Settings → 💬 Discord has the commands.")
-    return ai_send(model, "".join(text for _, text in ai_reads(where)), messages, stream), model
+    return ai_send(model, "".join(text for _, text, _ in ai_reads(where)), messages, stream), model
 
 
 def ai_reads(where):
-    """All the AI reads before an answer, in this order: [what it is, the text]."""
-    return [["Its instructions", AI_SYSTEM], ["Where you're asking", where], ["Its notes", ai_notes_text()],
-            ["The server right now", discord_status("The server right now")],
-            ["The last 24 hours", history_line() + "\n\n"], ["Your apps", discord_apps()]]
+    """All the AI reads before an answer on the "page" or in "discord", in this order: [what it is, the text, its name if you can edit it]."""
+    return [["Its instructions", ai_words("instructions"), "instructions"], ["On the AI chat page", ai_words(where), where],
+            ["Its notes", ai_notes_text(), "notes"], ["The server right now", discord_status("The server right now"), ""],
+            ["The last 24 hours", history_line() + "\n\n", ""], ["Your apps", discord_apps(), ""]]
+
+
+def ai_words(name):
+    """One of the AI_TEXTS: the way you edited it, else the dashboard's own."""
+    try:
+        with open(discord_path(f"ai-{name}.txt"), encoding="utf-8") as f:
+            mine = f.read().strip()
+    except (OSError, ValueError):              # not edited, or unreadable: that mustn't stop the AI from answering
+        mine = ""
+    return (mine or AI_TEXTS[name].strip()) + "\n\n"
+
+
+def ai_save_words(name, text):
+    """Save your version of one of the AI_TEXTS. No text at all brings the dashboard's own back."""
+    if name not in AI_TEXTS or not isinstance(text, (str, type(None))):
+        raise ApiError(400, "bad request")
+    path, own = discord_path(f"ai-{name}.txt"), AI_TEXTS[name].strip()
+    text = own if text is None else "\n".join(text.splitlines()).strip()
+    if not 0 < len(text) <= AI_TEXT_MAX:
+        raise ApiError(400, f"This can be 1 to {AI_TEXT_MAX:,} characters, and yours has {len(text):,}.")
+    if name == "learn" and not all(w in text for w in ("ADD:", "CHANGE", "FORGET", "NONE")):
+        raise ApiError(400, "Keep the lines with ADD, CHANGE, FORGET and NONE. Without them it can't save notes.")
+    if os.path.exists(path):
+        keep_old(path)
+    if text != own:
+        save_file(path, text + "\n")
+    elif os.path.exists(path):
+        os.remove(path)
 
 
 def ai_send(model, system, messages, stream=False):
@@ -1735,7 +1770,7 @@ def ai_send(model, system, messages, stream=False):
 
 def ai_ask(messages):
     """One answer for Discord: (answer, model)."""
-    r, model = ai_open(messages, AI_DISCORD)
+    r, model = ai_open(messages, "discord")
     return ai_text(r) or "(no answer)", model
 
 
@@ -1812,7 +1847,7 @@ def ai_learn(said):
             ask = ("Notes:\n" + ("\n".join(f"{n}. {x}" for n, x in enumerate(notes, 1)) or "(none yet)")
                    + "\n\nEarlier messages:\n" + ("\n".join("- " + x[:500] for x in said[-4:-1]) or "(none)")
                    + "\n\nThe owner's newest message:\n" + said[-1][:6000])
-            new = ai_edit_notes(notes, ai_text(ai_send(model, AI_LEARN, [{"role": "user", "content": ask}])))
+            new = ai_edit_notes(notes, ai_text(ai_send(model, ai_words("learn"), [{"role": "user", "content": ask}])))
             if new != notes:
                 ai_save_notes(notes, new)
     except Exception as e:
@@ -1822,6 +1857,7 @@ def ai_learn(said):
 def ai_info():
     """For the Control Panel's AI section: how the AI is doing, its notes, where it lives and all it reads."""
     model, brain, info, unit = ai_model(), "", {}, "/etc/systemd/system/ollama.service"
+    mine = discord_path("ai-instructions.txt")
     if model:
         try:
             tags = http_json(OLLAMA + "/api/tags")["models"]
@@ -1836,15 +1872,17 @@ def ai_info():
               ["🧠 Its brain", brain, "The AI model itself. Talking to it doesn't change it: what it learns goes in its notes."],
               ["⚙️ The program that runs it", shutil.which("ollama"), "Ollama: it loads the brain and writes the answers."],
               ["🔌 What starts it", os.path.exists(unit) and unit, "Starts Ollama together with the server."],
-              ["📋 Its instructions", gui_file(), "They're inside this dashboard's own program."],
+              ["📋 Its instructions", mine, "The way you edited them."] if os.path.exists(mine) else
+              ["📋 Its instructions", gui_file(), "They're inside this dashboard's own program, until you edit them below."],
               ["📈 The history it reads", history_path(), "The last week of temperatures and load. It sees the last 24 hours."]]
-    reads = ai_reads(AI_PAGE)
-    reads.insert(2, ["In Discord it reads this instead", AI_DISCORD])
+    reads = ai_reads("page") + [["After its answer, to take notes", ai_words("learn"), "learn"]]
+    reads.insert(2, ["In Discord, instead of that", ai_words("discord"), "discord"])
     return {**info, "model": model, "busy": AI_NOTES_LOCK.locked(), "notes": ai_notes(), "max": AI_NOTES_MAX,   # busy: still noting
             "app": next(({"kind": a["kind"], "name": a["name"]} for a in list_apps()      # the service, or a Docker app
                          if re.search(r"^ollama$|(^|/)ollama/ollama(:|@|$)", a.get("image") or a["name"])), None),
             "places": [[*p, os.path.isdir(os.path.dirname(p[1]))] for p in places if p[1]],      # not there: inside Docker
-            "reads": reads + [["After its answer, to take notes", AI_LEARN]]}
+            "dir": os.path.dirname(discord_path()), "textmax": AI_TEXT_MAX, "own": {k: v.strip() for k, v in AI_TEXTS.items()},
+            "reads": [{"what": what, "text": text.strip(), "name": name} for what, text, name in reads]}
 
 
 def apps_named(text):
@@ -2450,7 +2488,7 @@ def restore_trash(stamp):
 
 
 def old_versions(p):
-    """Copies kept by write_text() each time this file was saved, newest first."""
+    """Copies kept by keep_old() each time this file was saved, newest first."""
     full = safe_path(p).lstrip("/")
     found = [(stamp_time(n), os.path.join(BACKUP_DIR, n, full)) for n in
              (os.listdir(BACKUP_DIR) if os.path.isdir(BACKUP_DIR) else [])]
@@ -5109,7 +5147,10 @@ def cp_time(b):
 
 def cp_ai(b):
     """Your own changes to the AI's notes. `old` is the note as the page showed it, `new` what it should say.
-    "read" only waits until the AI has noted what you just told it."""
+    "read" only waits until the AI has noted what you just told it. "words" is for one of the texts it reads."""
+    if b.get("op") == "words":
+        ai_save_words(b.get("name"), b.get("text"))
+        return {"text": ai_words(b["name"])}
     op, old, new = b.get("op"), str(b.get("old") or ""), " ".join(str(b.get("new") or "").split())
     if op not in ("add", "fix", "forget", "read"):
         raise ApiError(400, "unknown action")
@@ -6239,6 +6280,8 @@ PAGE = r"""<!DOCTYPE html>
   .where{font:13px/1.5 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}.where[href]{color:var(--accent);filter:brightness(.85)}
   .reads details{border-top:1px solid #f0f0f0}
   .reads details>div{padding:0 16px 14px;font-size:14px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+  .reads details{scroll-margin-top:80px}
+  .reads footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:0 16px 14px}
   #cpMain>*+*{margin-top:14px}
   @media (max-width:600px){
     .cpgrid{grid-template-columns:1fr 1fr;gap:10px}.cptile{padding:13px;min-height:116px;border-radius:16px}
@@ -7063,7 +7106,7 @@ async function oldVersions(sel, path, ta){       // a list of the copies kept at
   sel.onchange = async () => {
     if(!sel.value) return;
     if(ta.value!==mine && !confirm('Replace what you typed with the old version?')){ sel.value = ''; return; }
-    try { mine = ta.value = (await call('api/read?path='+enc(sel.value))).text; toast('Old version loaded. Press Save to bring it back.'); }
+    try { mine = ta.value = (await call('api/read?path='+enc(sel.value))).text; ta.dispatchEvent(new Event('input')); toast('Old version loaded. Press Save to bring it back.'); }
     catch(e){ toast(e.message, true); }
   };
 }
@@ -8395,6 +8438,23 @@ function formDialog(title, fields, submit, okText='Save'){
   m.querySelector('[data-ok]').onclick = ok; m.querySelectorAll('input').forEach(i => i.onkeydown = e => { if(e.key==='Enter') ok(); });
   m.querySelector('input,select,textarea')?.focus();
 }
+function editWords(x, path, max, done){       // one of the texts the AI reads
+  const m = document.createElement('div'); m.className = 'modal';
+  m.innerHTML = `<div class="card"><div class="bar"><b style="flex:1">✎ ${esc(x.what)}</b>
+    <select class="btn" data-old hidden aria-label="Old versions"></select>
+    <button class="btn blue" data-save>Save</button><button class="btn" data-close>Close</button></div>
+    <textarea style="font:16px/1.5 var(--font)" aria-label="${esc(x.what)}"></textarea>
+    <div class="bar ms"><span style="flex:1">${x.name==='learn' ? 'Keep the lines with ADD, CHANGE, FORGET and NONE: without them it can\'t save notes.'
+      : 'It follows this from your next question on.' + (x.name==='instructions' ? ' Keep the part about text typed by strangers: it stops a log from tricking the AI.' : '')}</span><span data-n></span></div></div>`;
+  const ta = m.querySelector('textarea'); ta.value = x.text;
+  const olds = () => oldVersions(m.querySelector('[data-old]'), path, ta); olds();
+  const count = () => m.querySelector('[data-n]').textContent = `${ta.value.trim().length} of ${max} characters`; count(); ta.oninput = count;
+  const close = () => { if(ta.value.trim()!==x.text && !confirm('Close without saving your changes?')) return; m.remove(); };
+  m.querySelector('[data-save]').onclick = async () => {
+    try { x.text = (await cpDo('ai', {op:'words', name:x.name, text:ta.value})).text.trim(); done(); m.remove(); } catch(e){ toast(e.message, true); } };
+  m.querySelector('[data-close]').onclick = close; m.onclick = e => { if(e.target===m) close(); }; m.onkeydown = e => { if(e.key==='Escape') close(); };
+  document.body.appendChild(m); ta.focus(); ta.setSelectionRange(0, 0); ta.scrollTop = 0;
+}
 async function cpDo(sec, body, done){ const r = await call('api/cp', {s:sec, ...body}); toast(r.msg || 'Done ✓'); done && done(); return r; }
 const badge = (t, c) => `<span class="tag" style="background:${c}">${t}</span>`;
 const CPV = {
@@ -8531,9 +8591,24 @@ const CPV = {
       <div class="card"><div class="bar"><b>📍 Where it lives</b></div>${r.places.map(([what, path, why, there]) => `<div class="prow" style="display:block"><b>${esc(what)}</b>
           <div class="ms">${esc(why)}</div><a class="where" ${there ? `href="#/files?p=${enc(path.replace(/\/[^/]*$/, '') || '/')}" title="Show it in Files"` : ''}>${esc(path)}</a></div>`).join('')}
         <div class="prow"><span class="ms">💬 Your chats aren't on the server. This browser keeps them until you press New chat or log out. In Discord it follows your last 3 questions, for 30 minutes.</span></div></div>
-      <div class="card reads"><div class="bar"><b>📖 What it reads before every answer</b></div>
-        ${r.reads.map(([what, text]) => `<details><summary class="psum">${esc(what)}</summary><div>${chatFmt(text.trim().replace(/\\([\\*_~`|>])/g, '$1')) || 'Nothing yet.'}</div></details>`).join('')}
+      <div class="card reads"><div class="bar"><b style="flex:1">📖 What it reads before every answer</b><span class="ms">Tap one to read or edit it</span></div>
+        ${r.reads.map(() => '<details></details>').join('')}
         <div class="prow"><span class="ms">It also reads the chat so far, the latest log lines of any app you name, and in Discord the alert or log you tap 🤖 Explain under.</span></div></div>`;
+    el.querySelectorAll('.reads details').forEach((d, i) => {
+      const x = r.reads[i], own = r.own[x.name];
+      const show = () => {
+        const mine = own && x.text!==own;
+        d.innerHTML = `<summary class="psum">${esc(x.what)} ${mine ? badge('edited by you', '#8854d0') : ''}</summary><div>${chatFmt(x.text.replace(/\\([\\*_~`|>])/g, '$1')) || 'Nothing yet.'}</div>
+          <footer>${own ? '<button class="btn sm" data-edit>✎ Edit</button>' : `<span class="ms">${x.name ? 'You can fix these under Its notes, above.' : 'The dashboard measures this for every question, so there\'s nothing to edit.'}</span>`}
+          ${mine ? '<button class="btn sm" data-own>↩ Put the original back</button><span class="ms">Dashboard updates leave your text alone.</span>' : ''}</footer>`;
+        if(own) d.querySelector('[data-edit]').onclick = () => editWords(x, `${r.dir}/ai-${x.name}.txt`, r.textmax, changed);
+        if(mine) d.querySelector('[data-own]').onclick = async () => {
+          if(!confirm('Put the original back? Yours stays under Edit, in Old versions.')) return;
+          try { x.text = (await cpDo('ai', {op:'words', name:x.name})).text.trim(); changed(); } catch(e){ toast(e.message, true); } };
+      };
+      const changed = () => { show(); d.scrollIntoView({block:'nearest'}); };      // a shorter text can leave it above the screen
+      show();
+    });
     const draw = () => {
       const box = $('#aiNotes'); if(!box) return;
       const open = box.querySelector('details')?.open, full = Math.round(r.notes.join('\n').length / r.max * 100);
@@ -9013,7 +9088,7 @@ class Handler(BaseHTTPRequestHandler):
         if not msgs or msgs[-1]["role"] != "user":
             raise ApiError(400, "Type a message first.")
         msgs[-1]["content"] = with_logs(msgs[-1]["content"], apps_named(msgs[-1]["content"]))
-        r, _ = ai_open(msgs, AI_PAGE, stream=True)
+        r, _ = ai_open(msgs, "page", stream=True)
         with r:
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
