@@ -51,7 +51,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.24"
+VERSION = "0.9.25"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -1215,7 +1215,8 @@ AI_DISCORD = ("You're answering in Discord: keep it short, under 150 words, or u
               "Discord cuts longer messages. There the owner can use /start, /stop, /restart, /logs, /manage, /tool, /updates, /reboot and /run, "
               "and each asks them before changing anything.\n\n")
 AI_PAGE = ("You're answering in the AI chat page of the owner's server dashboard. There each app has a page with "
-           "Start, Stop, Restart and Logs buttons, and the Terminal page runs commands.\n\n")
+           "Start, Stop, Restart and Logs buttons, and the Terminal page runs commands. The 🎮 Games button above this chat opens "
+           "tic-tac-toe, Connect Four and hangman against you. Send them there for those: here you'd lose track of the board.\n\n")
 AI_TEXTS = {"instructions": AI_SYSTEM, "page": AI_PAGE, "discord": AI_DISCORD, "learn": AI_LEARN}     # yours to edit, in the Control Panel
 AI_TEXT_MAX = 4000                     # characters each: the notes, logs and chat need room in the AI's memory too
 SHUTDOWN = {"type": 2, "style": 4, "label": "Shut down", "custom_id": "poweroff"}
@@ -1756,9 +1757,9 @@ def ai_save_words(name, text):
         os.remove(path)
 
 
-def ai_send(model, system, messages, stream=False):
+def ai_send(model, system, messages, stream=False, **more):
     body = {"model": model, "stream": stream, "options": {"num_ctx": 8192},      # room for logs as well as the question
-            "messages": [{"role": "system", "content": system}] + messages}
+            "messages": [{"role": "system", "content": system}] + messages, **more}
     req = urllib.request.Request(OLLAMA + "/api/chat", json.dumps(body).encode(), {"Content-Type": "application/json"})
     try:
         return urllib.request.urlopen(req, timeout=600)
@@ -1883,6 +1884,108 @@ def ai_info():
             "places": [[*p, os.path.isdir(os.path.dirname(p[1]))] for p in places if p[1]],      # not there: inside Docker
             "dir": os.path.dirname(discord_path()), "textmax": AI_TEXT_MAX, "own": {k: v.strip() for k, v in AI_TEXTS.items()},
             "reads": [{"what": what, "text": text.strip(), "name": name} for what, text, name in reads]}
+
+
+GAMES = {        # how wide, how high, how many in a row win, and what the AI is told
+    "ttt": (3, 3, 3, "tic-tac-toe against the owner. Three in a row wins: across, down or diagonal. The middle is the strongest square, "
+                     "then the corners"),
+    "four": (7, 6, 4, "Connect Four against the owner. A piece falls to the lowest free place of its column. Four in a row wins: "
+                      "across, down or diagonal. The middle columns are the strongest")}
+
+
+def game_moves(game, board):
+    """The squares that can be taken now. In Connect Four that's the lowest free one of each column."""
+    wide, free = GAMES[game][0], [i for i, who in enumerate(board) if who == "."]
+    return free if game == "ttt" else [i for i in free if i + wide >= len(board) or board[i + wide] != "."]
+
+
+def game_put(board, square, who):
+    return board[:square] + who + board[square + 1:]
+
+
+def game_line(game, board):
+    """The squares of a line that wins, or [] while there is none."""
+    wide, high, need, _ = GAMES[game]
+    for i, who in enumerate(board):
+        for dx, dy in ((1, 0), (0, 1), (1, 1), (-1, 1)):
+            x, y, step = i % wide + dx * (need - 1), i // wide + dy * (need - 1), dy * wide + dx
+            line = list(range(i, i + need * step, step))
+            if who != "." and 0 <= x < wide and y < high and all(board[n] == who for n in line):
+                return line
+    return []
+
+
+def game_wins(game, board, who, ahead=False):
+    """The squares that win now for `who`, whose turn it is. With `ahead` also the ones that win next turn, whatever the other does."""
+    other, found = "XO"[who == "X"], []
+    for m in game_moves(game, board):
+        b = game_put(board, m, who)
+        replies = [game_put(b, r, other) for r in game_moves(game, b)] if ahead else []
+        if game_line(game, b) or replies and all(not game_line(game, r) and game_wins(game, r, who) for r in replies):
+            found.append(m)
+    return found
+
+
+def game_ask(what):
+    """What the AI says in a game. It thinks only a little, so you aren't left waiting."""
+    model = ai_model()
+    if not model:
+        raise ApiError(503, "The AI isn't running. You can start it in Control Panel → AI.")
+    return ai_text(ai_send(model, ai_words("instructions") + ai_notes_text(), [{"role": "user", "content": what}],
+                           **({"think": "low"} if "gpt-oss" in model else {})))
+
+
+def game_ai(game, board):
+    """The AI (O) picks its square: (the square, what it says). The dashboard points out what wins and what loses, because the AI
+    overlooks that, and picks for it when it answers with a square it can't have."""
+    wide, high, _, rules = GAMES[game]
+    moves, name = game_moves(game, board), lambda i: str(i + 1 if game == "ttt" else i % wide + 1)
+    safe = lambda ahead: [m for m in moves if not game_wins(game, game_put(board, m, "O"), "X", ahead)]
+    wins = game_wins(game, board, "O")
+    best = wins or safe(True) or safe(False)
+    cell = lambda i: name(i) if game == "ttt" and board[i] == "." else board[i]
+    drawn = "\n".join(" ".join(cell(y * wide + x) for x in range(wide)) for y in range(high))
+    said = game_ask(f"You're playing {rules}. They are X, you are O.\n\n{'1 2 3 4 5 6 7' + chr(10) if game == 'four' else ''}{drawn}\n\n"
+                    f"It's your turn. You can take {', '.join(map(name, moves))}."
+                    + (f" {'You win now with' if wins else 'You lose unless you take'} {' or '.join(map(name, best))}."
+                       if best and best != moves else "")
+                    + " The board is already checked for wins and traps, so don't work it out: pick one right away.\n"
+                      "Answer with these two lines and nothing else:\nMOVE: the number you take\n"
+                      "SAY: one short, playful sentence to the owner")
+    picked, says = re.search(r"MOVE\W*(\d+)", said), re.search(r"SAY\W*?[:*]+\s*(.+)", said)
+    square = next((m for m in moves if picked and name(m) == picked[1]), None)
+    return secrets.choice(best or moves) if square is None else square, says[1].strip(' "*')[:200] if says else ""
+
+
+def game_play(b):
+    """One turn: your move (X), then the AI's. Without a move the AI starts."""
+    game, board, move = b.get("game"), b.get("board"), b.get("move")
+    if game not in GAMES or not isinstance(board, str) or len(board) != GAMES[game][0] * GAMES[game][1] or set(board) - set(".XO"):
+        raise ApiError(400, "bad request")
+    if game_line(game, board) or move is not None and move not in game_moves(game, board):
+        raise ApiError(409, "You can't take that one.")
+    if move is not None:
+        board = game_put(board, move, "X")
+    mine, says = None, ""
+    if not game_line(game, board) and "." in board:
+        mine, says = game_ai(game, board)
+        board = game_put(board, mine, "O")
+    line = game_line(game, board)
+    return {"board": board, "move": mine, "says": says, "line": line, "winner": board[line[0]] if line else "",
+            "over": bool(line) or "." not in board}
+
+
+def game_word(b):
+    """A new word for hangman, picked by the AI. `used` holds the words you had before."""
+    used = [str(w).upper() for w in b["used"]] if isinstance(b.get("used"), list) else []
+    for _ in range(3):
+        said = game_ask(f"You're hosting hangman for the owner. Pick one common English word of 5 to 10 letters"
+                        f"{', but not ' * bool(used)}{', '.join(used)}. Answer with these two lines and nothing else:\nWORD: the word\n"
+                        "HINT: one short, playful clue that doesn't contain the word")
+        word, hint = re.search(r"WORD\W*([A-Za-z]+)", said), re.search(r"HINT\W*?[:*]+\s*(.+)", said)
+        if word and hint and 4 <= len(word[1]) <= 12 and word[1].upper() not in used and word[1].lower() not in hint[1].lower():
+            return {"word": word[1].upper(), "hint": hint[1].strip(' "*')[:200]}
+    raise ApiError(502, "The AI couldn't think of a new word. Try again.")
 
 
 def apps_named(text):
@@ -6230,6 +6333,23 @@ PAGE = r"""<!DOCTYPE html>
   .chint{margin:auto;text-align:center;max-width:420px;line-height:1.6}
   .msg{max-width:85%;padding:9px 13px;border-radius:16px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45}
   .msg.mine{align-self:flex-end;background:var(--accent);color:#fff;border-bottom-right-radius:4px}
+  .game{max-width:520px;margin:0 auto}
+  .gboard{display:grid;gap:8px;padding:0 0 16px;margin:0 auto;width:min(300px,80%);grid-template-columns:repeat(3,1fr)}
+  .gboard.four{width:auto;grid-template-columns:repeat(7,1fr);gap:6px;background:#2f5fd0;border-radius:14px;padding:10px;margin:0 14px 14px}
+  .gboard button{aspect-ratio:1;min-width:0;padding:0;border:0;border-radius:14px;background:#eceef4;color:#222;font-size:44px;line-height:1;cursor:pointer}
+  .gboard.four button{border-radius:50%;background:#e9eefc}
+  .gboard button:disabled{cursor:default}
+  .gboard.ttt .gx{color:var(--accent)}.gboard.ttt .go{color:#e0503a}
+  .gboard.four .gx{background:#eb3b5a}.gboard.four .go{background:#f7b731}
+  .gboard .last{animation:sgPop .3s ease-out}.gboard .go.last{outline:3px solid rgba(0,0,0,.35);outline-offset:-3px}
+  .gboard .win{outline:4px solid #20bf6b!important;outline-offset:-4px}
+  .gsay{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:10px 16px;min-height:62px;box-sizing:border-box}
+  .gword{display:flex;flex-wrap:wrap;justify-content:center;gap:6px;padding:22px 12px 10px}
+  .gword span{min-width:26px;padding-bottom:2px;border-bottom:3px solid #99a;text-align:center;font-size:26px;font-weight:700}.gword .miss{color:#e0503a}.game .msg.ai{align-self:auto}
+  .glives{text-align:center;font-size:20px;letter-spacing:3px;padding-bottom:12px}
+  .gkeys{display:grid;grid-template-columns:repeat(auto-fill,minmax(42px,1fr));gap:6px;padding:0 14px 14px}
+  .gkeys button{height:44px;border:0;border-radius:10px;background:#eceef4;font-size:17px;font-weight:600;color:#222;cursor:pointer}
+  .gkeys .yes{background:#20bf6b;color:#fff}.gkeys .no{opacity:.35}
   .msg.ai{align-self:flex-start;background:#f1f2f6;border-bottom-left-radius:4px}
   .msg pre{background:#14161f;color:#d6deeb;padding:10px;border-radius:8px;overflow-x:auto;white-space:pre;margin:6px 0}
   .msg code{background:rgba(0,0,0,.08);padding:1px 4px;border-radius:4px}
@@ -6387,7 +6507,7 @@ PAGE = r"""<!DOCTYPE html>
     .tbar .ms,.tbar .tl{display:none}.tbar .btn{padding:6px 10px}
     #grid[data-isz=s],#cats[data-isz=s] .grid{grid-template-columns:repeat(5,1fr)}#grid[data-isz=l],#cats[data-isz=l] .grid{grid-template-columns:repeat(3,1fr)}
     .termwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom));border-radius:10px}
-    .chatwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom))}.msg{max-width:92%}
+    .chatwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom))}.msg{max-width:92%}.hm{display:none}
     .tkeys{display:flex}
     body.termview main{padding-left:6px;padding-right:6px}
     .subtabs{display:flex;overflow-x:auto;white-space:nowrap;scrollbar-width:none}.subtabs .pill{flex:none}
@@ -6454,6 +6574,7 @@ PAGE = r"""<!DOCTYPE html>
   <section id="vTerm" hidden></section>
   <section id="vCP" hidden></section>
   <section id="vAI" hidden></section>
+  <section id="vGames" hidden></section>
 </main>
 <footer>Server GUI v__VERSION__</footer>
 <div id="toast"></div>
@@ -6501,6 +6622,7 @@ function route(){
   else if(parts[0]==='docker'){ store.set('filter','docker'); location.replace('#/apps'); return; }
   else if(parts[0]==='terminal'){ show('terminal'); openTerminal(); }
   else if(parts[0]==='ai'){ show('ai'); openChat(); }
+  else if(parts[0]==='games'){ show('games'); openGames(parts[1]); }
   else if(parts[0]==='control'){ show('control'); openControl(parts[1]); }
   else if(parts[0]==='files'){
     show('files'); browse($('#mainBrowser'), new URLSearchParams(query||'').get('p') || '/', true);
@@ -6515,10 +6637,10 @@ function intro(){ document.body.classList.add('intro'); clearTimeout(INTRO_T); I
 function show(view){
   if(VIEW !== view) intro();
   VIEW = view;
-  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', store:'#vStore', terminal:'#vTerm', control:'#vCP', ai:'#vAI'};
+  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', store:'#vStore', terminal:'#vTerm', control:'#vCP', ai:'#vAI', games:'#vGames'};
   Object.entries(V).forEach(([k,sel]) => $(sel).hidden = k!==view);
-  $('#nav').querySelectorAll('button[data-t]').forEach(b => b.classList.toggle('on', b.dataset.t===view));
-  $('#moreBtn').classList.toggle('on', ['updates','settings','terminal','control','ai'].includes(view));
+  $('#nav').querySelectorAll('button[data-t]').forEach(b => b.classList.toggle('on', b.dataset.t===(view==='games' ? 'ai' : view)));
+  $('#moreBtn').classList.toggle('on', ['updates','settings','terminal','control','ai','games'].includes(view));
   window.scrollTo(0, 0);
   document.body.classList.toggle('termview', view==='terminal');
 }
@@ -6843,7 +6965,7 @@ function score(q, text){
 function paletteItems(q){
   const items = [];
   const pages = [['🏠','Home / Apps','#/apps'],['📊','Monitor (Task Manager)','#/monitor'],['📁','Files','#/files'],
-    ['🛍️','App Store','#/store'],['🐳','Docker apps','#/docker'],['💻','Terminal','#/terminal'],['🤖','AI chat','#/ai'],['🎛️','Control Panel','#/control'],['👤','Users','#/control/users'],['🗂️','File sharing','#/control/shares'],
+    ['🛍️','App Store','#/store'],['🐳','Docker apps','#/docker'],['💻','Terminal','#/terminal'],['🤖','AI chat','#/ai'],['🎮','Games with the AI','#/games'],['🎛️','Control Panel','#/control'],['👤','Users','#/control/users'],['🗂️','File sharing','#/control/shares'],
     ['🔌','Devices & drives','#/control/devices'],['🖥️','Hardware & power','#/control/hardware'],['🔧','Server commands','#/control/server'],['🌐','Network','#/control/network'],
     ['🛡️','Security & firewall','#/control/security'],['📜','Logs','#/control/logs'],['🕐','Date & time','#/control/time'],['🧠','AI notes and files','#/control/ai'],['📋','Processes','#/monitor/processes'],['📅','History graphs','#/monitor/history'],['🧰','All tools','#/control/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
   pages.forEach(([i,l,h]) => items.push({icon:i, label:l, hint:'Page', run:() => go(h)}));
@@ -7836,7 +7958,8 @@ async function openChat(){
   }
   $('#vAI').innerHTML = `<div class="chatwrap card">
     <div class="bar"><b>🤖 AI chat</b><span style="flex:1"></span>
-      <a class="btn sm" href="#/control/ai" title="Its notes, where it lives and what it reads">🧠 ${esc(d.ai_model)}</a>
+      <a class="btn sm" href="#/games" title="Play a game with it">🎮 Games</a>
+      <a class="btn sm" href="#/control/ai" title="Its notes, where it lives and what it reads">🧠<span class="hm">&nbsp;${esc(d.ai_model)}</span></a>
       <button class="btn sm" id="cnew">＋ New chat</button></div>
     <div id="clog"></div>
     <div class="cbox"><textarea id="cin" rows="1" placeholder="Message the AI on your server…"></textarea><button class="btn blue" id="csend">Send</button></div></div>`;
@@ -7887,6 +8010,88 @@ async function sendChat(){
     CHATCTL = null; store.set('chat', CHAT.slice(-100)); drawChat(true);
   }
 }
+
+/* ---------- games with the AI: the server keeps the rules, this only draws ---------- */
+const GAMES = {ttt:['❌','Tic-tac-toe','Three in a row wins. You are ✕.', 3, 9],
+  four:['🔴','Connect Four','Tap a column to drop your red piece. Four in a row wins.', 7, 42],
+  hang:['🔤','Hangman','It thinks of a word, and you guess the letters.']};
+const PLAY = {};             // the games you're in: looking at another page doesn't end one
+function gameScore(id, who){       // who: 0 you, 1 the AI, 2 a draw
+  const all = store.get('games', {}), s = all[id] || [0, 0, 0];
+  if(who!==undefined){ s[who]++; all[id] = s; store.set('games', all); }
+  return s.some(Boolean) ? `You ${s[0]} · AI ${s[1]}` + (s[2] ? ` · ${s[2]} draw${s[2]!==1?'s':''}` : '') : '';
+}
+function openGames(id){
+  const g = GAMES[id];
+  $('#vGames').innerHTML = `<div class="cphead"><button class="pill" style="margin:0" onclick="go('#/${g ? 'games' : 'ai'}')">‹ ${g ? 'Games' : 'AI chat'}</button><h2>${g ? g[0]+' '+g[1] : '🎮 Games with the AI'}</h2></div>
+    ${g ? `<div class="card game" data-g="${id}"></div>` : `<div class="cpgrid">${Object.entries(GAMES).map(([k,[i,l,d]]) => `<a class="cptile" href="#/games/${k}"><span class="cpi">${i}</span><b>${l}</b><span class="ms">${d}</span><span class="cpsub">${gameScore(k)}</span></a>`).join('')}</div>`}`;
+  if(!g) return;
+  if(!PLAY[id]) newGame(id); else drawGame(id);
+}
+function newGame(id){
+  if(id==='hang') return newWord();
+  const first = !PLAY[id]?.first;                     // you start, then the AI, then you
+  PLAY[id] = {board:'.'.repeat(GAMES[id][4]), first, line:[], says:''};
+  first ? drawGame(id) : playGame(id);
+}
+async function playGame(id, move){
+  const G = PLAY[id], before = G.board;
+  Object.assign(G, {busy:true, says:'', last:move});
+  if(move!==undefined) G.board = before.slice(0, move) + 'X' + before.slice(move + 1);
+  drawGame(id);
+  try {
+    const r = await call('api/ai/game', {game:id, board:before, move});
+    if(PLAY[id]!==G) return;                          // you started a new game meanwhile
+    Object.assign(G, r, {last:r.move ?? move});
+    if(r.over) gameScore(id, {X:0, O:1}[r.winner] ?? 2);
+  } catch(e){ G.board = before; G.last = null; toast(e.message, true); }
+  G.busy = false; drawGame(id);
+}
+function drawGame(id){
+  const el = $(`#vGames [data-g="${id}"]`), G = PLAY[id]; if(!el || !G) return;
+  if(id==='hang') return drawWord(el, G);
+  const wide = GAMES[id][3], state = G.busy ? '🤖 Thinking…' : !G.over ? 'Your turn' : {X:'🎉 You win!', O:'🤖 The AI wins!'}[G.winner] || '🤝 It\'s a draw';
+  el.innerHTML = `<div class="bar"><b style="flex:1" role="status">${state}</b><button class="btn" data-new>New game</button></div>
+    <div class="gsay">${G.says ? `<div class="msg ai">🤖 ${esc(G.says)}</div>` : ''}</div>
+    <div class="gboard ${id}">${[...G.board].map((c, i) => `<button data-i="${i}" class="${{X:'gx', O:'go'}[c] || ''} ${G.line.includes(i)?'win':''} ${G.last===i?'last':''}" ${G.busy || G.over || G.board[id==='ttt' ? i : i % wide]!=='.' ? 'disabled' : ''}
+      aria-label="${id==='ttt' ? 'Square '+(i+1) : 'Column '+(i%wide+1)}: ${{X:'you', O:'the AI'}[c] || 'free'}">${id==='ttt' ? {X:'✕', O:'◯'}[c] || '' : ''}</button>`).join('')}</div>
+    <div class="bar ms">${gameScore(id) || GAMES[id][2]}</div>`;
+  el.querySelector('[data-new]').onclick = () => newGame(id);
+  el.querySelectorAll('[data-i]').forEach(b => b.onclick = () => {
+    let i = +b.dataset.i;
+    if(id==='four') for(i = G.board.length - wide + i % wide; G.board[i]!=='.';) i -= wide;      // it falls down
+    playGame(id, i);
+  });
+}
+async function newWord(){
+  const G = PLAY.hang = {busy:true}, used = store.get('words', []);
+  drawGame('hang');
+  try { const r = await call('api/ai/game', {game:'hang', used}); if(PLAY.hang!==G) return;
+    Object.assign(G, r, {busy:false, tried:''}); store.set('words', [...used, r.word].slice(-40)); }
+  catch(e){ if(PLAY.hang===G) delete PLAY.hang; toast(e.message, true); const el = $('#vGames [data-g="hang"]');
+    if(el){ el.innerHTML = '<div class="bar"><b style="flex:1">No word yet</b><button class="btn blue" data-new>Try again</button></div>'; el.querySelector('[data-new]').onclick = newWord; } return; }
+  drawGame('hang');
+}
+function drawWord(el, G){
+  if(G.busy){ el.innerHTML = '<div class="bar"><b role="status">🤖 Thinking of a word…</b></div>'; return; }
+  const wrong = [...G.tried].filter(l => !G.word.includes(l)).length, won = [...G.word].every(l => G.tried.includes(l)), over = won || wrong >= 6;
+  el.innerHTML = `<div class="bar"><b style="flex:1" role="status">${won ? '🎉 You got it!' : over ? '🤖 The AI wins!' : 'Guess the word'}</b><button class="btn" data-new>New word</button></div>
+    <div class="gword" aria-label="The word">${[...G.word].map(l => `<span class="${over && !G.tried.includes(l) ? 'miss' : ''}">${over || G.tried.includes(l) ? l : '&nbsp;'}</span>`).join('')}</div>
+    <div class="glives" aria-label="${6 - wrong} guesses left">${'❤️'.repeat(6 - wrong)}${'🖤'.repeat(wrong)}</div>
+    <div class="gsay">${over || G.shown ? `<div class="msg ai">🤖 ${esc(G.hint)}</div>` : '<button class="btn sm" data-hint>💡 Ask for a hint</button>'}</div>
+    <div class="gkeys">${[...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map(l => `<button data-l="${l}" class="${G.tried.includes(l) ? (G.word.includes(l) ? 'yes' : 'no') : ''}" ${over || G.tried.includes(l) ? 'disabled' : ''}>${l}</button>`).join('')}</div>
+    <div class="bar ms">${gameScore('hang') || GAMES.hang[2]}</div>`;
+  el.querySelector('[data-new]').onclick = newWord;
+  const h = el.querySelector('[data-hint]'); if(h) h.onclick = () => { G.shown = true; drawGame('hang'); };
+  el.querySelectorAll('[data-l]').forEach(b => b.onclick = () => {
+    G.tried += b.dataset.l;
+    const lost = [...G.tried].filter(l => !G.word.includes(l)).length >= 6;
+    if(lost || [...G.word].every(l => G.tried.includes(l))) gameScore('hang', lost ? 1 : 0);
+    drawGame('hang');
+  });
+}
+document.addEventListener('keydown', e => {           // hangman on a computer: type the letter
+  if(VIEW==='games' && !e.ctrlKey && !e.metaKey && !e.altKey && !$('.modal') && /^[a-z]$/i.test(e.key)) $(`#vGames [data-l="${e.key.toUpperCase()}"]`)?.click(); });
 
 /* ---------- one-click commands (app Actions tab + Control Panel) ---------- */
 function drawActions(el, actions, runBody){
@@ -8593,7 +8798,7 @@ const CPV = {
         <div class="prow"><span class="ms">💬 Your chats aren't on the server. This browser keeps them until you press New chat or log out. In Discord it follows your last 3 questions, for 30 minutes.</span></div></div>
       <div class="card reads"><div class="bar"><b style="flex:1">📖 What it reads before every answer</b><span class="ms">Tap one to read or edit it</span></div>
         ${r.reads.map(() => '<details></details>').join('')}
-        <div class="prow"><span class="ms">It also reads the chat so far, the latest log lines of any app you name, and in Discord the alert or log you tap 🤖 Explain under.</span></div></div>`;
+        <div class="prow"><span class="ms">It also reads the chat so far, the latest log lines of any app you name, and in Discord the alert or log you tap 🤖 Explain under. In 🎮 Games it reads only its instructions, its notes, the rules and the board, with a warning when a square wins or loses.</span></div></div>`;
     el.querySelectorAll('.reads details').forEach((d, i) => {
       const x = r.reads[i], own = r.own[x.name];
       const show = () => {
@@ -9047,6 +9252,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(set_discord(body))
         elif path == "/api/ai/chat":
             self.ai_chat(body)
+        elif path == "/api/ai/game":
+            self.send_json(game_word(body) if body.get("game") == "hang" else game_play(body))
         elif path == "/api/schedule":
             self.send_json(save_schedule(body))
         elif path == "/api/schedule/run":

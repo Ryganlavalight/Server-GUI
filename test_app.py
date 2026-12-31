@@ -874,6 +874,64 @@ class DiscordBot(unittest.TestCase):
                 f.write(b"\xff\xfe")
             self.assertEqual(app.ai_words("page").strip(), app.AI_PAGE.strip())             # unreadable: it still answers
 
+    def test_games(self):
+        """Games with the AI: the dashboard keeps the rules, whatever the AI answers."""
+        sent, says, model = [], [], ["gpt-oss:20b"]
+
+        def fake_urlopen(req, timeout=None):
+            if isinstance(req, str):
+                return io.BytesIO(json.dumps({"models": [{"name": m} for m in model]}).encode())
+            sent.append(json.loads(req.data))
+            return io.BytesIO(json.dumps({"message": {"content": says.pop(0)}}).encode())
+        play = lambda game, board, move=None: app.game_play({"game": game, "board": board, "move": move})
+        asked = lambda: sent[-1]["messages"][-1]["content"]
+        four = lambda *rows: "." * (42 - 7 * len(rows)) + "".join(rows)              # from the bottom rows
+        for game, board, line in (
+                ("ttt", "XXX......", [0, 1, 2]), ("ttt", "O..O..O..", [0, 3, 6]), ("ttt", "X...X...X", [0, 4, 8]), ("ttt", "..O.O.O..", [2, 4, 6]),
+                ("ttt", "..XXX....", []), ("ttt", "XX.OO....", []), ("four", four("...OOOO"), [38, 39, 40, 41]),
+                ("four", four(".....XX", "XX....."), []), ("four", four("X......", ".X.....", "..X....", "...X..."), [14, 22, 30, 38])):
+            self.assertEqual(app.game_line(game, board), line, board)                # a line never runs on over the edge
+        self.assertEqual(app.game_moves("four", four("X......", "O.....X")), [21, 34, 36, 37, 38, 39, 40])
+        trap = "X...O...X"                                                           # a corner now lets you make two threats at once
+        self.assertEqual([m for m in app.game_moves("ttt", trap) if app.game_wins("ttt", app.game_put(trap, m, "O"), "X", True)], [2, 6])
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(app, "CONFIG_PATH", os.path.join(d, "config.json")), \
+                mock.patch.object(app.urllib.request, "urlopen", fake_urlopen):
+            says += ["MOVE: 5\nSAY: The middle is mine!"]
+            self.assertEqual(play("ttt", "." * 9, 0), {"board": "X...O....", "move": 4, "says": "The middle is mine!", "line": [], "winner": "", "over": False})
+            self.assertEqual((sent[-1]["think"], sent[-1]["options"]["num_ctx"]), ("low", 8192))
+            says += ["**MOVE:** 3\n**SAY:** \"Not today!\""]
+            self.assertEqual(play("ttt", "X...O....", 1)["board"], "XXO.O....")
+            self.assertIn("You lose unless you take 3.", asked())
+            says += ["MOVE: 7"]
+            self.assertEqual(play("ttt", "XXO.O....", 3)["line"], [2, 4, 6])
+            self.assertIn("You win now with 7.", asked())
+            for nonsense in ("", "I resign!", "MOVE: 1\nSAY: Mine!", "MOVE: 99"):      # taken, or not there: the dashboard picks a safe one
+                says += [nonsense]
+                self.assertEqual(play("ttt", "X...O....", 1)["move"], 2, nonsense)
+            says += ["MOVE: 4\nSAY: I start!"]
+            self.assertEqual(play("four", "." * 42)["board"], four("...O..."))         # no move of yours: the AI starts
+            before = len(sent)
+            self.assertEqual({k: v for k, v in play("ttt", "XX.OO....", 2).items() if k != "board"},
+                             {"move": None, "says": "", "line": [0, 1, 2], "winner": "X", "over": True})   # you won: nothing to ask
+            self.assertEqual(play("ttt", "XOXXOOO.X", 7)["winner"], "")                # full board: a draw
+            for wrong in (("ttt", "X........", 0), ("ttt", "XXX......", 5), ("ttt", "." * 9, 9), ("four", "." * 42, 0), ("ttt", "." * 8, 0),
+                          ("ttt", "<b>......", 0), ("chess", "." * 9, 0), ("ttt", None, 0)):
+                with self.assertRaises(app.ApiError, msg=wrong):
+                    play(*wrong)
+            self.assertEqual(len(sent), before)
+            says += ["WORD: Penguin\nHINT: A penguin.", "WORD: Otter\nHINT: It swims.", "**WORD:** Koala\n**HINT:** It naps all day."]
+            self.assertEqual(app.game_word({"used": ["OTTER"]}), {"word": "KOALA", "hint": "It naps all day."})   # no clue that gives it away, no word twice
+            self.assertIn("but not OTTER.", asked())
+            says += ["no idea"] * 3
+            with self.assertRaises(app.ApiError):
+                app.game_word({})
+            model[0], says[:] = "llama3:8b", ["MOVE: 5"]
+            play("ttt", "." * 9, 0)
+            self.assertNotIn("think", sent[-1])
+            model.clear()
+            with self.assertRaisesRegex(app.ApiError, "isn't running"):
+                play("ttt", "." * 9, 0)
+
     def test_chat_page_streams(self):
         seen = {}
         lines = (b'{"message": {"content": "", "thinking": "hmm"}, "done": false}\n'
