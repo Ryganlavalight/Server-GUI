@@ -1002,7 +1002,7 @@ DISCORD_COMMANDS = [
     {"name": "temps", "description": "How warm each part is, and how hot it may get"},
     {"name": "fans", "description": "The pump, water and every fan's speed"},
     {"name": "top", "description": "What's working the server hardest right now"},
-    {"name": "storage", "description": "How full each drive is"},
+    {"name": "storage", "description": "How full each drive is, and whether it's healthy"},
     {"name": "network", "description": "The server's addresses, Tailscale and network use"},
     {"name": "logins", "description": "Who signed in over SSH, and failed tries in the last 24 hours"},
     {"name": "live", "description": "Who's watching Jellyfin or Plex, and ads blocked by Pi-hole or AdGuard"},
@@ -1411,7 +1411,8 @@ def discord_top():
 def discord_storage():
     rows = [f"{'🔴' if m['used'] / m['total'] > 0.9 else '🟢'} **{md(m['mount'])}** {m['used'] * 100 // m['total']}% full, "
             f"{human_bytes(m['total'] - m['used'])} free of {human_bytes(m['total'])}" for m in system_info()["mounts"] if m["total"]]
-    return "\n".join(["**💾 Storage**"] + (rows or ["No drives found."]))[:2000]
+    return "\n".join(["**💾 Storage**"] + (rows or ["No drives found."])
+                     + [f"💽 {n}: {d['text']}" for n, d in sorted(DRIVES.items())])[:2000]
 
 
 def discord_network():

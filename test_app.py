@@ -970,6 +970,8 @@ class Heat(unittest.TestCase):
                 "live": "**jellyfin**: Watching now 2\n**pihole**: ⚠️ wrong password", "notes": "• 6 fans pull air in",
                 "updates": "", "gui": f"Server GUI {app.VERSION}", "help": "**/shutdown** Turn the server off"}
         self.assertEqual(set(want), set(app.LOOKS))
+        with mock.patch.dict(app.DRIVES, nvme0n1={"level": "ok", "text": "Healthy · 3% worn", "model": ""}):
+            self.assertIn("💽 nvme0n1: Healthy · 3% worn", self.ask("storage")["content"])
         for name, text in want.items():
             self.assertIn(text, self.ask(name)["content"], name)
         self.assertIn("fan5: **2288 RPM**", self.ask("fans")["content"])
