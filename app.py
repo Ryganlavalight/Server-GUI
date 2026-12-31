@@ -51,7 +51,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.18"
+VERSION = "0.9.19"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -595,6 +595,58 @@ def disk_models():
     return out
 
 
+DRIVES = {}      # drive name -> what drive_health() said last: asking takes a moment, and drives change slowly
+
+
+def drive_health(j):
+    """What smartctl's JSON says about a drive: {"level": ok, warn or bad, "text"}, or None if the drive doesn't say."""
+    try:
+        nv, worn = j.get("nvme_smart_health_information_log"), 0
+        if nv:
+            failing = nv["critical_warning"] & ~2            # 2 = too hot right now, which has its own alert
+            spots, worn = nv.get("media_errors", 0), nv.get("percentage_used", 0)
+        else:
+            failing = not j["smart_status"]["passed"]
+            raw = {a["id"]: a["raw"]["value"] for a in j.get("ata_smart_attributes", {}).get("table", [])}
+            spots = raw.get(5, 0) + max(raw.get(197, 0), raw.get(198, 0))      # replaced + waiting or unreadable
+    except (KeyError, TypeError, AttributeError):
+        return None
+    if failing:
+        return {"level": "bad", "text": "The drive says it's failing. Copy anything important off it now."}
+    if spots:
+        return {"level": "warn", "text": f"{spots} damaged spot{'s' if spots != 1 else ''} or read error{'s' if spots != 1 else ''} "
+                                         "so far. Keep a copy of anything important on it."}
+    if worn >= 90:
+        return {"level": "warn", "text": f"{worn}% of its expected life is used. Plan to replace it."}
+    return {"level": "ok", "text": "Healthy" + (f" · {worn}% worn" if nv else "")}
+
+
+def check_drives():
+    models = disk_models()
+    for name, d in models.items():
+        # a hard disk that's asleep stays asleep and keeps its last answer
+        cmd = ["smartctl", "-j", "-H", "-A"] + ([] if d["ssd"] else ["-n", "standby"]) + ["/dev/" + name]
+        try:
+            got = drive_health(json.loads(run_full(cmd, timeout=60)[1]))
+        except ValueError:
+            got = None
+        if got:
+            DRIVES[name] = {**got, "model": d["model"]}
+    for name in set(DRIVES) - set(models):
+        del DRIVES[name]
+
+
+def drive_loop():
+    while True:
+        there = bool(shutil.which("smartctl"))
+        try:
+            if there:
+                check_drives()
+        except Exception as e:
+            print(f"Drive health: {e}", flush=True)
+        time.sleep(3600 if there else 60)            # soon after you install the tool, then every hour
+
+
 def users():
     m = {}
     for line in read("/etc/passwd").splitlines():
@@ -731,7 +783,7 @@ def system_info(with_procs=False):
             rd, wr, busy = int(v[5]) * 512, int(v[9]) * 512, int(v[12])
             prd, pwr, pbusy = PREV["disk"].get(name, (rd, wr, busy))
             PREV["disk"][name] = (rd, wr, busy)
-            disks.append({"name": name, **models[name],
+            disks.append({"name": name, **models[name], "health": DRIVES.get(name),
                           "read_rate": max(0, (rd - prd) / dt) if dt else 0,
                           "write_rate": max(0, (wr - pwr) / dt) if dt else 0,
                           "busy": min(100, round((busy - pbusy) / (dt * 10), 1)) if dt else 0})
@@ -777,7 +829,7 @@ def system_info(with_procs=False):
         "mem_cached": mi.get("Cached", 0) + mi.get("Buffers", 0),
         "swap_total": mi.get("SwapTotal", 0), "swap_used": mi.get("SwapTotal", 0) - mi.get("SwapFree", 0),
         "disk_total": root_mount["total"], "disk_used": root_mount["used"],
-        "net": nets, "disks": disks, "mounts": mounts,
+        "net": nets, "disks": disks, "mounts": mounts, "smart": bool(shutil.which("smartctl")),
         "temps": [t for t in temps if not t.get("off")], "temps_off": [t for t in temps if t.get("off")],
         "fans": fan_speeds(),
         "cooling": {"got": got, "age": time.time() - at, "spun": CONFIG.get("cooling_spun", [])},
@@ -913,6 +965,11 @@ def notifications():
             items.append({"level": "bad", "icon": "💾", "title": f"Disk {m['mount']} is {m['used'] * 100 // m['total']}% full",
                           "detail": f"{human_bytes(m['total'] - m['used'])} free", "link": "#/monitor",
                           "key": "disk:" + m["mount"]})
+    for name, d in sorted(DRIVES.items()):
+        if d["level"] != "ok":
+            items.append({"level": d["level"], "icon": "💽", "title": f"Drive {name} " + ("is failing" if d["level"] == "bad"
+                          else "needs watching"), "detail": f"{d['model']}: {d['text']}", "link": "#/monitor",
+                          "key": f"drive:{name}:{d['text']}"})        # its text, so a growing count is news again
     hot = [t for t in s["temps"] if t["c"] >= (temp_limit(t) or 999) - 5]
     if hot:
         t = max(hot, key=lambda x: x["c"])
@@ -1265,6 +1322,9 @@ def discord_status(title="📊 How the server is doing"):
     named = [f"{md(part)} {c:.0f}°C" for part, c in hot.items()]
     if named:
         lines.append(f"🌡️ Hottest part: {named[0]}" + (f" · others: {', '.join(named[1:])}" if named[1:] else ""))
+    if DRIVES:
+        lines.append("💽 Drives: " + " · ".join(f"{n} {d['text'] if d['level'] == 'ok' else 'needs attention'}"
+                                              for n, d in sorted(DRIVES.items())))
     lines.append(cooling_line())
     if dock:
         off = [md(a["name"]) for a in dock if a["status"] != "active"]
@@ -1725,7 +1785,8 @@ def discord_watch(gen, channel):
                         threading.Thread(target=heat_ai, args=(channel, title, detail), daemon=True).start()
             for k in [k for k in shown if k not in now]:
                 title, mid = shown[k]
-                discord_post(channel, {"content": f"✅ Cleared: {title}"})
+                if not k.startswith("drive:"):           # a drive doesn't heal: its count grew, or it was taken out
+                    discord_post(channel, {"content": f"✅ Cleared: {title}"})
                 del shown[k]
                 if mid:                      # take the buttons off the old alert
                     try:
@@ -6552,9 +6613,11 @@ function drawMonitor(){
   s.disks.forEach(d => {
     const id = 'disk:'+d.name, max = Math.max(1024*1024, ...(HIST['rd:'+d.name]||[]), ...(HIST['wr:'+d.name]||[])) * 1.15;
     CHARTS[id] = {series:[{key:'rd:'+d.name,label:'Read',color:C1},{key:'wr:'+d.name,label:'Write',color:C2}], fmt:rate};
-    const dt = s.temps.find(t => t.chip==='nvme' && d.name.startsWith(t.dev + 'n'));
+    const h = d.health, dt = s.temps.find(t => t.chip==='nvme' && d.name.startsWith(t.dev + 'n'));
     card(':disk:'+d.name, `Disk · ${d.name}`, `<div class="mcard"><div class="mh"><h3>Disk · ${esc(d.name)}</h3><span class="ms">${d.busy.toFixed(0)}% busy</span></div>
       <div class="ms">${esc(d.model)} · ${size(d.size)} · ${d.ssd?'SSD':'HDD'}${dt?` · ${dt.c.toFixed(0)}°C`:''}</div>
+      <div class="ms" ${h&&h.level!=='ok'?`style="color:${h.level==='bad'?'#c0392b':'#b45309'};font-weight:600"`:''}>${h ? (h.level==='ok'?'✓ ':'⚠ ')+esc(h.text)
+        : s.smart ? "Health: no answer from this drive yet" : 'Health isn\'t checked yet. <a href="#/control/devices">Install the disk health tool</a>'}</div>
       ${legend([[C1,'Read',rate(d.read_rate)],[C2,'Write',rate(d.write_rate)]])}
       ${chart(id, CHARTS[id].series, max, rate)}</div>`);
   });
@@ -8376,6 +8439,7 @@ def main():
         print("No login set up yet, so it only works on this machine. Run:  sudo python3 app.py --setup")
     threading.Thread(target=update_loop, daemon=True).start()
     threading.Thread(target=schedule_loop, daemon=True).start()
+    threading.Thread(target=drive_loop, daemon=True).start()
     discord_start()
     ThreadingHTTPServer((host, a.port), Handler).serve_forever()
 
