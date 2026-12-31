@@ -13,6 +13,7 @@ Easiest (one time):  sudo python3 app.py --install
 
 Other commands:
     sudo python3 app.py --update      download the newest version from GitHub and restart
+    sudo python3 app.py --go-back     put back the version you had before the last update
     sudo python3 app.py --setup       change name / username / password
     sudo python3 app.py --uninstall   remove the background service
     sudo python3 app.py               run it by hand (Ctrl+C to stop)
@@ -50,8 +51,10 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.17"
+VERSION = "0.9.18"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
+NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
+STARTED = time.time()                      # tells an open page when the dashboard has restarted
 ROOT = "/"
 LISTEN_PORT = 8080
 TOKEN = secrets.token_urlsafe(24)          # required on every change (POST)
@@ -64,7 +67,9 @@ NAME_RE = re.compile(r"[A-Za-z0-9@._:\-]+")
 CONFIG_PATH = ("/etc/server-gui/config.json" if os.geteuid() == 0
                else os.path.expanduser("~/.config/server-gui/config.json"))
 CONFIG = {}
-SESSIONS = {}                              # session id -> (expiry time, address that signed in)
+SESSIONS = {}                              # sha256 of session id -> (expiry time, address that signed in)
+SESSIONS_LOCK = threading.Lock()
+SESSIONS_SAVED = {"t": 0}                 # when they last went to disk
 SESSION_HOURS = 12
 FAILS = {}                                 # ip -> (count, locked_until)
 LOGIN_LOCK = threading.Lock()              # one password check at a time, so parallel guesses all count
@@ -833,9 +838,8 @@ def check_updates(refresh=True):
         UPD["packages"] = pk
         UPD["checked"] = time.time()
         try:   # is there a newer Server GUI on GitHub?
-            with urllib.request.urlopen(UPDATE_URL, timeout=15) as r:
-                m = re.search(rb'^VERSION = "([^"]+)"', r.read(200_000), re.M)
-                UPD["gui_latest"] = m.group(1).decode() if m else None
+            with urllib.request.urlopen(newest_url(), timeout=15) as r:
+                UPD["gui_latest"] = version_of(r.read(200_000))
         except Exception:
             pass
     finally:
@@ -896,7 +900,7 @@ def notifications():
                       "key": "reboot"})
     if UPD["gui_latest"] and newer(UPD["gui_latest"], VERSION):
         items.append({"level": "info", "icon": "✨", "title": f"Server GUI {UPD['gui_latest']} is out",
-                      "detail": "On the server run:  sudo python3 /opt/server-gui/app.py --update", "link": "",
+                      "detail": "Open Updates in the dashboard to install it", "link": "#/updates",
                       "key": "gui:" + UPD["gui_latest"]})
     failed = [a["name"] for a in list_apps() if a["status"] == "failed"]
     if failed:
@@ -1943,38 +1947,129 @@ def make_dir(p):
     return {"ok": True}
 
 
-def self_update():
-    need_root("--update")
-    print(f"Downloading the newest version from\n  {UPDATE_URL}")
-    try:
-        with urllib.request.urlopen(UPDATE_URL, timeout=60) as r:
-            data = r.read()
-    except Exception as e:
-        sys.exit(f"Download failed: {e}")
-    try:
-        compile(data, "app.py", "exec")
-    except SyntaxError as e:
-        sys.exit(f"The downloaded file looks broken, nothing changed ({e})")
+def version_of(data):
     m = re.search(rb'^VERSION = "([^"]+)"', data, re.M)
-    new = m.group(1).decode() if m else "?"
-    targets = {os.path.realpath(__file__)}
-    if os.path.exists(SERVICE_FILE):
-        targets.add(os.path.join(INSTALL_DIR, "app.py"))
-    for t in targets:
-        os.makedirs(os.path.dirname(t), exist_ok=True)
-        try:                     # write a copy, then swap it in: a full disk can't leave half a dashboard behind
-            with open(t + ".new", "wb") as f:
-                f.write(data)
-            os.replace(t + ".new", t)
-        except OSError as e:
-            if os.path.exists(t + ".new"):
-                os.remove(t + ".new")
-            sys.exit(f"Couldn't save {t}, so it wasn't changed ({e}). Free some disk space and try again.")
-        print(f"  updated {t}")
+    return m.group(1).decode() if m else None
+
+
+def newest_url():
+    """The newest app.py by its commit: GitHub can hand out an old copy of the plain address for 5 minutes."""
+    try:
+        req = urllib.request.Request(NEWEST_URL, headers={"Accept": "application/vnd.github.sha",
+                                                          "User-Agent": "server-gui"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            sha = r.read(100).decode()
+        if re.fullmatch(r"[0-9a-f]{40}", sha):
+            return UPDATE_URL.replace("/main/", f"/{sha}/")
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return UPDATE_URL
+
+
+def gui_file():
+    """The app.py the dashboard runs from: the installed one, if it's installed."""
+    return os.path.join(INSTALL_DIR, "app.py") if os.path.exists(SERVICE_FILE) else os.path.realpath(__file__)
+
+
+def gui_info():
+    """For the Updates page. The buttons need the background service, which starts the new version."""
+    try:
+        with open(gui_file() + ".previous", "rb") as f:
+            prev = version_of(f.read(200_000))
+    except OSError:
+        prev = None
+    latest = UPD["gui_latest"]
+    return {"version": VERSION, "latest": latest if latest and newer(latest, VERSION) else None, "previous": prev,
+            "forward": bool(prev and newer(prev, VERSION)), "started": STARTED,
+            "can": os.geteuid() == 0 and os.path.exists(SERVICE_FILE) and os.path.realpath(__file__) == os.path.realpath(gui_file())}
+
+
+def download_version():
+    try:
+        with urllib.request.urlopen(newest_url(), timeout=60) as r:
+            return r.read()
+    except (OSError, http.client.HTTPException) as e:
+        raise ApiError(502, f"Download failed: {e}")
+
+
+def previous_version():
+    try:
+        with open(gui_file() + ".previous", "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        raise ApiError(404, "There's no earlier version saved yet. The next update saves one.")
+
+
+def put_version(data):
+    """Swap another version in, and keep the one it replaces as app.py.previous. Nothing changes if it can't start."""
+    live, targets = gui_file(), {gui_file(), os.path.realpath(__file__)}
+    old = None
+    if os.path.exists(live):
+        with open(live, "rb") as f:
+            old = f.read()
+    for t in sorted(targets, key=lambda t: t != live):       # the one that runs first
+        new = [(t + ".new", data, t)]
+        if t == live and old not in (None, data):
+            new.append((t + ".previous.new", old, t + ".previous"))
+        try:                     # write copies, then swap them in: a full disk can't leave half a dashboard behind
+            for tmp, body, _ in new:
+                with open(tmp, "wb") as f:
+                    f.write(body)
+            p = subprocess.run([sys.executable, new[0][0], "--help"], capture_output=True, text=True, timeout=30)
+            if p.returncode:
+                raise ApiError(500, "That version can't start, so nothing was changed: " + p.stderr.strip()[-300:])
+            for tmp, _, dest in reversed(new):               # the old version is safe before the new one goes in
+                os.replace(tmp, dest)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise ApiError(500, f"Couldn't save {t}, so it wasn't changed ({e}). Free some disk space and try again.")
+        finally:
+            for tmp, _, _ in new:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+    return version_of(data) or "?"
+
+
+def self_update(back=False):
+    need_root("--go-back" if back else "--update")
+    print("Putting the previous version back" if back else f"Downloading the newest version from\n  {UPDATE_URL}")
+    try:
+        new = put_version(previous_version() if back else download_version())
+    except ApiError as e:
+        sys.exit(str(e))
     if os.path.exists(SERVICE_FILE):
         subprocess.run(["systemctl", "restart", "server-gui"])
         print("  restarted the dashboard")
     print(f"Done: {VERSION} → {new}. Reload the page in your browser.")
+
+
+GUI_LOCK = threading.Lock()
+
+
+def gui_switch(back):
+    """The Updates page's buttons: change version, answer the page, then restart."""
+    if not gui_info()["can"]:
+        raise ApiError(400, "This only works when the dashboard is installed (sudo python3 app.py --install).")
+    if not GUI_LOCK.acquire(blocking=False):
+        raise ApiError(409, "Already changing version.")
+    try:
+        data = previous_version() if back else download_version()
+        with open(gui_file(), "rb") as f:
+            if f.read() == data:
+                raise ApiError(409, "You already have the newest version.")
+        # a restart stops everything the dashboard started, and half an apt upgrade is worse than an old dashboard
+        if UPD["installing"] or SCHED_STATE["running"] or any(not j["done"] for j in list(JOBS.values())):
+            raise ApiError(409, "Something is still running (updates or a command). Try again when it's done.")
+        new = put_version(data)
+    except BaseException:
+        GUI_LOCK.release()
+        raise
+
+    def restart():               # the lock is only given back if the restart fails: a restart ends this program
+        time.sleep(1)
+        if run_full(["systemctl", "restart", "--no-block", "server-gui"])[0]:
+            GUI_LOCK.release()
+    threading.Thread(target=restart, daemon=True).start()
+    return {"version": new}
 
 
 # ---------------------------------------------------------------- one-click commands (app actions + tools)
@@ -2989,6 +3084,40 @@ def setup():
     CONFIG.update({"name": name, "username": user, "salt": salt, "hash": h})
     save_config()
     print(f"\nSaved to {CONFIG_PATH}")
+
+
+def sessions_path():
+    return os.path.join(os.path.dirname(CONFIG_PATH), "sessions.json")
+
+
+def sid_key(sid):
+    return hashlib.sha256(sid.encode()).hexdigest()   # so the file on disk never holds a usable cookie
+
+
+def save_sessions():
+    """Keep sign-ins (and the page token) across restarts and updates."""
+    try:
+        with SESSIONS_LOCK:
+            SESSIONS_SAVED["t"] = time.time()
+            save_file(sessions_path(), json.dumps({"pw": sid_key(CONFIG.get("hash", "")), "token": TOKEN,
+                      "sessions": {k: v for k, v in list(SESSIONS.items()) if v[0] > time.time()}}))
+    except OSError:
+        pass                     # can't write: sign-ins just won't survive a restart
+
+
+def load_sessions():
+    global TOKEN
+    try:
+        with open(sessions_path()) as f:
+            data = json.load(f)
+        if data["pw"] != sid_key(CONFIG.get("hash", "")):
+            return               # the password changed since: everyone signs in again
+        sessions = {k: (float(exp), str(ip)) for k, (exp, ip) in data["sessions"].items()}
+        token = str(data["token"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+    SESSIONS.update(sessions)
+    TOKEN = token or TOKEN       # pages left open keep working after the restart
 
 
 def server_ip():
@@ -6581,7 +6710,7 @@ let UPDTIMER = null;
 async function loadUpdates(){
   let u; try { u = await call('api/updates'); } catch(e){ return; }
   if(VIEW!=='updates' || !$('#updMain')) return;
-  const n = u.packages.length, sec = u.packages.filter(p=>p.security).length;
+  const g = u.gui, n = u.packages.length, sec = u.packages.filter(p=>p.security).length;
   const when = u.checked ? new Date(u.checked*1000).toLocaleString() : 'not yet';
   $('#updMain').innerHTML = `
     ${u.reboot ? `<div class="banner warn">🔁 <b>Restart required.</b> Some installed updates need the server to reboot. (Run <code>sudo reboot</code> when it suits you.)</div>` : ''}
@@ -6593,8 +6722,15 @@ async function loadUpdates(){
       ${u.installing || u.log ? `<pre id="updlog">${esc(u.log || 'Starting…')}</pre>` : ''}
       ${n ? `<details ${n<=12?'open':''}><summary class="psum">${n<=12?'Packages':`Show all ${n} packages`}</summary><table class="ptable"><tr><th>Package</th><th>Installed</th><th>New version</th><th></th></tr>${u.packages.map(p =>
         `<tr><td class="pn">${esc(p.name)}</td><td>${esc(p.from)}</td><td>${esc(p.to)}</td><td>${p.security?'<span class="badge">security</span>':''}</td></tr>`).join('')}</table></details>`
-        : '<div class="empty">No updates waiting.</div>'}</div>`;
+        : '<div class="empty">No updates waiting.</div>'}</div>
+    <div class="card" style="margin-top:16px"><div class="bar"><div style="flex:1"><b>✨ Server GUI ${esc(g.version)}</b>
+        <div class="ms">${g.latest ? `Version ${esc(g.latest)} is out` : 'No newer version found'}${g.can ? '' : ' · To update, run on the server: <code>sudo python3 app.py --update</code>'}</div></div>
+      ${g.can && g.previous ? `<button class="btn" id="guiBack">${g.forward ? '↪ Return to' : '↩ Go back to'} ${esc(g.previous)}</button>` : ''}
+      ${g.can && g.latest ? `<button class="btn blue" id="guiUpd">⬇ Update to ${esc(g.latest)}</button>` : ''}</div>
+      ${g.can && !g.previous ? '<div class="ms" style="padding:0 16px 12px">After your next update, a button here takes you back to this version.</div>' : ''}</div>`;
   const pre = $('#updlog'); if(pre) pre.scrollTop = pre.scrollHeight;
+  if($('#guiUpd')) $('#guiUpd').onclick = () => switchGui('update', g.latest, g.started);
+  if($('#guiBack')) $('#guiBack').onclick = () => switchGui('back', g.previous, g.started);
   $('#chk').onclick = async () => { await call('api/updates/check', {}); setTimeout(loadUpdates, 500); };
   $('#inst').onclick = async () => {
     if(!confirm(`Install ${n} update${n!==1?'s':''} now? Apps may restart briefly while they update.`)) return;
@@ -6602,6 +6738,20 @@ async function loadUpdates(){
   };
   clearTimeout(UPDTIMER);
   if(u.checking || u.installing) UPDTIMER = setTimeout(loadUpdates, 2000); else loadNotes();
+}
+
+async function switchGui(how, v, started){
+  if(!confirm(`Switch Server GUI to ${v}? It restarts, which takes a few seconds and closes any open Terminal. Your apps keep running.`)) return;
+  clearTimeout(UPDTIMER);
+  const btns = document.querySelectorAll('#updMain button'); btns.forEach(b => b.disabled = true);
+  toast(how==='update' ? 'Downloading…' : 'Switching…');
+  try { await call('api/gui/'+how, {}); } catch(e){ toast(e.message, true); return loadUpdates(); }
+  for(let i=0; i<40; i++){
+    toast('Restarting…');
+    await new Promise(r => setTimeout(r, 1500));
+    try { if((await call('api/updates')).gui.started !== started) return location.reload(); } catch(e){}      // no answer while it restarts
+  }
+  toast("It hasn't come back yet. On the server run: sudo python3 /opt/server-gui/app.py --go-back", true);
 }
 
 /* ---------- notifications bell ---------- */
@@ -7721,13 +7871,16 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def logged_in(self):
-        sid = self.session_id()
-        exp, ip = SESSIONS.get(sid, (0, ""))
+        key = sid_key(self.session_id())
+        exp, ip = SESSIONS.get(key, (0, ""))
         # other web apps on this server get the cookie too (cookies ignore ports): it only works from where you signed in
         if exp > time.time() and ip == self.client_address[0]:
-            SESSIONS[sid] = (time.time() + SESSION_HOURS * 3600, ip)   # stay signed in while active
+            SESSIONS[key] = (time.time() + SESSION_HOURS * 3600, ip)   # stay signed in while active
+            if time.time() - SESSIONS_SAVED["t"] > 600:      # the longer time goes to disk every 10 minutes
+                save_sessions()
             return True
-        SESSIONS.pop(sid, None)
+        if SESSIONS.pop(key, None):
+            save_sessions()
         return False
 
     def redirect(self, where, cookie=None):
@@ -7768,7 +7921,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.login_page(f"Too many tries. Wait {int(wait) + 1} seconds.")
         if ok:
             sid = secrets.token_urlsafe(32)
-            SESSIONS[sid] = (time.time() + SESSION_HOURS * 3600, ip)
+            SESSIONS[sid_key(sid)] = (time.time() + SESSION_HOURS * 3600, ip)
+            save_sessions()
             return self.redirect("./", f"sgui={sid}; HttpOnly; SameSite=Strict; Path=/")
         self.login_page("Wrong username or password.")
 
@@ -7798,7 +7952,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, fh.read(), mimetypes.guess_type(f)[0] or "image/jpeg")
             if url == "/logout":
                 close_terminals(self.session_id())
-                SESSIONS.pop(self.session_id(), None)
+                SESSIONS.pop(sid_key(self.session_id()), None)
+                save_sessions()
                 return self.redirect("login", "sgui=; Max-Age=0; Path=/")
             if CONFIG.get("hash") and not self.logged_in():
                 if url == "/":
@@ -7907,7 +8062,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(notifications())
         elif url.path == "/api/updates":
             self.send_json({k: UPD[k] for k in ("packages", "checked", "checking", "installing", "log", "error")}
-                           | {"reboot": os.path.exists("/var/run/reboot-required"), "root": os.geteuid() == 0})
+                           | {"reboot": os.path.exists("/var/run/reboot-required"), "root": os.geteuid() == 0, "gui": gui_info()})
         elif url.path == "/api/appearance":
             self.send_json({"look": get_look(), "wallpapers": WALLPAPERS, "fonts": FONTS, "me": me_info()})
         elif url.path == "/wallpaper":
@@ -8089,6 +8244,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(run_scheduled(manual=True))
         elif path == "/api/updates/install":
             self.send_json(install_updates())
+        elif path in ("/api/gui/update", "/api/gui/back"):
+            self.send_json(gui_switch(path.endswith("back")))
         elif path == "/api/delete":
             self.send_json(delete_path(body.get("path", ""), body.get("permanent") is True))
         elif path == "/api/rename":
@@ -8183,6 +8340,7 @@ def main():
     ap.add_argument("--install", action="store_true", help="set up login and run in the background at every boot")
     ap.add_argument("--uninstall", action="store_true", help="remove the background service")
     ap.add_argument("--update", action="store_true", help="download the newest version from GitHub and restart")
+    ap.add_argument("--go-back", action="store_true", help="put back the version from before the last update")
     ap.add_argument("--setup", action="store_true", help="set or change your name, username and password")
     ap.add_argument("--host", default=None,
                     help="address to listen on (default: whole network if a login is set up, else localhost only)")
@@ -8196,9 +8354,10 @@ def main():
         return install(a.port)
     if a.uninstall:
         return uninstall()
-    if a.update:
-        return self_update()
+    if a.update or a.go_back:
+        return self_update(back=a.go_back)
 
+    load_sessions()
     ROOT = a.root
     LISTEN_PORT = a.port
     has_login = bool(CONFIG.get("hash"))
