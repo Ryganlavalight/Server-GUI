@@ -72,8 +72,9 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   (top bar and sign-in page) and a "Good evening, Reigen 👋" greeting. Effects: glass see-through cards,
   an animated glowing wallpaper and smooth animations (skipped if your device is set to reduce motion)
 - **Login page** with a welcome screen
-- **Startup animations:** after you sign in, Starlight, Hacker, Ocean or Fire plays at random, with sound
-  (5 to 8 seconds; tap **Skip** at the bottom to go straight in; off if your device is set to reduce motion)
+- **Startup animations:** after you sign in, one of eight full HD films plays at random, with sound: Starlight,
+  Hacker, Ocean, Fire, Storm, Aurora, Liquid metal or Ink. The dashboard downloads them once (127 MB) into a
+  `boot` folder next to its `app.py` (5 to 8 seconds; tap **Skip** at the bottom to go straight in; off if your device is set to reduce motion)
 
 One file, plain Python 3. Nothing to install.
 

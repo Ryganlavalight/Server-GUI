@@ -1,5 +1,6 @@
 """Quick checks for the app-specific commands. Run: python3 -m unittest"""
 import contextlib
+import hashlib
 import fnmatch
 import io
 import json
@@ -194,7 +195,7 @@ class ReviewFixes(unittest.TestCase):
 
     def test_boot_animation_loads_before_signing_in(self):
         h = app.Handler.__new__(app.Handler)
-        h.path, h.command, h.headers, sent = "/rygan-boot.js", "GET", {"Host": "localhost"}, []
+        h.path, h.command, h.headers, sent = "/rygan-boot-films.js", "GET", {"Host": "localhost"}, []
         h.send = lambda code, body, ctype="", cache="": sent.append((code, body, ctype))
         old, app.CONFIG = app.CONFIG, {"hash": "set"}
         try:
@@ -203,7 +204,36 @@ class ReviewFixes(unittest.TestCase):
             app.CONFIG = old
         self.assertEqual(sent, [(200, app.BOOT_JS, "text/javascript; charset=utf-8")])
         h.login_page()
-        self.assertIn(f'src="rygan-boot.js?v={app.BOOT_V}"', sent[-1][1])
+        self.assertIn(f'src="rygan-boot-films.js?v={app.BOOT_V}"', sent[-1][1])
+
+    def test_boot_films_are_fetched_checked_and_public(self):
+        films = re.search(r"const FILMS = \[(.*?)\]", app.BOOT_JS).group(1)
+        self.assertEqual(re.findall(r"\w+", films), list(app.FILMS))          # the player and the server know the same ones
+        with tempfile.TemporaryDirectory() as d:
+            orig = app.gui_file, app.FILMS, app.urllib.request.urlopen, app.CONFIG
+            app.gui_file, app.FILMS = lambda: os.path.join(d, "app.py"), {"ink": hashlib.sha256(b"film").hexdigest()}
+            app.CONFIG = {"hash": "set"}
+            h, sent = app.Handler.__new__(app.Handler), []
+            h.command, h.headers = "GET", {"Host": "localhost"}
+            h.send = lambda code, body, ctype="application/json", cache="": sent.append((code, body, ctype))
+
+            def ask(path):
+                h.path = path
+                h.handle_api(lambda: self.fail("not public"))
+                return sent.pop()
+            try:
+                self.assertEqual(ask("/boot/ink.mp4?v=1")[0], 404)
+                app.urllib.request.urlopen = lambda url, timeout=None: io.BytesIO(b"half a fi")
+                self.assertFalse(app.get_film("ink"))                         # a broken download is thrown away
+                self.assertFalse(os.path.exists(app.film_file("ink")))
+                app.urllib.request.urlopen = lambda url, timeout=None: io.BytesIO(b"film")
+                self.assertTrue(app.get_film("ink"))
+                self.assertEqual(ask("/boot/ink.mp4?v=1"), (200, b"film", "video/mp4"))
+                app.urllib.request.urlopen = lambda url, timeout=None: self.fail("already here")
+                self.assertTrue(app.get_film("ink"))
+                self.assertEqual(ask("/boot/../app.py")[0], 404)
+            finally:
+                app.gui_file, app.FILMS, app.urllib.request.urlopen, app.CONFIG = orig
 
     def test_failed_save_keeps_the_old_settings(self):
         with tempfile.TemporaryDirectory() as d:
