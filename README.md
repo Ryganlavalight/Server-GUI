@@ -48,7 +48,8 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   button. Look things up in your channel with **/status**, **/apps**, **/temps**, **/fans**, **/top**, **/storage**,
   **/network**, **/logins** (SSH), **/live** (Jellyfin, Plex, Pi-hole, AdGuard), **/logs** and **/notes** (what the AI remembers).
   Do things with **/start**, **/stop**, **/restart**, **/updates**, **/reboot**, **/shutdown** or **/run** (any command,
-  once you turn it on). **/help** lists them all. You also get a report at 8 am and 5 pm. After the server was down, it tells you for how long.
+  once you turn it on). **/tool** presses any one-click button from the Control Panel and All tools, **/manage** any button from
+  an app's Actions tab, and **/gui** updates the dashboard or goes back a version. **/help** lists them all. You also get a report at 8 am and 5 pm. After the server was down, it tells you for how long.
   With Wazuh, **/security** and the 8 am report sum up the last day's security alerts.
   Nothing is changed or run until you tap the button
 - **🤖 Local AI (optional):** with Ollama on the server, chat with it on the dashboard's **🤖 AI chat** page, ask with
