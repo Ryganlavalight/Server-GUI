@@ -51,7 +51,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.18"
+VERSION = "0.9.20"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -4763,6 +4763,8 @@ LOGIN_PAGE = r"""<!DOCTYPE html>
   .err{background:rgba(235,59,90,.25);color:#ffd5dc;padding:10px;border-radius:10px;font-size:13px;margin:0 0 14px}
   .logo.pic{background:center/cover;border-radius:50%;width:92px;height:92px;box-shadow:0 0 0 3px rgba(255,255,255,.7),0 8px 24px rgba(0,0,0,.4)}
   .tag{margin:-18px 0 26px;font-size:13px;color:#dfe2f2;font-style:italic}
+  .skip{position:fixed;z-index:2147483647;bottom:calc(28px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);
+        width:auto;padding:12px 30px;border:1px solid rgba(255,255,255,.4);border-radius:99px;background:rgba(0,0,0,.55);color:#fff}
 </style></head><body class="login">
 <form class="box" method="post" action="login">
   __LOGO__
@@ -4793,8 +4795,14 @@ form.onsubmit = async ev => {
     }
   } catch { return fail("Can't reach your server."); }
   form.style.visibility = 'hidden';       // so the fade ends on the wallpaper, not on this form
-  if(!matchMedia('(prefers-reduced-motion:reduce)').matches) await window.RyganBoot?.play();
-  location.replace('./');
+  const home = () => location.replace('./');
+  if(window.RyganBoot && !matchMedia('(prefers-reduced-motion:reduce)').matches){
+    const done = RyganBoot.play(), skip = document.createElement('button');
+    skip.className = 'skip'; skip.textContent = 'Skip'; skip.onclick = home;   // leaving the page stops the sound too
+    document.body.append(skip);           // after play() has put its picture up, so it sits on top of it
+    await done; skip.remove();
+  }
+  home();
 };
 </script></body></html>"""
 
