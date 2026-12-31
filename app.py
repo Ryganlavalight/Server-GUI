@@ -1949,7 +1949,8 @@ def game_ai(game, board):
                     f"It's your turn. You can take {', '.join(map(name, moves))}."
                     + (f" {'You win now with' if wins else 'You lose unless you take'} {' or '.join(map(name, best))}."
                        if best and best != moves else "")
-                    + "\nAnswer with these two lines and nothing else:\nMOVE: the number you take\n"
+                    + " The board is already checked for wins and traps, so don't work it out: pick one right away.\n"
+                      "Answer with these two lines and nothing else:\nMOVE: the number you take\n"
                       "SAY: one short, playful sentence to the owner")
     picked, says = re.search(r"MOVE\W*(\d+)", said), re.search(r"SAY\W*?[:*]+\s*(.+)", said)
     square = next((m for m in moves if picked and name(m) == picked[1]), None)
