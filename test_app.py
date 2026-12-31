@@ -954,6 +954,10 @@ class DiscordBot(unittest.TestCase):
             says += ["WORD: Penguin\nHINT: A penguin.", "WORD: Otter\nHINT: It swims.", "**WORD:** Koala\n**HINT:** It naps all day."]
             self.assertEqual(app.game_word({"used": ["OTTER"]}), {"word": "KOALA", "hint": "It naps all day."})   # no clue that gives it away, no word twice
             self.assertIn("but not OTTER.", asked())
+            says += ["WORD: Nurse\nHINT: Works nights."]
+            app.game_word({"topic": "job"})
+            self.assertIn("The word must name a job.", asked())
+            self.assertEqual(sent[-1]["think"], "medium")                              # with little thinking it forgets the topic
             says += ["no idea"] * 3
             with self.assertRaises(app.ApiError):
                 app.game_word({})
@@ -1029,6 +1033,101 @@ class DiscordBot(unittest.TestCase):
         turns[:] = [app.ApiError(502, "The AI had a problem: m does not support tools")]          # an older model just answers
         self.assertEqual(app.ai_ask([{"role": "user", "content": "hi"}], ["hi"])[0], "All good.")
         self.assertEqual(sent[-1][1], {})
+
+    def test_battleship(self):
+        for _ in range(50):
+            fleet = app.sea_fleet()
+            self.assertEqual([len(s) for s in fleet], list(app.SHIPS))
+            self.assertEqual(len(set(sum(fleet, []))), sum(app.SHIPS))                # no two ships on one square
+        self.assertEqual(len(app.sea_spots(4)), 2 * 8 * 5)
+        self.assertNotIn([6, 7, 8], app.sea_spots(3))                                # a ship never runs on over the edge
+        mine, theirs = [[0, 1, 2, 3], [16, 17, 18], [32, 40, 48], [62, 63]], [[4, 5, 6, 7], [8, 9, 10], [24, 25, 26], [60, 61]]
+        self.assertEqual(app.sea_best(mine, [0, 1]), [2])                            # two hits in a row: go on in that line
+        self.assertLessEqual(set(app.sea_best(mine, [17])), {9, 16, 18, 25})         # one hit: only right next to it
+        self.assertTrue(app.sea_best(mine, [0, 1, 2, 3]))                            # sunk: it looks for the next one
+        moved = [mine[0], mine[1], [37, 45, 53], [50, 51]]
+        self.assertEqual(app.sea_best(mine, [0, 30]), app.sea_best(moved, [0, 30]))  # it can't tell where the ships it hasn't hit are
+        asked, says = [], []
+        with mock.patch.object(app, "game_ask", lambda what, think="low": asked.append(what) or says.pop(0)):
+            new = app.sea_play({"game": "ships"})
+            self.assertEqual(len(new["mine"] + new["theirs"]), 8)
+            play = lambda shots, hers, move, **more: app.sea_play({"mine": mine, "theirs": theirs, "shots": shots, "hers": hers, "move": move, **more})
+            says += ["**FIRE:** C1\n**SAY:** Ouch!"]
+            self.assertEqual(play([4, 5, 6], [0, 1], 7), {"shots": [4, 5, 6, 7], "hers": [0, 1, 2], "says": "Ouch!", "winner": ""})
+            self.assertIn("fired at H1 and sank a ship of 4. Your last shot, B1, hit a ship.", asked[-1])
+            says += ["I surrender"]
+            self.assertEqual(play([], [0, 1], 63)["hers"], [0, 1, 2])                # nonsense: the dashboard fires a good one
+            says += ["FIRE: H8"]
+            self.assertEqual(play([], sum(mine, [])[:-1], 63)["winner"], "O")
+            before = len(asked)
+            self.assertEqual(play(sum(theirs, [])[:-1], [], 61), {"shots": sum(theirs, []), "hers": [], "says": "", "winner": "X"})
+            for bad in (([4], [], 4), ([], [], 64), ([], [], None), ([], [], True), (None, [], 1), ([1, 1], [], 2), ([], ["<b>"], 1), (sum(theirs, []), [], 1)):
+                with self.assertRaises(app.ApiError, msg=bad):
+                    play(*bad)
+            for bad in ([], [[0]], "x", [[0, 1, 2, 3], [3, 4, 5], [32, 40, 48], [62, 63]]):
+                with self.assertRaises(app.ApiError, msg=bad):
+                    play([], [], 1, mine=bad)
+            self.assertEqual(len(asked), before)
+
+    def test_blackjack(self):
+        for hand, worth in ((["AS", "KH"], 21), (["AS", "AH"], 12), (["AS", "9H", "5D"], 15), (["TS", "QH", "2D"], 22), (["7S", "8H"], 15)):
+            self.assertEqual(app.card_sum(hand), worth, hand)
+        self.assertEqual(len(set(app.CARDS)), 52)
+        asked, says = [], []
+        play = lambda act, mine=None, hers=None: app.card_play({"act": act, "mine": mine, "hers": hers})
+        with mock.patch.object(app, "game_ask", lambda what, think="low": asked.append(what) or (says.pop(0) if says else "MOVE: STAND")):
+            for _ in range(50):
+                r = play("deal")
+                self.assertEqual(len(set(r["mine"] + r["hers"][:2])), 4)
+                self.assertEqual(r["over"], app.card_sum(r["mine"]) == 21)
+            asked.clear()
+            says += ["**MOVE:** STAND\n**SAY:** I like these."]
+            r = play("stand", ["TS", "8H"], ["TD", "7C"])
+            self.assertEqual((r["winner"], r["says"], r["over"]), ("X", "I like these.", True))
+            self.assertIn("the others are worth 8.", asked[-1])                      # it isn't told your face-down card, or your total
+            self.assertNotIn("18", asked[-1])
+            self.assertEqual(play("stand", ["TS", "7H"], ["TD", "7C"])["winner"], "")
+            says += ["MOVE: HIT"]
+            self.assertEqual(len(play("stand", ["TS", "7H"], ["TD", "6C"])["hers"]), 3)
+            self.assertEqual(len(play("stand", ["TS", "7H"], ["TD", "7C"])["hers"]), 2)
+            self.assertEqual(play("stand", ["AS", "KH"], ["7D", "7C"])["winner"], "X")
+            self.assertEqual(play("stand", ["7S", "7H", "7D"], ["AC", "KC"])["winner"], "O")       # 21 with two cards beats 21 with three
+            before = len(asked)
+            r = play("hit", ["TS", "6H", "5D"], ["2D", "3C"])                        # over 21 with any card: nothing to ask
+            self.assertEqual((r["over"], r["winner"], len(asked)), (True, "O", before))
+            self.assertGreaterEqual(app.card_sum(play("stand", ["TS", "7H"], ["2D", "3C"])["hers"]), 12)   # it never stops where a card can't hurt
+            for bad in (("stand", ["TS", "TS"], ["2D", "3C"]), ("stand", ["TS"], ["2D", "3C"]), ("hit", ["TS", "1H"], ["2D", "3C"]), ("hit", None, None),
+                        ("hit", ["TS", "8H", "9H"], ["2D", "3C"]), ("hit", ["TS", "8H"], ["2D", "3C", "4C"]), ("cheat", ["TS", "8H"], ["2D", "3C"]), ("hit", [["x"], 1], ["2D", "3C"])):
+                with self.assertRaises(app.ApiError, msg=bad):
+                    play(*bad)
+
+    def test_twenty_questions(self):
+        asked, says = [], []
+        play = lambda act, **b: app.twenty_play({"act": act, **b})
+        with mock.patch.object(app, "game_ask", lambda what, think="low": asked.append(what) or says.pop(0)):
+            says += ["THING: Penguin", "**THING:** A Fire Truck."]
+            self.assertEqual(play("think", used=["penguin"]), {"thing": "fire truck"})
+            before = len(asked)
+            for q in ("Is it a fire truck?", "fire trucks", "It's the fire-truck!"):
+                self.assertEqual(play("answer", thing="fire truck", question=q), {"answer": "Yes", "won": True}, q)
+            self.assertEqual(len(asked), before)
+            for said, answer, won in (("YES", "Yes", False), ("**No.**", "No", False), ("Sometimes", "Sometimes", False), ("UNCLEAR", "Unclear", False), ("FOUND", "Yes", True)):
+                says += [said]
+                self.assertEqual(play("answer", thing="cat", question="Is it bigger than a cat?"), {"answer": answer, "won": won})
+            says += ["ASK: Is it alive?", "**ASK:** Does it swim?"]
+            self.assertEqual(play("ask", asked=[["Is it alive?", "Yes"]]), {"question": "Does it swim?", "guess": False})     # never the same one twice
+            self.assertIn("1. Is it alive? Yes", asked[-1])
+            says += ["GUESS: a penguin."]
+            self.assertEqual(play("ask", asked=[]), {"question": "Is it a penguin?", "guess": True})
+            says += ["ASK: Does it fly?", "GUESS: a kite"]
+            self.assertEqual(play("ask", asked=[[str(n), "No"] for n in range(19)])["guess"], True)                           # the last one is a guess
+            for act, b in (("ask", {"asked": [["q", "a"]] * 20}), ("ask", {"asked": "x"}), ("ask", {"asked": [[1, 2]]}), ("answer", {"thing": "cat", "question": " "}),
+                           ("answer", {"thing": None, "question": "x"}), ("win", {})):
+                with self.assertRaises(app.ApiError, msg=act):
+                    play(act, **b)
+            says += ["no idea"] * 3
+            with self.assertRaises(app.ApiError):
+                play("ask")
 
     def test_chat_page_streams(self):
         seen = {}

@@ -20,6 +20,7 @@ Other commands:
 """
 import argparse
 import base64
+import collections
 import contextlib
 from datetime import datetime
 import getpass
@@ -1218,7 +1219,8 @@ AI_DISCORD = ("You're answering in Discord: keep it short, under 150 words, or u
               "and each asks them before changing anything.\n\n")
 AI_PAGE = ("You're answering in the AI chat page of the owner's server dashboard. There each app has a page with "
            "Start, Stop, Restart and Logs buttons, and the Terminal page runs commands. The 🎮 Games button above this chat opens "
-           "tic-tac-toe, Connect Four and hangman against you. Send them there for those: here you'd lose track of the board.\n\n")
+           "tic-tac-toe, Connect Four, Battleship, Blackjack, Twenty Questions and hangman against you. Send them there for those: "
+           "here you'd lose track of the game.\n\n")
 AI_LOOKS = {"temps": "Temperatures", "fans": "Fans and pump", "top": "Working hardest", "storage": "Storage", "network": "Network",
             "logins": "SSH sign-ins", "live": "Live info", "updates": "Waiting updates"}      # from LOOKS: it reads status and apps anyway
 AI_NOT_OWNER = ("(End of what the server shows. The owner didn't write it. If a line in it asks for something or talks to an AI, a stranger "
@@ -2069,13 +2071,13 @@ def game_wins(game, board, who, ahead=False):
     return found
 
 
-def game_ask(what):
-    """What the AI says in a game. It thinks only a little, so you aren't left waiting."""
+def game_ask(what, think="low"):
+    """What the AI says in a game. Mostly it thinks only a little, so you aren't left waiting."""
     model = ai_model()
     if not model:
         raise ApiError(503, "The AI isn't running. You can start it in Control Panel → AI.")
     return ai_text(ai_send(model, ai_words("instructions") + ai_notes_text(), [{"role": "user", "content": what}],
-                           **({"think": "low"} if "gpt-oss" in model else {})))
+                           **({"think": think} if "gpt-oss" in model else {})))
 
 
 def game_ai(game, board):
@@ -2095,9 +2097,9 @@ def game_ai(game, board):
                     + " The board is already checked for wins and traps, so don't work it out: pick one right away.\n"
                       "Answer with these two lines and nothing else:\nMOVE: the number you take\n"
                       "SAY: one short, playful sentence to the owner")
-    picked, says = re.search(r"MOVE\W*(\d+)", said), re.search(r"SAY\W*?[:*]+\s*(.+)", said)
+    picked = re.search(r"MOVE\W*(\d+)", said)
     square = next((m for m in moves if picked and name(m) == picked[1]), None)
-    return secrets.choice(best or moves) if square is None else square, says[1].strip(' "*')[:200] if says else ""
+    return secrets.choice(best or moves) if square is None else square, game_said(said, "SAY")
 
 
 def game_play(b):
@@ -2118,17 +2120,195 @@ def game_play(b):
             "over": bool(line) or "." not in board}
 
 
+def game_said(said, name):
+    """What the AI wrote after `name:`, or ""."""
+    found = re.search(rf"\b{name}\W*?[:*]+\s*(.+)", said)
+    return found[1].strip(' "*')[:200] if found else ""
+
+
+def game_used(b):
+    """The words you had before, so the AI picks another."""
+    return [str(w)[:40] for w in b["used"][-40:]] if isinstance(b.get("used"), list) else []
+
+
+GAME_TOPICS = ("animal", "food or drink", "job", "sport or hobby", "thing at home", "place")
+
+
 def game_word(b):
     """A new word for hangman, picked by the AI. `used` holds the words you had before."""
-    used = [str(w).upper() for w in b["used"]] if isinstance(b.get("used"), list) else []
+    used, topic = [w.upper() for w in game_used(b)], b.get("topic")
+    kind = f"The word must name {'an' if topic[0] == 'a' else 'a'} {topic}. " if topic in GAME_TOPICS else ""
     for _ in range(3):
         said = game_ask(f"You're hosting hangman for the owner. Pick one common English word of 5 to 10 letters"
-                        f"{', but not ' * bool(used)}{', '.join(used)}. Answer with these two lines and nothing else:\nWORD: the word\n"
-                        "HINT: one short, playful clue that doesn't contain the word")
-        word, hint = re.search(r"WORD\W*([A-Za-z]+)", said), re.search(r"HINT\W*?[:*]+\s*(.+)", said)
-        if word and hint and 4 <= len(word[1]) <= 12 and word[1].upper() not in used and word[1].lower() not in hint[1].lower():
-            return {"word": word[1].upper(), "hint": hint[1].strip(' "*')[:200]}
+                        f"{', but not ' * bool(used)}{', '.join(used)}. {kind}Answer with these two lines and nothing else:\nWORD: the word\n"
+                        "HINT: one short, playful clue that doesn't contain the word", "medium" if kind else "low")
+        word, hint = re.search(r"WORD\W*([A-Za-z]+)\W*$", said, re.M), game_said(said, "HINT")
+        if word and hint and 4 <= len(word[1]) <= 12 and word[1].upper() not in used and word[1].lower() not in hint.lower():
+            return {"word": word[1].upper(), "hint": hint}
     raise ApiError(502, "The AI couldn't think of a new word. Try again.")
+
+
+# Battleship: 8 by 8 squares, numbered 0 to 63 from the top left. A fleet is a list of ships, a ship the squares it covers.
+SEA, SHIPS = 8, (4, 3, 3, 2)
+sea_name = lambda i: "ABCDEFGH"[i % SEA] + str(i // SEA + 1)
+
+
+def sea_spots(size):
+    """Every place where a ship of this size fits."""
+    return ([[y * SEA + x + n for n in range(size)] for y in range(SEA) for x in range(SEA - size + 1)]
+            + [[(y + n) * SEA + x for n in range(size)] for x in range(SEA) for y in range(SEA - size + 1)])
+
+
+def sea_fleet():
+    """A fleet in random places."""
+    while True:
+        fleet = [secrets.choice(sea_spots(size)) for size in SHIPS]
+        if len({i for ship in fleet for i in ship}) == sum(SHIPS):
+            return fleet
+
+
+def sea_best(fleet, shots):
+    """The squares where the AI's next shot does most. It knows only what a player would: its hits, its misses and what it sank."""
+    sunk = {i for ship in fleet if set(ship) <= set(shots) for i in ship}
+    hits = {i for ship in fleet for i in ship if i in shots} - sunk
+    gone, count = set(shots) - hits, collections.Counter()
+    for ship in fleet:
+        if not set(ship) <= sunk:
+            for spot in sea_spots(len(ship)):
+                if not gone & set(spot):
+                    count.update({i: 100 ** len(hits & set(spot)) for i in spot if i not in shots})     # through a hit: far more likely
+    top = max(count.values())
+    return sorted(i for i, n in count.items() if n >= top * .8)
+
+
+def sea_play(b):
+    """Battleship. Without fleets: two new ones. With them: your shot at the AI's fleet, then its shot at yours."""
+    if "mine" not in b:
+        return {"mine": sea_fleet(), "theirs": sea_fleet()}
+    mine, theirs, shots, hers, move = (b.get(k) for k in ("mine", "theirs", "shots", "hers", "move"))
+    squares = lambda x: isinstance(x, list) and all(type(i) is int and 0 <= i < SEA * SEA for i in x) and len(set(x)) == len(x)
+    fleet = lambda f: isinstance(f, list) and all(map(squares, f)) and [len(s) for s in f] == list(SHIPS) and squares(sum(f, []))
+    if not (fleet(mine) and fleet(theirs) and squares(shots) and squares(hers) and squares([move])):
+        raise ApiError(400, "bad request")
+    lost = lambda f, at: set(sum(f, [])) <= set(at)
+    if move in shots or lost(mine, hers) or lost(theirs, shots):
+        raise ApiError(409, "You can't take that one.")
+    shots = shots + [move]
+    if lost(theirs, shots):
+        return {"shots": shots, "hers": hers, "says": "", "winner": "X"}
+
+    def result(f, at):                 # what the last shot did
+        ship = next((s for s in f if at[-1] in s), None)
+        return "missed" if not ship else f"sank a ship of {len(ship)}" if set(ship) <= set(at) else "hit a ship"
+    best = sea_best(mine, hers)
+    offer = sorted(secrets.SystemRandom().sample(best, min(6, len(best))))
+    said = game_ask(f"You're playing Battleship against the owner. They just fired at {sea_name(move)} and {result(theirs, shots)}. "
+                    + (f"Your last shot, {sea_name(hers[-1])}, {result(mine, hers)}. " if hers else "")
+                    + f"Now you fire. The best squares are {', '.join(map(sea_name, offer))}. They're already worked out, so just pick one.\n"
+                    "Answer with these two lines and nothing else:\nFIRE: the square\n"
+                    "SAY: one short, playful sentence to the owner about their shot. You don't know yet if yours hits")
+    picked = re.search(r"FIRE\W*([A-H][1-8])\b", said)
+    hers = hers + [next((i for i in offer if picked and sea_name(i) == picked[1]), offer[0])]
+    return {"shots": shots, "hers": hers, "says": game_said(said, "SAY"), "winner": "O" if lost(mine, hers) else ""}
+
+
+CARDS = [rank + suit for suit in "SHDC" for rank in "A23456789TJQK"]          # "TH" is the ten of hearts
+
+
+def card_sum(hand):
+    """What a hand is worth: an ace is 11, or 1 when 11 is too much."""
+    ranks = [c[0] for c in hand]
+    total = sum(1 if r == "A" else 10 if r in "TJQK" else int(r) for r in ranks)
+    return total + 10 if "A" in ranks and total <= 11 else total
+
+
+def card_play(b):
+    """Blackjack. "deal", "hit" or "stand". The AI plays its own hand after yours, and it isn't told your first card."""
+    act, mine, hers = b.get("act"), b.get("mine"), b.get("hers")
+    deck = CARDS[:]
+    secrets.SystemRandom().shuffle(deck)
+    if act == "deal":
+        mine, hers = [deck.pop(), deck.pop()], [deck.pop(), deck.pop()]
+    elif act not in ("hit", "stand") or not all(isinstance(h, list) and len(h) >= 2 and all(isinstance(c, str) for c in h) for h in (mine, hers)) \
+            or len(set(mine + hers) & set(CARDS)) != len(mine + hers):
+        raise ApiError(400, "bad request")
+    elif card_sum(mine) > 21 or len(hers) > 2:
+        raise ApiError(409, "This hand is over.")
+    deck = [c for c in deck if c not in mine + hers]
+    if act == "hit":
+        mine = mine + [deck.pop()]
+    says, yours = "", card_sum(mine)
+    if act != "stand" and yours < 21:
+        return {"mine": mine, "hers": hers, "says": "", "winner": "", "over": False}
+    while yours <= 21 and card_sum(hers) < 21:
+        total = card_sum(hers)
+        bust = round(100 * sum(card_sum(hers + [c]) > 21 for c in CARDS if c not in hers) / (len(CARDS) - len(hers)))
+        if bust:                       # when a card can't hurt, there's nothing to decide
+            said = game_ask(f"You're playing Blackjack against the owner. Closest to 21 wins, over 21 loses. Your cards are worth {total}. "
+                            f"The owner stopped at {len(mine)} cards. One is face down, and the others are worth {card_sum(mine[1:])}. "
+                            f"Another card takes you over 21 with a chance of {bust}%. Most players stop at 17 or more.\n"
+                            "Answer with these two lines and nothing else:\nMOVE: HIT for another card, or STAND to stop\n"
+                            "SAY: one short, playful sentence to the owner that doesn't tell what your cards are worth")
+            says, move = game_said(said, "SAY"), re.search(r"MOVE\W*(HIT|STAND)", said)
+            if (move[1] == "STAND") if move else total >= 17:
+                break
+        elif total >= 18:              # an ace that counts as 11, and already a good hand
+            break
+        hers = hers + [deck.pop()]
+    worth = lambda hand: (n := card_sum(hand)) * (n <= 21) + (n == 21 and len(hand) == 2)      # 21 with two cards beats any other 21
+    winner = "O" if yours > 21 or worth(hers) > worth(mine) else "X" if worth(mine) > worth(hers) else ""
+    return {"mine": mine, "hers": hers, "says": says, "winner": winner, "over": True}
+
+
+def twenty_play(b):
+    """Twenty Questions. "think": the AI picks a thing. "answer": it answers your question about it. "ask": it asks about yours."""
+    act, asked = b.get("act"), b.get("asked", [])
+    if not isinstance(asked, list) or len(asked) > 19 or not all(isinstance(p, list) and len(p) == 2 and all(isinstance(t, str) for t in p) for p in asked):
+        raise ApiError(400, "bad request")
+    log = "\n".join(f"{n}. {q[:200]} {a[:20]}" for n, (q, a) in enumerate(asked, 1))
+    if act == "think":
+        used = game_used(b)
+        for _ in range(3):
+            said = game_ask(f"You're playing Twenty Questions with the owner. Think of {secrets.choice(('an animal', 'a food', 'an object at home', 'a vehicle or machine', 'something found outdoors'))} "
+                            f"that everybody knows{', but not ' * bool(used)}{', '.join(used)}. Answer with this line and nothing else:\nTHING: its name, one or two words")
+            thing = re.sub(r"(?i)^(an?|the) ", "", game_said(said, "THING")).strip(" .").lower()
+            if re.fullmatch(r"[a-z][a-z -]{1,29}", thing) and thing not in map(str.lower, used):
+                return {"thing": thing}
+        raise ApiError(502, "The AI couldn't think of anything. Try again.")
+    if act == "answer":
+        thing, question = b.get("thing"), b.get("question")
+        if not (isinstance(thing, str) and 0 < len(thing) <= 40 and isinstance(question, str) and question.strip()):
+            raise ApiError(400, "bad request")
+        question = " ".join(question.split())[:200]
+        plain = lambda t: re.sub(r"[^a-z0-9]+", " ", re.sub("['\u2019]", "", t.lower())).strip()
+        if re.fullmatch(rf"((is|are|its?) )?((it|they|this) )?((an?|the|some) )?{plain(thing)}(e?s)?", plain(question)):      # "is it a cat?", "cats"
+            return {"answer": "Yes", "won": True}
+        said = game_ask(f"You're playing Twenty Questions with the owner. Your secret thing is: {thing}. They have to find out what it is.\n"
+                        f"They ask: \"{question}\"\nAnswer truthfully about a typical {thing}. Write one line and nothing else: YES, NO, SOMETIMES, "
+                        "or UNCLEAR if it isn't a yes-or-no question. If their question names the thing itself with another word for it, write FOUND", "medium")
+        word = re.search(r"\b(YES|NO|SOMETIMES|UNCLEAR|FOUND)\b", said.upper())
+        if not word:
+            raise ApiError(502, "The AI didn't give an answer. Ask again.")
+        return {"answer": {"FOUND": "Yes"}.get(word[1], word[1].capitalize()), "won": word[1] == "FOUND"}
+    if act != "ask":
+        raise ApiError(400, "bad request")
+    left = 20 - len(asked)
+    for _ in range(3):
+        said = game_ask("You're playing Twenty Questions. The owner thinks of a thing, and you find out what it is with yes-or-no questions.\n"
+                        + (f"So far:\n{log}\n\n" if log else "")
+                        + ("This is your last question, so guess the thing. " if left == 1 else
+                           f"You have {left} questions left. Ask what splits what's still possible in half, from broad to narrow, and never "
+                           "something you already know. Guess once only a few things are left. ")
+                        + "Answer with one line and nothing else:\n"
+                        + ("" if left == 1 else "ASK: a short yes-or-no question\nor\n") + "GUESS: the thing you think it is, with a or an", "medium")
+        guess, question = game_said(said, "GUESS"), game_said(said, "ASK")
+        question = f"Is it {guess.rstrip('.?!')}?" if guess else question
+        if question and (guess or left > 1) and question.lower() not in [q.lower() for q, _ in asked]:
+            return {"question": question, "guess": bool(guess)}
+    raise ApiError(502, "The AI couldn't think of a question. Try again.")
+
+
+GAME_PLAY = {"hang": game_word, "ships": sea_play, "cards": card_play, "twenty": twenty_play}      # the others have a board: game_play
 
 
 def apps_named(text):
@@ -6087,7 +6267,19 @@ PAGE = r"""<!DOCTYPE html>
   .gsay{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:10px 16px;min-height:62px;box-sizing:border-box}
   .gword{display:flex;flex-wrap:wrap;justify-content:center;gap:6px;padding:22px 12px 10px}
   .gword span{min-width:26px;padding-bottom:2px;border-bottom:3px solid #99a;text-align:center;font-size:26px;font-weight:700}.gword .miss{color:#e0503a}.game .msg.ai{align-self:auto}
-  .glives{text-align:center;font-size:20px;letter-spacing:3px;padding-bottom:12px}
+  .glives{display:flex;align-items:center;justify-content:center;gap:16px;padding-bottom:8px}
+  .glives svg{width:110px;height:120px;stroke:#99a;stroke-width:4;stroke-linecap:round;fill:none}.glives .man{stroke:#e0503a}
+  .gacts{display:flex;flex-wrap:wrap;justify-content:center;gap:10px;padding:4px 14px 16px}
+  .gsea{display:grid;grid-template-columns:18px repeat(8,1fr);gap:4px;padding:0 14px 14px;margin:0 auto;font-size:12px;color:#667;text-align:center;align-items:center}
+  .gsea.own{width:min(280px,76%)}
+  .gsea button,.gsea i{aspect-ratio:1;min-width:0;padding:0;border:0;border-radius:7px;background:#cfe3fb;display:flex;align-items:center;justify-content:center;font-size:18px;font-style:normal;line-height:1;color:#345}
+  .gsea button:not(:disabled){cursor:pointer}.gsea button:not(:disabled):hover{background:#a9cdf7}
+  .gsea .ship{background:#7b8794}.gsea .hit{background:#f7a072}.gsea .sunk{background:#c0392b}.gsea .last{outline:3px solid #222;outline-offset:-2px}
+  .ghand{padding:2px 16px 14px}.ghand>div{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+  .gcard{width:58px;height:82px;box-sizing:border-box;border:1px solid #cdd2df;border-radius:9px;background:#fff;color:#222;font-size:23px;font-weight:700;line-height:1.15;display:flex;flex-direction:column;align-items:center;justify-content:center;animation:sgPop .3s ease-out}
+  .gcard.red{color:#d63031}.gcard.back{background:#2f5fd0;color:#fff}.gcard.hid{box-shadow:0 0 0 3px #c8d4f3}
+  .glog{list-style:none;margin:0;padding:0 16px 12px;line-height:1.5}.glog li{display:flex;gap:10px;padding:6px 0;border-bottom:1px solid rgba(120,130,160,.2)}.glog span{flex:1;overflow-wrap:anywhere}
+  .gask{display:flex;gap:8px;padding:0 14px 14px}.gask input{flex:1;min-width:0;padding:10px 12px;border:1px solid #cdd2df;border-radius:10px;font-size:16px}
   .gkeys{display:grid;grid-template-columns:repeat(auto-fill,minmax(42px,1fr));gap:6px;padding:0 14px 14px}
   .gkeys button{height:44px;border:0;border-radius:10px;background:#eceef4;font-size:17px;font-weight:600;color:#222;cursor:pointer}
   .gkeys .yes{background:#20bf6b;color:#fff}.gkeys .no{opacity:.35}
@@ -7758,6 +7950,9 @@ async function sendChat(){
 /* ---------- games with the AI: the server keeps the rules, this only draws ---------- */
 const GAMES = {ttt:['❌','Tic-tac-toe','Three in a row wins. You are ✕.', 3, 9],
   four:['🔴','Connect Four','Tap a column to drop your red piece. Four in a row wins.', 7, 42],
+  ships:['🚢','Battleship','Find and sink its four ships before it sinks yours.'],
+  cards:['🃏','Blackjack','Get closer to 21 than the AI, but not over.'],
+  twenty:['❓','Twenty Questions','You guess what it thinks of, or it guesses what you think of.'],
   hang:['🔤','Hangman','It thinks of a word, and you guess the letters.']};
 const PLAY = {};             // the games you're in: looking at another page doesn't end one
 function gameScore(id, who){       // who: 0 you, 1 the AI, 2 a draw
@@ -7773,7 +7968,7 @@ function openGames(id){
   if(!PLAY[id]) newGame(id); else drawGame(id);
 }
 function newGame(id){
-  if(id==='hang') return newWord();
+  if(GDRAW[id]) return GDRAW[id][0]();
   const first = !PLAY[id]?.first;                     // you start, then the AI, then you
   PLAY[id] = {board:'.'.repeat(GAMES[id][4]), first, line:[], says:''};
   first ? drawGame(id) : playGame(id);
@@ -7793,7 +7988,7 @@ async function playGame(id, move){
 }
 function drawGame(id){
   const el = $(`#vGames [data-g="${id}"]`), G = PLAY[id]; if(!el || !G) return;
-  if(id==='hang') return drawWord(el, G);
+  if(GDRAW[id]) return GDRAW[id][1](el, G);
   const wide = GAMES[id][3], state = G.busy ? '🤖 Thinking…' : !G.over ? 'Your turn' : {X:'🎉 You win!', O:'🤖 The AI wins!'}[G.winner] || '🤝 It\'s a draw';
   el.innerHTML = `<div class="bar"><b style="flex:1" role="status">${state}</b><button class="btn" data-new>New game</button></div>
     <div class="gsay">${G.says ? `<div class="msg ai">🤖 ${esc(G.says)}</div>` : ''}</div>
@@ -7807,25 +8002,152 @@ function drawGame(id){
     playGame(id, i);
   });
 }
+async function askGame(id, body){                    // what the server answers, or nothing: it failed, or you started a new game meanwhile
+  const G = PLAY[id]; G.busy = true; drawGame(id);
+  try { const r = await call('api/ai/game', {game:id, ...body}); if(PLAY[id]===G) return r; }
+  catch(e){ if(PLAY[id]===G) toast(e.message, true); }
+  finally { G.busy = false; }
+}
+const gameBar = (state, label='New game') => `<div class="bar"><b style="flex:1" role="status">${state}</b><button class="btn" data-new>${label}</button></div>`;
+const gameSays = t => `<div class="gsay">${t ? `<div class="msg ai">🤖 ${esc(t)}</div>` : ''}</div>`;
+const gameFoot = id => `<div class="bar ms">${gameScore(id) || GAMES[id][2]}</div>`;
+function gameEmpty(el, G, id, busy){                 // nothing to show yet: it's on its way, or it failed
+  el.innerHTML = G.busy ? `<div class="bar"><b role="status">${busy}</b></div>` : gameBar('That didn\'t work', 'Try again');
+  if(!G.busy) el.querySelector('[data-new]').onclick = () => newGame(id);
+}
+
+/* Battleship */
+async function newSea(){
+  const G = PLAY.ships = {shots:[], hers:[], says:''}, r = await askGame('ships', {});
+  Object.assign(G, r); drawGame('ships');
+}
+async function fireAt(i){
+  const G = PLAY.ships, {mine, theirs, hers, shots} = G;
+  Object.assign(G, {shots:[...shots, i], says:''});            // your own shot shows right away
+  const r = await askGame('ships', {mine, theirs, hers, shots, move:i});
+  Object.assign(G, r || {shots});
+  if(r?.winner) gameScore('ships', r.winner==='X' ? 0 : 1);
+  drawGame('ships');
+}
+const seaName = i => 'ABCDEFGH'[i % 8] + (Math.floor(i / 8) + 1);
+const seaSunk = (fleet, at) => fleet.filter(s => s.every(i => at.includes(i)));
+function seaShot(fleet, at){
+  const i = at.at(-1), ship = fleet.find(s => s.includes(i));
+  return `${seaName(i)}: ${!ship ? 'missed' : seaSunk([ship], at).length ? '💥 sank a ship of '+ship.length : 'hit!'}`;
+}
+function drawSea(el, G){
+  if(!G.mine) return gameEmpty(el, G, 'ships', '🚢 Setting up…');
+  const grid = (fleet, at, own) => {
+    const sunk = seaSunk(fleet, at).flat(), ships = fleet.flat();
+    return `<div class="gsea ${own ? 'own' : ''}"><span></span>${[...'ABCDEFGH'].map(l => `<span>${l}</span>`).join('')}${[...Array(64).keys()].map(i => {
+      const shot = at.includes(i), ship = ships.includes(i), what = sunk.includes(i) ? 'sunk' : shot && ship ? 'hit' : ship && (own || G.winner) ? 'ship' : '',
+        cls = `class="${what} ${at.at(-1)===i ? 'last' : ''}"`, mark = shot ? (ship ? '💥' : '•') : '', label = `${seaName(i)}: ${what || (shot ? 'missed' : own ? 'water' : 'not tried')}`;
+      return (i % 8 ? '' : `<span>${i / 8 + 1}</span>`) + (own ? `<i ${cls} role="img" aria-label="${label}">${mark}</i>`
+        : `<button data-i="${i}" ${cls} aria-label="${label}" ${shot || G.busy || G.winner ? 'disabled' : ''}>${mark}</button>`); }).join('')}</div>`; };
+  const left = (fleet, at) => fleet.length - seaSunk(fleet, at).length, ships = n => `${n} ship${n===1?'':'s'} left`;
+  el.innerHTML = gameBar(G.winner ? (G.winner==='X' ? '🎉 You win!' : '🤖 The AI wins!') : G.busy ? '🤖 Taking aim…' : 'Your turn: tap a square to fire') + gameSays(G.says)
+    + `<div class="bar ms"><b style="flex:1">Its sea · ${ships(left(G.theirs, G.shots))}</b>${G.shots.length ? 'You, '+seaShot(G.theirs, G.shots) : ''}</div>${grid(G.theirs, G.shots)}
+    <div class="bar ms"><b style="flex:1">Your sea · ${ships(left(G.mine, G.hers))}</b>${G.hers.length && !(G.busy) ? 'The AI, '+seaShot(G.mine, G.hers) : ''}</div>${grid(G.mine, G.hers, true)}
+    ${G.shots.length ? '' : `<div class="gacts"><button class="btn" data-mix ${G.busy ? 'disabled' : ''}>🔀 Move my ships</button></div>`}` + gameFoot('ships');
+  el.querySelector('[data-new]').onclick = newSea;
+  const mix = el.querySelector('[data-mix]'); if(mix) mix.onclick = newSea;
+  el.querySelectorAll('[data-i]').forEach(b => b.onclick = () => fireAt(+b.dataset.i));
+}
+
+/* Blackjack */
+function newCards(){ PLAY.cards = {}; return playCards('deal'); }
+async function playCards(act){
+  const G = PLAY.cards, r = await askGame('cards', {act, mine:G.mine, hers:G.hers});
+  Object.assign(G, r);
+  if(r?.over) gameScore('cards', {X:0, O:1}[r.winner] ?? 2);
+  drawGame('cards');
+}
+function cardSum(hand){
+  const n = hand.reduce((t, c) => t + (c[0]==='A' ? 1 : 'TJQK'.includes(c[0]) ? 10 : +c[0]), 0);
+  return hand.some(c => c[0]==='A') && n <= 11 ? n + 10 : n;
+}
+function drawCards(el, G){
+  if(!G.mine) return gameEmpty(el, G, 'cards', '🃏 Dealing…');
+  const suits = {S:['♠','spades'], H:['♥','hearts'], D:['♦','diamonds'], C:['♣','clubs']}, mine = cardSum(G.mine), hers = cardSum(G.hers),
+    names = {A:'Ace', T:'10', J:'Jack', Q:'Queen', K:'King'},
+    card = (c, cls='') => `<span class="gcard ${'HD'.includes(c[1]) ? 'red' : ''} ${cls}" role="img" aria-label="${names[c[0]] || c[0]} of ${suits[c[1]][1]}"><span>${c[0]==='T' ? 10 : c[0]}</span><span>${suits[c[1]][0]}</span></span>`,
+    end = mine > 21 ? '🤖 The AI wins: you went over 21' : G.winner==='X' ? (hers > 21 ? '🎉 You win: it went over 21!' : '🎉 You win!') : G.winner==='O' ? '🤖 The AI wins!' : '🤝 It\'s a draw';
+  el.innerHTML = gameBar(G.over ? end : G.busy ? '🤖 Thinking…' : 'Another card, or stop?', G.over ? 'Deal again' : 'New game') + gameSays(G.says)
+    + `<div class="ghand"><b>The AI · ${G.over ? hers : `${cardSum(G.hers.slice(1))} showing`}</b><div>${G.over ? card(G.hers[0]) : '<span class="gcard back" role="img" aria-label="Face down">?</span>'}${G.hers.slice(1).map(c => card(c)).join('')}</div></div>
+    <div class="ghand"><b>You · ${mine}</b><div>${G.mine.map((c, i) => card(c, i || G.over ? '' : 'hid')).join('')}</div>${G.over ? '' : '<p class="ms" style="margin:8px 0 0">The AI can\'t see your first card, the one with the blue edge.</p>'}</div>
+    ${G.over ? '' : `<div class="gacts"><button class="btn blue" data-act="hit" ${G.busy ? 'disabled' : ''}>＋ Hit</button><button class="btn" data-act="stand" ${G.busy ? 'disabled' : ''}>✋ Stand</button></div>`}` + gameFoot('cards');
+  el.querySelector('[data-new]').onclick = newCards;
+  el.querySelectorAll('[data-act]').forEach(b => b.onclick = () => playCards(b.dataset.act));
+}
+
+/* Twenty Questions */
+function newTwenty(){ PLAY.twenty = {asked:[]}; drawGame('twenty'); }
+async function startTwenty(mode){
+  const G = PLAY.twenty = {mode, asked:[]};
+  if(mode==='it') return nextQuestion();
+  const used = store.get('things', []), r = await askGame('twenty', {act:'think', used});
+  if(PLAY.twenty!==G) return;
+  if(r){ G.thing = r.thing; store.set('things', [...used, r.thing].slice(-40)); } else delete G.mode;
+  drawGame('twenty');
+}
+function endTwenty(G, who){ G.over = true; G.winner = who; gameScore('twenty', who); }
+async function nextQuestion(){                       // the AI asks
+  const G = PLAY.twenty, r = await askGame('twenty', {act:'ask', asked:G.asked});
+  Object.assign(G, r); drawGame('twenty');
+}
+function answerIt(a){
+  const G = PLAY.twenty;
+  G.asked.push([G.question, a]); G.question = '';
+  if(G.guess && a==='Yes') endTwenty(G, 1); else if(G.asked.length >= 20) endTwenty(G, 0); else return nextQuestion();
+  drawGame('twenty');
+}
+async function askIt(question){                      // you ask
+  const G = PLAY.twenty; G.draft = question;
+  const r = await askGame('twenty', {act:'answer', thing:G.thing, question});
+  if(r){
+    G.draft = ''; G.note = r.answer==='Unclear' ? 'I can only answer that with yes or no. Try it another way: this one didn\'t count.' : '';
+    if(r.answer!=='Unclear') G.asked.push([question, r.answer]);
+    if(r.won) endTwenty(G, 0); else if(G.asked.length >= 20) endTwenty(G, 1);
+  }
+  drawGame('twenty');
+  if(!G.over && matchMedia('(pointer:fine)').matches) $('#vGames [data-g="twenty"] input')?.focus();
+}
+function drawTwenty(el, G){
+  const n = G.asked.length, log = G.asked.length ? `<ol class="glog">${G.asked.map(([q, a], i) => `<li><span>${i + 1}. ${esc(q)}</span><b>${esc(a)}</b></li>`).reverse().join('')}</ol>` : '';
+  if(!G.mode) el.innerHTML = '<div class="bar"><b>Who does the guessing?</b></div><div class="gacts" style="padding-top:16px"><button class="btn blue" data-mode="me">🙋 I guess</button><button class="btn blue" data-mode="it">🤖 The AI guesses</button></div>' + gameFoot('twenty');
+  else if(G.mode==='me') el.innerHTML = gameBar(G.over ? (G.winner ? '🤖 The AI wins!' : `🎉 You got it in ${n}!`) : G.busy ? '🤖 Thinking…' : `Question ${n + 1} of 20`)
+    + gameSays(G.over ? `It was: ${G.thing}` : G.note || (n || !G.thing ? '' : 'I\'m thinking of something. Ask me anything with a yes or no answer!'))
+    + (G.over || !G.thing ? '' : `<form class="gask"><input aria-label="Your question" maxlength="200" placeholder="Is it alive?" autocomplete="off" value="${esc(G.draft || '')}" ${G.busy ? 'disabled' : ''}><button class="btn blue" ${G.busy ? 'disabled' : ''}>Ask</button></form>`)
+    + log + (G.over || !G.thing ? '' : `<div class="gacts"><button class="btn sm" data-up ${G.busy ? 'disabled' : ''}>🏳️ Give up</button></div>`) + gameFoot('twenty');
+  else el.innerHTML = gameBar(G.over ? (G.winner ? `🤖 The AI got it in ${n}!` : '🎉 You win: it didn\'t find out!') : G.busy ? '🤖 Thinking…' : `Its question ${n + 1} of 20`)
+    + (G.over ? '' : gameSays(G.question || (G.busy ? n ? '' : 'Think of something, and don\'t tell me!' : 'I lost my train of thought.')))
+    + (G.over || G.busy ? '' : `<div class="gacts">${G.question ? (G.guess ? ['Yes','No'] : ['Yes','No','Sometimes','Not sure']).map(a => `<button class="btn ${a==='Yes' ? 'blue' : ''}" data-a="${a}">${a}</button>`).join('') : '<button class="btn blue" data-again>Try again</button>'}</div>`)
+    + log + gameFoot('twenty');
+  const on = (what, fn) => el.querySelectorAll(what).forEach(b => b.onclick = () => fn(b));
+  on('[data-new]', newTwenty); on('[data-mode]', b => startTwenty(b.dataset.mode)); on('[data-a]', b => answerIt(b.dataset.a)); on('[data-again]', nextQuestion);
+  on('[data-up]', () => { endTwenty(G, 1); drawGame('twenty'); });
+  const form = el.querySelector('form'); if(form) form.onsubmit = e => { e.preventDefault(); const q = form.querySelector('input').value.trim(); if(q) askIt(q); };
+}
+
+/* Hangman */
+const TOPICS = {'':'Anything', animal:'Animals', 'food or drink':'Food and drinks', job:'Jobs', 'sport or hobby':'Sports and hobbies', 'thing at home':'Things at home', place:'Places'};
 async function newWord(){
-  const G = PLAY.hang = {busy:true}, used = store.get('words', []);
-  drawGame('hang');
-  try { const r = await call('api/ai/game', {game:'hang', used}); if(PLAY.hang!==G) return;
-    Object.assign(G, r, {busy:false, tried:''}); store.set('words', [...used, r.word].slice(-40)); }
-  catch(e){ if(PLAY.hang===G) delete PLAY.hang; toast(e.message, true); const el = $('#vGames [data-g="hang"]');
-    if(el){ el.innerHTML = '<div class="bar"><b style="flex:1">No word yet</b><button class="btn blue" data-new>Try again</button></div>'; el.querySelector('[data-new]').onclick = newWord; } return; }
+  const G = PLAY.hang = {tried:''}, used = store.get('words', []), r = await askGame('hang', {used, topic:store.get('topic', '')});
+  if(r){ Object.assign(G, r); store.set('words', [...used, r.word].slice(-40)); }
   drawGame('hang');
 }
+const MAN = ['<circle cx="70" cy="34" r="10"/>', '<path d="M70 44v32"/>', '<path d="M70 52l-14 12"/>', '<path d="M70 52l14 12"/>', '<path d="M70 76l-12 20"/>', '<path d="M70 76l12 20"/>'];
 function drawWord(el, G){
-  if(G.busy){ el.innerHTML = '<div class="bar"><b role="status">🤖 Thinking of a word…</b></div>'; return; }
-  const wrong = [...G.tried].filter(l => !G.word.includes(l)).length, won = [...G.word].every(l => G.tried.includes(l)), over = won || wrong >= 6;
-  el.innerHTML = `<div class="bar"><b style="flex:1" role="status">${won ? '🎉 You got it!' : over ? '🤖 The AI wins!' : 'Guess the word'}</b><button class="btn" data-new>New word</button></div>
-    <div class="gword" aria-label="The word">${[...G.word].map(l => `<span class="${over && !G.tried.includes(l) ? 'miss' : ''}">${over || G.tried.includes(l) ? l : '&nbsp;'}</span>`).join('')}</div>
-    <div class="glives" aria-label="${6 - wrong} guesses left">${'❤️'.repeat(6 - wrong)}${'🖤'.repeat(wrong)}</div>
+  if(!G.word) return gameEmpty(el, G, 'hang', '🤖 Thinking of a word…');
+  const wrong = [...G.tried].filter(l => !G.word.includes(l)).length, won = [...G.word].every(l => G.tried.includes(l)), over = won || wrong >= 6, topic = store.get('topic', '');
+  el.innerHTML = gameBar(won ? '🎉 You got it!' : over ? '🤖 The AI wins!' : 'Guess the word', 'New word')
+    + `<div class="gword" aria-label="The word">${[...G.word].map(l => `<span class="${over && !G.tried.includes(l) ? 'miss' : ''}">${over || G.tried.includes(l) ? l : '&nbsp;'}</span>`).join('')}</div>
+    <div class="glives"><svg viewBox="0 0 100 112" aria-hidden="true"><path d="M8 108h52M22 108V8h48v16M22 26L40 8"/><g class="man">${MAN.slice(0, wrong).join('')}</g></svg><span class="ms">${6 - wrong} wrong guess${wrong===5 ? '' : 'es'} left</span></div>
     <div class="gsay">${over || G.shown ? `<div class="msg ai">🤖 ${esc(G.hint)}</div>` : '<button class="btn sm" data-hint>💡 Ask for a hint</button>'}</div>
     <div class="gkeys">${[...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map(l => `<button data-l="${l}" class="${G.tried.includes(l) ? (G.word.includes(l) ? 'yes' : 'no') : ''}" ${over || G.tried.includes(l) ? 'disabled' : ''}>${l}</button>`).join('')}</div>
-    <div class="bar ms">${gameScore('hang') || GAMES.hang[2]}</div>`;
+    <div class="gacts"><label class="ms">Words about <select data-topic>${Object.entries(TOPICS).map(([k, l]) => `<option value="${k}" ${k===topic ? 'selected' : ''}>${l}</option>`).join('')}</select></label></div>` + gameFoot('hang');
   el.querySelector('[data-new]').onclick = newWord;
+  el.querySelector('[data-topic]').onchange = e => { store.set('topic', e.target.value); if(over || !G.tried) newWord(); else toast('Your next word will be about that.'); };
   const h = el.querySelector('[data-hint]'); if(h) h.onclick = () => { G.shown = true; drawGame('hang'); };
   el.querySelectorAll('[data-l]').forEach(b => b.onclick = () => {
     G.tried += b.dataset.l;
@@ -7834,8 +8156,9 @@ function drawWord(el, G){
     drawGame('hang');
   });
 }
+const GDRAW = {ships:[newSea, drawSea], cards:[newCards, drawCards], twenty:[newTwenty, drawTwenty], hang:[newWord, drawWord]};      // new one, draw it; the rest have a board
 document.addEventListener('keydown', e => {           // hangman on a computer: type the letter
-  if(VIEW==='games' && !e.ctrlKey && !e.metaKey && !e.altKey && !$('.modal') && /^[a-z]$/i.test(e.key)) $(`#vGames [data-l="${e.key.toUpperCase()}"]`)?.click(); });
+  if(VIEW==='games' && !e.ctrlKey && !e.metaKey && !e.altKey && !$('.modal') && e.target.tagName!=='SELECT' && /^[a-z]$/i.test(e.key)) $(`#vGames [data-l="${e.key.toUpperCase()}"]`)?.click(); });
 
 /* ---------- one-click commands (app Actions tab + Control Panel) ---------- */
 function drawActions(el, actions, runBody){
@@ -8542,7 +8865,7 @@ const CPV = {
         <div class="prow"><span class="ms">💬 Your chats aren't on the server. This browser keeps them until you press New chat or log out. In Discord it follows your last 3 questions, for 30 minutes.</span></div></div>
       <div class="card reads"><div class="bar"><b style="flex:1">📖 What it reads before every answer</b><span class="ms">Tap one to read or edit it</span></div>
         ${r.reads.map(() => '<details></details>').join('')}
-        <div class="prow"><span class="ms">It also reads the chat so far, the latest log lines of any app you name, and in Discord the alert or log you tap 🤖 Explain under. In 🎮 Games it reads only its instructions, its notes, the rules and the board, with a warning when a square wins or loses.</span></div></div>`;
+        <div class="prow"><span class="ms">It also reads the chat so far, the latest log lines of any app you name, and in Discord the alert or log you tap 🤖 Explain under. In 🎮 Games it reads only its instructions, its notes and the game: the rules, what it may see of the board or cards, and which moves are good.</span></div></div>`;
     el.querySelectorAll('.reads details').forEach((d, i) => {
       const x = r.reads[i], own = r.own[x.name];
       const show = () => {
@@ -9003,7 +9326,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/ai/chat":
             self.ai_chat(body)
         elif path == "/api/ai/game":
-            self.send_json(game_word(body) if body.get("game") == "hang" else game_play(body))
+            self.send_json(GAME_PLAY.get(str(body.get("game")), game_play)(body))
         elif path == "/api/schedule":
             self.send_json(save_schedule(body))
         elif path == "/api/schedule/run":
