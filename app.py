@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.34"
+VERSION = "0.9.35"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -5932,7 +5932,7 @@ LOGIN_PAGE = r"""<!DOCTYPE html>
   <input name="password" type="password" placeholder="Password" autocomplete="current-password" required>
   <button>Sign in</button>
 </form>
-<script src="rygan-boot-films.js?v=__BOOT_V__" defer></script>
+<script src="rygan-boot-films.js?v=__BOOT_V__" data-film="__FILM__" defer></script>
 <script>
 // signs in without leaving the page: browsers only allow the animation's sound on the page you clicked
 const form = document.querySelector('form'), btn = form.querySelector('button');
@@ -5953,7 +5953,10 @@ form.onsubmit = async ev => {
   form.style.visibility = 'hidden';       // so the fade ends on the wallpaper, not on this form
   const home = () => location.replace('./');
   if(window.RyganBoot && !matchMedia('(prefers-reduced-motion:reduce)').matches){
-    const done = RyganBoot.play(), skip = document.createElement('button');
+    // another device may have played the film this page got ready, so the server has the last word
+    const ready = document.querySelector('[data-film]').dataset.film;
+    const film = await fetch('api/film?ready=' + ready, {signal:AbortSignal.timeout(3000)}).then(r => r.json()).catch(() => ({}));
+    const done = RyganBoot.play(film.name), skip = document.createElement('button');
     skip.className = 'skip'; skip.textContent = 'Skip'; skip.onclick = home;   // leaving the page stops the sound too
     skip.popover = 'manual'; document.body.append(skip); skip.showPopover?.();   // a popover sits on top of the film
     await done; skip.remove();
@@ -5962,7 +5965,7 @@ form.onsubmit = async ev => {
 };
 </script></body></html>"""
 
-# The player for the sign-in animations, exactly as Betron made it.
+# The player for the sign-in animations, as Betron made it, except that the page can say which film to get first (data-film).
 BOOT_JS = r"""// RYGANLAVALIGHT boot films: full HD, 60 fps, with sound. No dependencies, nothing from the internet.
 // Films live in boot/ beside this file. RyganBoot.play() picks one at random; pass a name from FILMS to choose.
 // play() covers the screen, resolves when it is gone, and never rejects: if a film cannot play, the login just carries on.
@@ -5980,7 +5983,7 @@ window.RyganBoot = (() => {
 
   const v = document.createElement('video');
   v.playsInline = true;
-  let busy = false, next = pick();                                 // chosen now, so it downloads while the password is typed
+  let busy = false, next = document.currentScript.dataset.film || pick();   // chosen now, so it downloads while the password is typed
   load(next).catch(err => console.warn('RyganBoot', err));
   // iPhone only allows sound from a player that was touched during a real tap or key press.
   for (const e of ['click', 'keydown', 'touchend']) addEventListener(e, () => busy || v.load(), { once: true, capture: true });
@@ -6038,6 +6041,9 @@ FILMS = {"star": "4b805b23f7d58dc8baffdcc140b6d235f6d2f11e5a14e78d0372c60a9a1e33
          "jet": "c59ee07abb037dac68d3d8fe8d3c24f472cc61516c2c3c619e5264955071b538"}
 
 
+FILMS_LOCK = threading.Lock()
+
+
 def film_file(name):
     return os.path.join(os.path.dirname(gui_file()), "boot", name + ".mp4")
 
@@ -6065,6 +6071,38 @@ def get_film(name):
         return True
     except (OSError, http.client.HTTPException):
         return False                     # signing in works without it, and films_loop tries again
+
+
+def films_path():
+    return os.path.join(os.path.dirname(CONFIG_PATH), "films.json")
+
+
+def films_left():
+    """(played this round, still to play). Every film plays once, on any device, before one repeats."""
+    try:
+        with open(films_path()) as f:
+            played = [n for n in json.load(f) if n in FILMS]
+    except (OSError, ValueError, TypeError):
+        played = []
+    have = [n for n in FILMS if os.path.isfile(film_file(n))]
+    left = [n for n in have if n not in played]
+    if left:
+        return played, left
+    return [], [n for n in have if n not in played[-1:]] or have      # a new round doesn't open with the film just seen
+
+
+def play_film(ready):
+    """Called as a film starts: the one the page has ready, unless it already played this round."""
+    with FILMS_LOCK:
+        played, left = films_left()
+        if not left:
+            return ""
+        name = ready if ready in left else secrets.choice(left)
+        try:
+            save_file(films_path(), json.dumps(played + [name]))
+        except OSError:
+            pass                         # a full disk may repeat a film, but never holds up signing in
+        return name
 
 
 def films_loop():
@@ -9203,7 +9241,7 @@ class Handler(BaseHTTPRequestHandler):
                 else '<div class="logo">🖥️</div>')
         page = (LOGIN_PAGE.replace("__NAME__", (", " + html_esc(name)) if name else "")
                 .replace("__LOGO__", logo)
-                .replace("__BOOT_V__", BOOT_V)
+                .replace("__BOOT_V__", BOOT_V).replace("__FILM__", secrets.choice(films_left()[1] or [""]))
                 .replace("__TAG__", f'<p class="tag">{html_esc(me["tagline"])}</p>' if me["tagline"] else "")
                 .replace("__HOST__", html_esc(me["title"] or os.uname().nodename))
                 .replace("__ERR__", f'<div class="err">{html_esc(err)}</div>' if err else "")
@@ -9427,6 +9465,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(get_job(q.get("id")))
         elif url.path == "/api/home":
             self.send_json(get_home())
+        elif url.path == "/api/film":
+            self.send_json({"name": play_film(q.get("ready"))})
         elif url.path == "/api/weather":
             self.send_json(weather())
         elif url.path == "/api/geocode":
