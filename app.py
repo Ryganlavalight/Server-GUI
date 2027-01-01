@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.31"
+VERSION = "0.9.32"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -5156,8 +5156,20 @@ def tailscale_info():
     dns = (me.get("DNSName") or "").rstrip(".")
     serve = run(["tailscale", "serve", "status"])
     return {"installed": True, "running": st.get("BackendState") == "Running", "name": dns,
-            "ips": me.get("TailscaleIPs", []), "https": f"https://{dns}" if dns and dns in serve else "",
+            "ips": me.get("TailscaleIPs", []), "https": f"https://{dns}" if dns and re.search(rf"https://{re.escape(dns)}(?![\w.:-])", serve) else "",      # name:5800 is another app
             "port": LISTEN_PORT}
+
+
+@py_step("tailscale serve status")
+def https_result():
+    """`tailscale serve` also ends well when HTTPS still has to be allowed, so look at what's really on."""
+    t = tailscale_info()
+    if t.get("https"):
+        return (f"Your secure address is on:\n{t['https']}\n\nOpen that one from now on. The http:// address keeps working, but there your browser "
+                "won't use the microphone.\nThe phone or computer you open it on needs Tailscale installed and connected too, with your account.\n"
+                "The first time can take a minute. If it doesn't open there, check that MagicDNS is on: https://login.tailscale.com/admin/dns", 0)
+    return ("HTTPS isn't on yet. Is there a https://login.tailscale.com link above? Open it, allow HTTPS, then press this button again.\n"
+            "Without a link: turn it on in the Tailscale admin page (DNS → HTTPS Certificates) first.", 1)
 
 
 def setup_tools():
@@ -5178,10 +5190,10 @@ def setup_tools():
         t.append(act("tshttps", "Turn on HTTPS (Tailscale)", "Gives the dashboard a secure https:// address on your "
                      "Tailscale network, so you can install it as a phone app. Only your Tailscale devices can reach it. "
                      "HTTPS must be turned on once in the Tailscale admin page (DNS → HTTPS Certificates).",
-                     [["tailscale", "serve", "--bg", str(LISTEN_PORT)], ["tailscale", "serve", "status"]],
+                     [["tailscale", "serve", "--bg", str(LISTEN_PORT)], https_result],
                      confirm="Serve the dashboard over HTTPS on your Tailscale network?", group="Remote access"))
         t.append(act("tshttpsoff", "Turn off HTTPS (Tailscale)", "Stops the https:// address. Plain http:// keeps working.",
-                     [["tailscale", "serve", "reset"]], confirm="Turn off the Tailscale HTTPS address?",
+                     [["tailscale", "serve", "--https=443", "off"]], confirm="Turn off the dashboard's Tailscale HTTPS address?",
                      group="Remote access"))
     return t
 
@@ -7990,8 +8002,13 @@ async function talk(){
   // shortcut: Safari can't promise that, and on an iPhone it doesn't listen reliably (WebKit bugs 225298 and 321436), so there the keyboard does it. Try again when it has processLocally.
   if(!local || !isSecureContext){
     cin.focus();
+    const t = !TOUCH && !isSecureContext && await call('api/tailscale').catch(() => null);
+    if(t?.https){      // it's on, but this is still the old address
+      if(confirm(`Your browser only listens on your secure address. Go there now?\n\n${t.https}\n\nIt only opens if Tailscale is installed and connected on this computer, with your account. You sign in to the dashboard once more there.`)) location.href = t.https + '/#/ai';
+      return;
+    }
     return toast(TOUCH ? 'Tap the 🎤 on your keyboard, talk, then tap Send.'
-      : !isSecureContext ? 'Your browser only listens on the https:// address. Turn it on in Control Panel → All tools → Turn on HTTPS (Tailscale).'
+      : !isSecureContext ? 'Your browser only listens on a https:// address. Press Turn on HTTPS (Tailscale) in Control Panel → All tools, then tap 🎤 again.'
       : 'This browser can\'t listen without sending your voice to a company. Chrome on a computer can.', true);
   }
   warmUp();
@@ -8334,7 +8351,7 @@ function showJob(id, title, onDone){
     if(stop) return;
     let j; try { j = await call('api/job?id='+enc(id)); } catch(e){ pre.textContent = e.message; return; }
     const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
-    pre.textContent = j.output || '…'; if(atBottom) pre.scrollTop = pre.scrollHeight;
+    pre.innerHTML = esc(j.output || '…').replace(/https:\/\/(login\.tailscale\.com|[\w.-]+\.ts\.net)(?![\w.-])[^\s<]*/g, '<a href="$&" target="_blank" rel="noopener" style="color:inherit">$&</a>'); if(atBottom) pre.scrollTop = pre.scrollHeight;
     const st = m.querySelector('#jst');
     if(j.done){ st.textContent = j.code===0 ? '✓ Done' : `✗ Finished with a problem (code ${j.code})`; st.className = 'jst ' + (j.code===0?'ok':'bad');
       if(VIEW==='app' && CUR) refreshApp(); onDone && onDone(j.code===0); }

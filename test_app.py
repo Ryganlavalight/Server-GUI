@@ -1772,6 +1772,23 @@ class Audit(unittest.TestCase):
                 app.stack_job("media", "update")
                 self.assertNotIn("--remove-orphans", jobs[-1] + app.docker_update_steps()[-1])
 
+    def test_https_says_if_it_is_really_on(self):
+        self.patch(tailscale_info=lambda: {"https": "https://rygan.tail1.ts.net"})
+        text, code = app.https_result()
+        self.assertIn("https://rygan.tail1.ts.net", text)
+        self.assertEqual(code, 0)
+        self.patch(tailscale_info=lambda: {"installed": True, "https": ""})       # not allowed yet: `tailscale serve` still ends well
+        self.assertEqual(app.https_result()[1], 1)
+
+    def test_https_of_another_app_isnt_the_dashboards(self):
+        other = "https://rygan.tail1.ts.net:5800 (tailnet only)\n|-- / proxy http://127.0.0.1:5800\n"
+        status = json.dumps({"BackendState": "Running", "Self": {"DNSName": "rygan.tail1.ts.net."}})
+        self.patch(run_full=lambda cmd, **k: (0, status, ""), run=lambda cmd: other)
+        with mock.patch.object(app.shutil, "which", return_value="/usr/bin/tailscale"):
+            self.assertEqual(app.tailscale_info()["https"], "")
+            self.patch(run=lambda cmd: "https://rygan.tail1.ts.net (tailnet only)\n|-- / proxy http://127.0.0.1:8080\n\n" + other)
+            self.assertEqual(app.tailscale_info()["https"], "https://rygan.tail1.ts.net")
+
     def test_sign_in_through_tailscale(self):
         self.patch(check_login=lambda user, pw: pw == "right")
         seen = []
