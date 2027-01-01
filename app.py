@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.33"
+VERSION = "0.9.34"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -5967,7 +5967,7 @@ BOOT_JS = r"""// RYGANLAVALIGHT boot films: full HD, 60 fps, with sound. No depe
 // Films live in boot/ beside this file. RyganBoot.play() picks one at random; pass a name from FILMS to choose.
 // play() covers the screen, resolves when it is gone, and never rejects: if a film cannot play, the login just carries on.
 window.RyganBoot = (() => {
-  const FILMS = ['star', 'hack', 'ocean', 'fire', 'storm', 'aurora', 'metal', 'ink', 'frozen', 'hole', 'tank'];
+  const FILMS = ['star', 'hack', 'ocean', 'fire', 'storm', 'aurora', 'metal', 'ink', 'frozen', 'hole', 'tank', 'nova', 'glass', 'jet'];
   const VERSION = 1, WAIT = 8000, FADE = 500;                      // WAIT: longest the login may be held up by a slow download
   const folder = new URL('boot/', document.currentScript.src);
   const pick = () => FILMS[Math.floor(Math.random() * FILMS.length)];
@@ -6020,8 +6020,8 @@ window.RyganBoot = (() => {
 """
 BOOT_V = hashlib.sha256(BOOT_JS.encode()).hexdigest()[:12]   # in its address, so browsers keep it until it changes
 
-# The films are too big for this file (178 MB), and --update downloads only this file. So the dashboard fetches them.
-FILMS_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/a76a5c6d80725464aee758e31b873ea85b66f4d0/boot/"
+# The films are too big for this file (232 MB), and --update downloads only this file. So the dashboard fetches them.
+FILMS_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/20b85a7c97a0af8b7808de32e3dc24b1fb013c84/boot/"
 FILMS = {"star": "4b805b23f7d58dc8baffdcc140b6d235f6d2f11e5a14e78d0372c60a9a1e333a",
          "hack": "f4b93ba0dfe8cdd1ea1848dac57ef655307abf6cd264e2fb1b8f9b813edee134",
          "ocean": "418785a7ddbd62f38ca6962505f614bffb70dbb3fd5b8a83fdd23469310e22e9",
@@ -6032,7 +6032,10 @@ FILMS = {"star": "4b805b23f7d58dc8baffdcc140b6d235f6d2f11e5a14e78d0372c60a9a1e33
          "ink": "041e25b1968d32d10b10cd9778d4024d22aac27f81107a6350b6816526c4ecef",
          "frozen": "f83d115b23ee169a78aabdf11a3e00cf9bd27b64b38b15cf3f38fd26eb94099f",
          "hole": "b63b79cf459ae44afee9d4d061e4633ab71b6029605e69127d4da7397602ec1f",
-         "tank": "95f7b1dee5d313f79045ef310e99d83e23039a4953af106f0a24c5e562ca964e"}
+         "tank": "95f7b1dee5d313f79045ef310e99d83e23039a4953af106f0a24c5e562ca964e",
+         "nova": "787f158ad37622aa240e53887dc83bb0cd08e4fa9742e4f14c554ae8a2f648f6",
+         "glass": "e79f443d3c2187109bf48fb11f0178caa33c774c2831a7eff379aab37e7de128",
+         "jet": "c59ee07abb037dac68d3d8fe8d3c24f472cc61516c2c3c619e5264955071b538"}
 
 
 def film_file(name):
