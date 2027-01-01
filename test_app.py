@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -1788,6 +1789,37 @@ class Audit(unittest.TestCase):
             self.assertEqual(app.tailscale_info()["https"], "")
             self.patch(run=lambda cmd: "https://rygan.tail1.ts.net (tailnet only)\n|-- / proxy http://127.0.0.1:8080\n\n" + other)
             self.assertEqual(app.tailscale_info()["https"], "https://rygan.tail1.ts.net")
+            # the address without a number can be another app's, too. Then no button may take it or turn it off
+            self.patch(run=lambda cmd: "https://rygan.tail1.ts.net (tailnet only)\n|-- / proxy http://127.0.0.1:3000\n\nhttps://rygan.tail1.ts.net:8443\n|-- / proxy http://127.0.0.1:8080\n")
+            self.assertEqual(app.tailscale_info()["https"], "")
+            for name in "tshttps", "tshttpsoff":
+                with mock.patch.object(app.subprocess, "Popen") as ran:
+                    job = app.JOBS[app.start_job(app.setup_tools(), name, None)["job"]]
+                    while not job["done"]:
+                        time.sleep(0.01)
+                self.assertIn("nothing was changed", job["output"])
+                self.assertEqual((job["code"], ran.called), (1, False))
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_the_voice_stays_here_and_out_of_the_microphone(self):
+        voice = app.PAGE.split("/* its voice:")[1].split("addEventListener('pagehide'")[0]
+        fake = """
+            const said = [], told = [], el = {classList:{toggle(){}}, focus(){}}, $ = () => el, esc = x => x, toast = t => told.push(t);
+            const store = {get:(k, d) => d, set(){}}, call = async () => null;
+            let all = [], CHATCTL = null, isSecureContext = true;
+            const window = {speechSynthesis:{getVoices:() => all, speak:u => said.push(u.text + '/' + u.voice?.name), cancel(){}},
+              SpeechRecognition:class { set processLocally(x){} }};
+            globalThis.SpeechSynthesisUtterance = function(text){ this.text = text; };
+            const v = (name, localService, lang) => ({name, voiceURI:name, localService, lang});
+            /* its voice:""" + voice + """
+            const online = v('online', false, LANG), other = v('other', true, 'xx-XX');
+            all = [online, other]; say('One.'); say('Two.');
+            all = [online, other, v('mine', true, LANG)]; say('Three.');
+            EAR = {}; say('Four.'); EAR = SAYING = null;
+            CHATCTL = {}; talk();
+            console.log(JSON.stringify([said, told.length, !!EAR]));"""
+        out = subprocess.run(["node", "-e", fake], capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), '[["Three./mine"],2,false]', out.stderr)
 
     def test_sign_in_through_tailscale(self):
         self.patch(check_login=lambda user, pw: pw == "right")

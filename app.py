@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.32"
+VERSION = "0.9.33"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -3582,6 +3582,7 @@ def start_job(actions, action_id, param):
             except ApiError as e:
                 job["output"] += str(e) + "\n"
                 code = 1
+                break
             job["output"] += "\n"
             if code not in (0, None) and step is not a["steps"][-1] and not callable(step):
                 job["output"] += f"Stopped: that step failed (code {code}).\n"
@@ -5154,10 +5155,20 @@ def tailscale_info():
         return {"installed": True, "running": False}
     me = st.get("Self", {})
     dns = (me.get("DNSName") or "").rstrip(".")
-    serve = run(["tailscale", "serve", "status"])
+    here = re.search(rf"https://{re.escape(dns)}(?![\w.:-]).*((?:\n\|--.*)*)", run(["tailscale", "serve", "status"])) if dns else None      # name:5800 is another app
+    ours = bool(here and re.search(rf"\|-- / +proxy http://(127\.0\.0\.1|localhost):{LISTEN_PORT}\b", here[1]))
     return {"installed": True, "running": st.get("BackendState") == "Running", "name": dns,
-            "ips": me.get("TailscaleIPs", []), "https": f"https://{dns}" if dns and re.search(rf"https://{re.escape(dns)}(?![\w.:-])", serve) else "",      # name:5800 is another app
+            "ips": me.get("TailscaleIPs", []), "https": f"https://{dns}" if ours else "", "https_taken": bool(here and not ours),
             "port": LISTEN_PORT}
+
+
+@py_step("tailscale serve status")
+def https_free():
+    """The server has one https:// address without a number at its end. Leave it alone if it belongs to another app."""
+    if tailscale_info().get("https_taken"):
+        raise ApiError(409, "Another app on this server uses that https:// address, so nothing was changed. "
+                       "If you don't need it there any more, type this in the Terminal: sudo tailscale serve --https=443 off")
+    return "", 0
 
 
 @py_step("tailscale serve status")
@@ -5190,10 +5201,10 @@ def setup_tools():
         t.append(act("tshttps", "Turn on HTTPS (Tailscale)", "Gives the dashboard a secure https:// address on your "
                      "Tailscale network, so you can install it as a phone app. Only your Tailscale devices can reach it. "
                      "HTTPS must be turned on once in the Tailscale admin page (DNS → HTTPS Certificates).",
-                     [["tailscale", "serve", "--bg", str(LISTEN_PORT)], https_result],
+                     [https_free, ["tailscale", "serve", "--bg", str(LISTEN_PORT)], https_result],
                      confirm="Serve the dashboard over HTTPS on your Tailscale network?", group="Remote access"))
         t.append(act("tshttpsoff", "Turn off HTTPS (Tailscale)", "Stops the https:// address. Plain http:// keeps working.",
-                     [["tailscale", "serve", "--https=443", "off"]], confirm="Turn off the dashboard's Tailscale HTTPS address?",
+                     [https_free, ["tailscale", "serve", "--https=443", "off"]], confirm="Turn off the dashboard's Tailscale HTTPS address?",
                      group="Remote access"))
     return t
 
@@ -7966,6 +7977,7 @@ function drawChat(stay){
 const TTS = window.speechSynthesis, LISTEN = window.SpeechRecognition || window.webkitSpeechRecognition, LANG = navigator.language || 'en-US';
 const TOUCH = navigator.maxTouchPoints > 0;
 let SAYING = null, EAR = null;       // what it's reading out loud, and the microphone while it listens
+let TOLD = false;            // that it has no voice here: once is enough
 const voices = () => TTS.getVoices().filter(v => v.localService && v.lang.slice(0, 2)===LANG.slice(0, 2));     // the others send the text to a company
 const voiceOn = () => TTS && store.get('voice', 'on')!=='off';
 function drawVoice(){
@@ -7983,9 +7995,12 @@ const speakable = s => s.replace(/```[\s\S]*?(```|$)/g, '\nThe rest is on your s
   .split(/\n+|(?<=[.!?])\s+/).map(x => x.trim()).filter(x => /[\p{L}\p{N}]/u.test(x));
 function say(text){
   hush();
-  if(!voiceOn()) return;
+  if(EAR || !voiceOn()) return;      // the microphone would hear it
   const mine = voices(), v = mine.find(x => x.voiceURI===store.get('voice')) || mine.find(x => x.default) || mine[0];
-  if(!v && TTS.getVoices().length) return toast('This browser only has online voices, so the AI stays silent here.', true);
+  if(!v && TTS.getVoices().length){
+    if(!TOLD) toast('This device has no voice of its own in your language, so the AI stays silent here.', true);
+    TOLD = true; return;
+  }
   const all = speakable(text).map(x => Object.assign(new SpeechSynthesisUtterance(x), v ? {voice:v, lang:v.lang} : {lang:LANG}));    // by sentence: Chrome cuts long ones off
   if(!all.length) return;
   SAYING = all;
@@ -7998,6 +8013,7 @@ function warmUp(){ if(voiceOn()) TTS.speak(new SpeechSynthesisUtterance(' ')); }
 async function talk(){
   if(SAYING) return hush();
   if(EAR) return EAR.done();
+  if(CHATCTL) return toast('It\'s still answering. Tap 🎤 again when it\'s done.');
   const cin = $('#cin'), local = LISTEN && 'processLocally' in LISTEN.prototype;      // only a browser that can promise your voice stays here
   // shortcut: Safari can't promise that, and on an iPhone it doesn't listen reliably (WebKit bugs 225298 and 321436), so there the keyboard does it. Try again when it has processLocally.
   if(!local || !isSecureContext){
@@ -8053,7 +8069,7 @@ async function openChat(){
     <div class="cbox"><textarea id="cin" rows="1" placeholder="Message your AI…"></textarea><button class="btn" id="cmic"></button><button class="btn blue" id="csend">Send</button></div></div>`;
   drawChat(); drawVoice();
   $('#cmic').onclick = talk;
-  $('#cvoice').onchange = e => { store.set('voice', e.target.value); e.target.value==='off' ? hush() : say('Hi! This is how I sound.'); };
+  $('#cvoice').onchange = e => { store.set('voice', e.target.value); TOLD = false; e.target.value==='off' ? hush() : say('Hi! This is how I sound.'); };
   const cin = $('#cin');
   cin.oninput = () => { cin.style.height = 'auto'; cin.style.height = Math.min(cin.scrollHeight, 160) + 'px'; };
   cin.onkeydown = e => {      // Enter sends on a computer; on a phone it makes a new line and you tap Send
