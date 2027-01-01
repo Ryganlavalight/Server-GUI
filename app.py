@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.30"
+VERSION = "0.9.31"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -6355,7 +6355,8 @@ PAGE = r"""<!DOCTYPE html>
   .msg pre{background:#14161f;color:#d6deeb;padding:10px;border-radius:8px;overflow-x:auto;white-space:pre;margin:6px 0}
   .msg code{background:rgba(0,0,0,.08);padding:1px 4px;border-radius:4px}
   .cbox{display:flex;gap:8px;padding:10px;border-top:1px solid #eee;align-items:flex-end}
-  .cbox textarea{flex:1;resize:none;font:inherit;font-size:16px;padding:8px 14px;border:1px solid #ddd;border-radius:18px;outline:none}
+  #cvoice{max-width:118px}#cmic.on{background:#e74c3c;color:#fff}
+  .cbox textarea{flex:1;min-width:0;resize:none;font:inherit;font-size:16px;padding:8px 14px;border:1px solid #ddd;border-radius:18px;outline:none}
   .tst{font-size:13px;color:#aab}.tst.ok{color:#34c759}
   #term{flex:1;min-height:0;padding:6px 0 0 8px}
   .tkeys{display:none;gap:5px;padding:6px;background:#1f2230;overflow-x:auto}
@@ -6508,7 +6509,7 @@ PAGE = r"""<!DOCTYPE html>
     .tbar .ms,.tbar .tl{display:none}.tbar .btn{padding:6px 10px}
     #grid[data-isz=s],#cats[data-isz=s] .grid{grid-template-columns:repeat(5,1fr)}#grid[data-isz=l],#cats[data-isz=l] .grid{grid-template-columns:repeat(3,1fr)}
     .termwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom));border-radius:10px}
-    .chatwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom))}.msg{max-width:92%}.hm{display:none}
+    .chatwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom))}.msg{max-width:92%}.hm{display:none}#cvoice{max-width:56px}#cnew{min-width:38px}
     .tkeys{display:flex}
     body.termview main{padding-left:6px;padding-right:6px}
     .subtabs{display:flex;overflow-x:auto;white-space:nowrap;scrollbar-width:none}.subtabs .pill{flex:none}
@@ -6638,6 +6639,7 @@ function intro(){ document.body.classList.add('intro'); clearTimeout(INTRO_T); I
 function show(view){
   if(VIEW !== view) intro();
   VIEW = view;
+  if(view!=='ai') quiet();
   const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', store:'#vStore', terminal:'#vTerm', control:'#vCP', ai:'#vAI', games:'#vGames'};
   Object.entries(V).forEach(([k,sel]) => $(sel).hidden = k!==view);
   $('#nav').querySelectorAll('button[data-t]').forEach(b => b.classList.toggle('on', b.dataset.t===(view==='games' ? 'ai' : view)));
@@ -7948,6 +7950,73 @@ function drawChat(stay){
   log.scrollTop = stay ? top : log.scrollHeight;
   $('#csend').textContent = CHATCTL ? '■ Stop' : 'Send';
 }
+/* its voice: this phone or computer reads the answers out loud and turns your talking into text, so nothing goes to another company */
+const TTS = window.speechSynthesis, LISTEN = window.SpeechRecognition || window.webkitSpeechRecognition, LANG = navigator.language || 'en-US';
+const APPLE = /^Apple/.test(navigator.vendor), TOUCH = navigator.maxTouchPoints > 0;
+let SAYING = null, EAR = null;       // what it's reading out loud, and the microphone while it listens
+const voices = () => TTS.getVoices().filter(v => v.localService && v.lang.slice(0, 2)===LANG.slice(0, 2));     // the others send the text to a company
+const voiceOn = () => TTS && store.get('voice', 'on')!=='off';
+function drawVoice(){
+  const mic = $('#cmic'), pick = $('#cvoice'); if(!mic) return;
+  mic.textContent = EAR || SAYING ? '■' : '🎤'; mic.classList.toggle('on', !!EAR);
+  mic.title = mic.ariaLabel = EAR ? 'Done talking: send it' : SAYING ? 'Stop reading out loud' : 'Talk to it';
+  $('#cin').placeholder = EAR ? 'Listening…' : 'Message your AI…';
+  if(!TTS) return pick.hidden = true;
+  const now = store.get('voice', 'on'), all = [['on', '🔊 Voice on'], ['off', '🔇 Voice off'], ...voices().map(v => [v.voiceURI, `🔊 ${v.name} (${v.lang})`])];
+  pick.innerHTML = all.map(([id, name]) => `<option value="${esc(id)}" ${id===now?'selected':''}>${esc(name)}</option>`).join('');
+}
+const speakable = s => s.replace(/```[\s\S]*?(```|$)/g, '\nThe rest is on your screen.\n')      // a command read out loud is no use
+  .replace(/^[ \t|:-]+$/gm, '').replace(/^[ \t]*\||\|[ \t]*$/gm, '').replace(/ *\| */g, ', ').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/https?:\/\/\S+/g, 'a link')
+  .replace(/^[ \t]*[-•][ \t]+/gm, '').replace(/[*`#>]+/g, '').replace(/_/g, ' ').replace(/\p{Extended_Pictographic}|\uFE0F|\u200D/gu, '')
+  .split(/\n+|(?<=[.!?])\s+/).map(x => x.trim()).filter(x => /[\p{L}\p{N}]/u.test(x));
+function say(text){
+  hush();
+  if(!voiceOn()) return;
+  const mine = voices(), v = mine.find(x => x.voiceURI===store.get('voice')) || mine.find(x => x.default) || mine[0];
+  if(!v && TTS.getVoices().length) return toast('This browser only has online voices, so the AI stays silent here.', true);
+  const all = speakable(text).map(x => Object.assign(new SpeechSynthesisUtterance(x), v ? {voice:v, lang:v.lang} : {lang:LANG}));    // by sentence: Chrome cuts long ones off
+  if(!all.length) return;
+  SAYING = all;
+  all.at(-1).onend = all.at(-1).onerror = () => { if(SAYING===all){ SAYING = null; drawVoice(); } };
+  all.forEach(u => TTS.speak(u)); drawVoice();
+}
+function hush(){ SAYING = null; if(TTS?.speaking || TTS?.pending) TTS.cancel(); drawVoice(); }
+function quiet(){ const e = EAR; EAR = null; e?.abort(); hush(); }      // when you leave the chat
+function warmUp(){ if(voiceOn()) TTS.speak(new SpeechSynthesisUtterance(' ')); }      // an iPhone only talks later if it may start during your tap
+async function talk(){
+  if(SAYING) return hush();
+  if(EAR) return EAR.done();
+  const cin = $('#cin'), local = LISTEN && 'processLocally' in LISTEN.prototype;
+  // shortcut: an iPhone's browser can't listen reliably (WebKit bugs 225298 and 321436), so there its keyboard does. Try again when those are fixed.
+  if(APPLE && TOUCH || !LISTEN || !isSecureContext || !(local || APPLE)){
+    cin.focus();
+    return toast(TOUCH ? 'Tap the 🎤 on your keyboard, talk, then tap Send.'
+      : !isSecureContext ? 'Your browser only listens on the https:// address. Turn it on in Control Panel → All tools → Turn on HTTPS (Tailscale).'
+      : 'This browser can\'t listen without sending your voice to a company. Chrome on a computer can.', true);
+  }
+  warmUp();
+  const ear = EAR = new LISTEN(), had = cin.value.trim();
+  ear.lang = LANG; ear.interimResults = true; drawVoice();
+  const end = () => { if(EAR===ear){ EAR = null; drawVoice(); } };
+  ear.done = () => { ear.stop(); setTimeout(ear.onend, 1500); };      // in case it never says it stopped
+  ear.onresult = e => { if(EAR!==ear) return; cin.value = [had, ...[...e.results].map(r => r[0].transcript.trim())].filter(Boolean).join(' '); cin.oninput(); };
+  ear.onerror = e => { if(EAR!==ear) return; end();
+    toast(e.error==='no-speech' ? 'I didn\'t hear anything.' : e.error==='not-allowed' ? 'Allow the microphone for this page in your browser first.' : 'Listening didn\'t work: ' + e.error, true); };
+  ear.onend = () => { if(EAR!==ear) return; end(); if(cin.value.trim()!==had) sendChat(); };
+  try {
+    if(local){
+      const want = {langs:[LANG], processLocally:true}, can = await LISTEN.available(want);
+      if(can!=='available'){
+        if(can!=='unavailable') toast('Getting your language once, so your voice stays on this computer…');
+        if(can==='unavailable' || !await LISTEN.install(want)) throw new Error('This browser can\'t listen in your language without sending your voice to a company.');
+      }
+      ear.processLocally = true;
+    }
+    if(EAR===ear) ear.start();
+  } catch(e){ if(EAR===ear){ end(); toast(e.message, true); } }
+}
+addEventListener('pagehide', () => quiet());
+if(TTS) TTS.onvoiceschanged = drawVoice;
 async function openChat(){
   if($('#clog')) return;      // already open: keep what you typed and where you were, like the Terminal
   let d; try { d = await call('api/discord'); } catch(e){ return toast(e.message, true); }
@@ -7963,21 +8032,25 @@ async function openChat(){
     <div class="bar"><b>🤖 AI chat</b><span style="flex:1"></span>
       <a class="btn sm" href="#/games" title="Play a game with it">🎮 Games</a>
       <a class="btn sm" href="#/control/ai" title="Its notes, where it lives and what it reads">🧠<span class="hm">&nbsp;${esc(d.ai_model)}</span></a>
-      <button class="btn sm" id="cnew">＋ New chat</button></div>
+      <select class="btn sm" id="cvoice" aria-label="Its voice" title="Read answers out loud"></select>
+      <button class="btn sm" id="cnew">＋<span class="hm">&nbsp;New chat</span></button></div>
     <div id="clog"></div>
-    <div class="cbox"><textarea id="cin" rows="1" placeholder="Message the AI on your server…"></textarea><button class="btn blue" id="csend">Send</button></div></div>`;
-  drawChat();
+    <div class="cbox"><textarea id="cin" rows="1" placeholder="Message your AI…"></textarea><button class="btn" id="cmic"></button><button class="btn blue" id="csend">Send</button></div></div>`;
+  drawChat(); drawVoice();
+  $('#cmic').onclick = talk;
+  $('#cvoice').onchange = e => { store.set('voice', e.target.value); e.target.value==='off' ? hush() : say('Hi! This is how I sound.'); };
   const cin = $('#cin');
   cin.oninput = () => { cin.style.height = 'auto'; cin.style.height = Math.min(cin.scrollHeight, 160) + 'px'; };
   cin.onkeydown = e => {      // Enter sends on a computer; on a phone it makes a new line and you tap Send
     if(e.key==='Enter' && !e.shiftKey && !e.isComposing && matchMedia('(pointer:fine)').matches){ e.preventDefault(); sendChat(); } };
   cin.onpaste = e => { const t = (e.clipboardData?.getData('text') || '').replace(/\r\n?/g, '\n').trim(); if(t.length > 40) PASTES.push(t); };
   $('#csend').onclick = () => CHATCTL ? CHATCTL.abort() : sendChat();
-  $('#cnew').onclick = () => { CHATCTL?.abort(); CHAT = []; store.set('chat', CHAT); drawChat(); };
+  $('#cnew').onclick = () => { quiet(); CHATCTL?.abort(); CHAT = []; store.set('chat', CHAT); drawChat(); };
 }
 async function sendChat(){
   const cin = $('#cin'), q = cin.value.trim();
   if(!q || CHATCTL) return;
+  quiet(); warmUp();
   cin.value = ''; cin.oninput();
   const ans = {role:'assistant', content:''}, live = () => CHAT[CHAT.length - 1] === ans;    // not live once New chat is pressed
   CHAT.push({role:'user', content:q, typed:PASTES.reduce((s, p) => s.split(p).join(' '), q)}, ans);
@@ -8007,6 +8080,7 @@ async function sendChat(){
     }
     if(!done) throw new Error('The AI stopped before it finished.');
     if(!ans.content) throw new Error('The AI gave no answer. Try asking another way.');
+    if(live() && VIEW==='ai') say(ans.content);
   } catch(e){
     if(e.name !== 'AbortError') toast(e.message, true);
   } finally {

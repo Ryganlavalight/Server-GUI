@@ -58,6 +58,9 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   **/ask** in Discord, or tap **🤖 Explain** under an alert, log or security summary for a plain-English answer.
   It runs on your own server, so there's no AI bill. **It looks things up by itself:** ask "are my drives healthy?" or "why did
   Sonarr stop?" and it presses the dashboard's look-only buttons and reads app logs until it knows, then says what it looked at.
+  **It can talk:** the AI chat page reads its answers out loud with a voice from your own phone or computer (pick one, or **🔇 Voice off**).
+  Tap **🎤** to talk to it: in Chrome or Safari on a computer, over https. On an iPhone you use the 🎤 on the keyboard.
+  Your voice never goes to the server, and the page won't use a browser that can only send it to a company
   It can't press a button that changes something. **It remembers:** tell it something about your server ("6 fans pull
   air in and 4 push it out") and it notes it by itself, for every new chat, on the page and in Discord.
   **Control Panel → 🤖 AI** shows all of it: whether it's awake, its notes (fix one, forget one, add one), the files it
