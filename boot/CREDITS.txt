@@ -1,0 +1,14 @@
+Credits for the boot films
+
+F-22 (jet.mp4): 3D model "F22 Raptor FREE" by NLM, licensed under CC BY 4.0, with changed materials and lighting.
+https://sketchfab.com/3d-models/f22-raptor-free-2a64abf0866a405c865466c7642ca689
+https://creativecommons.org/licenses/by/4.0/
+
+Sounds in Frozen, Black hole, Supernova, Bullet and F-22 (frozen, hole, nova, glass, jet): "Oculus Audio Pack 01" by Oculus VR, LLC, licensed under CC BY 4.0. Files renamed to the UCS naming convention; OGG previews transcoded from the original WAVs; slowed, filtered and mixed here.
+https://developers.meta.com/vr/downloads/package/oculus-audio-pack-1/
+https://creativecommons.org/licenses/by/4.0/
+
+Wind and waterfall: Moodist sound collection (Pixabay Content License or CC0).
+Glass breaking: m1a2t3z4, gevaroy, C_Rogers, ngruber and Agaxly on Freesound (CC0).
+Aircraft flybys: laribum, mffm and zolopher on Freesound (CC0).
+Explosions, thunder and gunshot: CC0.
