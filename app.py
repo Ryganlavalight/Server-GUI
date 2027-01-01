@@ -7952,15 +7952,15 @@ function drawChat(stay){
 }
 /* its voice: this phone or computer reads the answers out loud and turns your talking into text, so nothing goes to another company */
 const TTS = window.speechSynthesis, LISTEN = window.SpeechRecognition || window.webkitSpeechRecognition, LANG = navigator.language || 'en-US';
-const APPLE = /^Apple/.test(navigator.vendor), TOUCH = navigator.maxTouchPoints > 0;
+const TOUCH = navigator.maxTouchPoints > 0;
 let SAYING = null, EAR = null;       // what it's reading out loud, and the microphone while it listens
 const voices = () => TTS.getVoices().filter(v => v.localService && v.lang.slice(0, 2)===LANG.slice(0, 2));     // the others send the text to a company
 const voiceOn = () => TTS && store.get('voice', 'on')!=='off';
 function drawVoice(){
   const mic = $('#cmic'), pick = $('#cvoice'); if(!mic) return;
   mic.textContent = EAR || SAYING ? '■' : '🎤'; mic.classList.toggle('on', !!EAR);
-  mic.title = mic.ariaLabel = EAR ? 'Done talking: send it' : SAYING ? 'Stop reading out loud' : 'Talk to it';
-  $('#cin').placeholder = EAR ? 'Listening…' : 'Message your AI…';
+  mic.title = mic.ariaLabel = EAR ? 'Done talking: send it' : SAYING ? 'Stop reading out loud' : LISTEN && 'processLocally' in LISTEN.prototype ? 'Talk to it. Your voice stays on this computer' : 'Talk to it';
+  $('#cin').placeholder = EAR ? 'Listening, only on this computer…' : 'Message your AI…';
   if(!TTS) return pick.hidden = true;
   const now = store.get('voice', 'on'), all = [['on', '🔊 Voice on'], ['off', '🔇 Voice off'], ...voices().map(v => [v.voiceURI, `🔊 ${v.name} (${v.lang})`])];
   pick.innerHTML = all.map(([id, name]) => `<option value="${esc(id)}" ${id===now?'selected':''}>${esc(name)}</option>`).join('');
@@ -7986,9 +7986,9 @@ function warmUp(){ if(voiceOn()) TTS.speak(new SpeechSynthesisUtterance(' ')); }
 async function talk(){
   if(SAYING) return hush();
   if(EAR) return EAR.done();
-  const cin = $('#cin'), local = LISTEN && 'processLocally' in LISTEN.prototype;
-  // shortcut: an iPhone's browser can't listen reliably (WebKit bugs 225298 and 321436), so there its keyboard does. Try again when those are fixed.
-  if(APPLE && TOUCH || !LISTEN || !isSecureContext || !(local || APPLE)){
+  const cin = $('#cin'), local = LISTEN && 'processLocally' in LISTEN.prototype;      // only a browser that can promise your voice stays here
+  // shortcut: Safari can't promise that, and on an iPhone it doesn't listen reliably (WebKit bugs 225298 and 321436), so there the keyboard does it. Try again when it has processLocally.
+  if(!local || !isSecureContext){
     cin.focus();
     return toast(TOUCH ? 'Tap the 🎤 on your keyboard, talk, then tap Send.'
       : !isSecureContext ? 'Your browser only listens on the https:// address. Turn it on in Control Panel → All tools → Turn on HTTPS (Tailscale).'
@@ -8004,14 +8004,12 @@ async function talk(){
     toast(e.error==='no-speech' ? 'I didn\'t hear anything.' : e.error==='not-allowed' ? 'Allow the microphone for this page in your browser first.' : 'Listening didn\'t work: ' + e.error, true); };
   ear.onend = () => { if(EAR!==ear) return; end(); if(cin.value.trim()!==had) sendChat(); };
   try {
-    if(local){
-      const want = {langs:[LANG], processLocally:true}, can = await LISTEN.available(want);
-      if(can!=='available'){
-        if(can!=='unavailable') toast('Getting your language once, so your voice stays on this computer…');
-        if(can==='unavailable' || !await LISTEN.install(want)) throw new Error('This browser can\'t listen in your language without sending your voice to a company.');
-      }
-      ear.processLocally = true;
+    const want = {langs:[LANG], processLocally:true}, can = await LISTEN.available(want);
+    if(can!=='available'){
+      if(can!=='unavailable') toast('Getting your language once, so your voice stays on this computer…');
+      if(can==='unavailable' || !await LISTEN.install(want)) throw new Error('This browser can\'t listen in your language without sending your voice to a company.');
     }
+    ear.processLocally = true;
     if(EAR===ear) ear.start();
   } catch(e){ if(EAR===ear){ end(); toast(e.message, true); } }
 }
