@@ -209,6 +209,28 @@ class ReviewFixes(unittest.TestCase):
         h.login_page()
         self.assertIn(f'src="rygan-boot-films.js?v={app.BOOT_V}"', sent[-1][1])
 
+    def test_every_boot_film_plays_once_before_any_repeats(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(app, "CONFIG_PATH", os.path.join(d, "config.json")), \
+                mock.patch.object(app, "gui_file", lambda: os.path.join(d, "app.py")):
+            self.assertEqual(app.play_film("ink"), "")                            # nothing downloaded yet
+            os.mkdir(os.path.join(d, "boot"))
+            for n in list(app.FILMS)[1:]:
+                open(app.film_file(n), "w").close()
+            self.assertEqual(app.play_film("ink"), "ink")
+            self.assertNotEqual(app.play_film("ink"), "ink")                      # another device had it ready too
+            open(app.film_file(list(app.FILMS)[0]), "w").close()                  # a new film joins the round
+            app.films_left()                                                      # opening the page uses nothing up
+            for _ in range(len(app.FILMS) - 2):
+                last = app.play_film("../x")
+            with open(app.films_path()) as f:
+                self.assertEqual(sorted(json.load(f)), sorted(app.FILMS))
+            self.assertNotIn(last, app.films_left()[1])                           # never the same one twice in a row
+            self.assertNotEqual(app.play_film(last), last)
+            self.assertEqual(len(app.films_left()[0]), 1)                         # and a new round has begun
+            with open(app.films_path(), "w") as f:
+                f.write("5")
+            self.assertEqual(len(app.films_left()[1]), len(app.FILMS))            # a broken file just starts over
+
     def test_boot_films_are_fetched_checked_and_public(self):
         films = re.search(r"const FILMS = \[(.*?)\]", app.BOOT_JS).group(1)
         self.assertEqual(re.findall(r"\w+", films), list(app.FILMS))          # the player and the server know the same ones
