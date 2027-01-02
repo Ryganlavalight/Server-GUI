@@ -1904,6 +1904,42 @@ class Audit(unittest.TestCase):
         self.assertEqual(get(f, "1-2,4-5")[::2], (200, b"0123456789"))             # several parts at once: it gets all of it
         self.assertEqual(get(self.file("empty", b""))[::2], (200, b""))
 
+    def test_calendar(self):
+        self.patch(CONFIG_PATH=self.d + "/etc/config.json", CONFIG={})
+        copy = {"page": "<html><head><title>x</title></head><body>Loading your saved ticks\u2026</body></html>",
+                "ticks": {"run": {"ticks": {"a": True}, "note": "</script><b>"}}, "at": "2027-01-01T00:00:00Z"}
+        github, asked = [copy], []
+
+        def get(url, headers):
+            asked.append((url, headers["Authorization"]))
+            if isinstance(github[0], Exception):
+                raise github[0]
+            return {"login": "sam"} if url.endswith("/user") else github[0]
+        self.patch(get_json=get)
+        port = self.server()
+        self.assertEqual(self.ask(port, "GET /calendar HTTP/1.0\n\n")[0], 404)
+        self.refused(400, app.set_calendar, {"key": "x\r\nHost: evil"})
+        self.assertEqual(asked, [])
+        key = "github_pat_" + "a" * 30
+        self.assertTrue(app.set_calendar({"key": key})["set"])
+        self.assertEqual(asked[-1], ("https://api.github.com/repos/sam/my-calendar/contents/calendar.json", "Bearer " + key))
+        self.assertEqual(os.stat(self.d + "/etc/calendar.json").st_mode & 0o777, 0o600)
+        self.assertNotIn(key, json.dumps(app.calendar_public()))
+        code, head, body = self.ask(port, "GET /calendar HTTP/1.0\n\n")
+        self.assertEqual(code, 200)
+        self.assertIn("sandbox allow-scripts", head)                               # opened by itself it's walled off, too
+        self.assertNotIn("allow-same-origin", head)
+        self.assertEqual(body.count(b"</script>"), 1)                              # a tick's text can't end the script
+        self.assertIn(b"open this calendar in Claude", body)
+        for bad in (OSError("no internet"), urllib.error.HTTPError("", 401, "", {}, None), {"page": 1}):
+            github[0] = bad
+            self.assertTrue(app.set_calendar({})["error"])
+            self.assertEqual(self.ask(port, "GET /calendar HTTP/1.0\n\n")[2], body)      # the last copy stays
+        self.refused(502, app.set_calendar, {"key": key})                          # a new key that doesn't work changes nothing
+        self.assertTrue(app.calendar_public()["set"])
+        self.assertFalse(app.set_calendar({"off": True})["set"])
+        self.assertFalse(os.path.exists(self.d + "/etc/calendar.json"))
+
     def test_tool_list_is_made_once(self):
         with mock.patch.object(app, "server_tools", side_effect=lambda: [app.act("reboot", "", "", [])]) as made:
             app.discord_tools()

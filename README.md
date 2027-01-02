@@ -70,6 +70,9 @@ A simple web dashboard for an Ubuntu/Debian server, so you don't have to live in
   Questions and hangman against it.
   The AI picks its moves and words, and the dashboard keeps the board and the cards and points out the good moves, because it
   overlooks those by itself. It never sees your ships or your face-down card. Your scores stay in that browser
+- **🗓️ Calendar** (under **More**): a copy of your calendar page from Claude, with its ticks. A scheduled Claude task saves it twice a day in
+  `my-calendar`, a private repository on your GitHub, and the dashboard checks there every 30 minutes with a key that can only read it.
+  It's for looking: tick things off in Claude. If GitHub can't be reached, the last copy stays up
 - **Files:** browse, edit, upload (button or drag & drop), new file/folder, rename, delete to trash. **🗑 Trash** shows where each
   thing was, and **↩ Restore** puts it back (never over something newer). In the editor, **🕘 Old versions** brings back an earlier save
 - **⚙ Settings:** choose what the home screen shows (clock, date, weather, CPU, memory, disk, temperature,
@@ -173,6 +176,8 @@ A sign-in only works from the device address it was made from, since the other w
 dashboard's cookie too. This also works through Tailscale's HTTPS. If your device's address changes, it asks you to sign in again.
 Sign-ins are kept in `/etc/server-gui/sessions.json` (root only, scrambled) so a restart doesn't sign you out.
 The terminal downloads xterm.js once from registry.npmjs.org and checks it against a fixed checksum before using it.
+The calendar page and its GitHub key are in `/etc/server-gui/calendar.json`, root only. The page runs walled off from the dashboard,
+so nothing in it can press a button or see your sign-in. It loads its two fonts from Google.
 The Discord bot only obeys the person who made it (anyone else gets a polite no), restarts nothing without
 your tap, and keeps its token in `/etc/server-gui/discord.json`, root only. It connects out to Discord, so no port is opened.
 **/run** is off until you turn it on with your dashboard password. It runs as the Terminal's account (not root
