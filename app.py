@@ -6671,6 +6671,7 @@ PAGE = r"""<!DOCTYPE html>
     .chatwrap{height:calc(100dvh - 150px - env(safe-area-inset-bottom))}.msg{max-width:92%}.hm{display:none}#cvoice{max-width:56px}#cnew{min-width:38px}
     .tkeys{display:flex}
     body.termview main{padding-left:6px;padding-right:6px}
+    .calframe{height:calc(100dvh - 250px - env(safe-area-inset-bottom))}
     .subtabs{display:flex;overflow-x:auto;white-space:nowrap;scrollbar-width:none}.subtabs .pill{flex:none}
     .stk .sa{width:100%}.stk .sa .btn{flex:1}
     .modal .card.form{height:100%;max-height:none}
