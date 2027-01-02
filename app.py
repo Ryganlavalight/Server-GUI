@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.35"
+VERSION = "0.9.36"
 UPDATE_URL = "https://raw.githubusercontent.com/Ryganlavalight/Server-GUI/main/app.py"
 NEWEST_URL = "https://api.github.com/repos/Ryganlavalight/Server-GUI/commits/main"
 STARTED = time.time()                      # tells an open page when the dashboard has restarted
@@ -3787,6 +3787,99 @@ def geocode(q):
                          "lat": r["latitude"], "lon": r["longitude"]} for r in d.get("results", [])]}
 
 
+# ---------------------------------------------------------------- calendar: a copy of the owner's Claude calendar page
+
+CALENDAR_REPO = "my-calendar"              # private, on the owner's GitHub: a scheduled Claude task puts calendar.json there
+CALENDAR_LOCK = threading.Lock()
+# The page runs walled off (sandbox): it can't reach the dashboard, its sign-in or the internet, except for its fonts
+CALENDAR_CSP = ("sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'none'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src data:; frame-ancestors 'self'")
+# Stands in for Claude's storage. "fromCache" makes the page show the ticks but keeps them locked: a tick here wouldn't reach Claude
+CALENDAR_JS = """<base target="_blank"><script>document.documentElement.dataset.theme = 'dark';
+{ const T = __TICKS__, docs = Object.entries(T).map(([id, d]) => ({id, data: () => d}));
+  window.claude = {use: async () => ({collection: () => ({onSnapshot: f => f({docs, metadata: {fromCache: true}})})})}; }</script>"""
+
+
+def get_calendar():
+    try:
+        with open(discord_path("calendar.json")) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def calendar_public():
+    d = get_calendar()
+    return {"set": bool(d.get("key")), "repo": CALENDAR_REPO, "at": (d.get("copy") or {}).get("at", ""),
+            "checked": d.get("checked", 0), "error": d.get("error", "")}
+
+
+def calendar_fetch(key):
+    """The newest copy from GitHub."""
+    h = {"Authorization": "Bearer " + key, "Accept": "application/vnd.github.raw+json"}
+    try:
+        me = get_json("https://api.github.com/user", headers=h)["login"]
+        d = get_json(f"https://api.github.com/repos/{me}/{CALENDAR_REPO}/contents/calendar.json", headers=h)
+    except urllib.error.HTTPError as e:
+        raise ApiError(400, {401: "GitHub says this key is wrong or has expired. Make a new one.",
+                             404: f"This key can't see {CALENDAR_REPO}, or the first copy isn't there yet."}.get(e.code, f"GitHub said no ({e.code})."))
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:
+        raise ApiError(502, f"Couldn't get the calendar from GitHub ({type(e).__name__}).")
+    if not (isinstance(d, dict) and isinstance(d.get("page"), str) and isinstance(d.get("ticks"), dict) and isinstance(d.get("at"), str)):
+        raise ApiError(502, "The copy on GitHub isn't a calendar.")
+    return d
+
+
+def calendar_refresh():
+    """Get the newest copy. When that fails the last one stays."""
+    with CALENDAR_LOCK:
+        d = get_calendar()
+        if not d.get("key"):
+            return
+        try:
+            d["copy"], d["error"] = calendar_fetch(d["key"]), ""
+        except ApiError as e:
+            d["error"] = str(e)
+        d["checked"] = time.time()
+        save_file(discord_path("calendar.json"), json.dumps(d))
+
+
+def set_calendar(body):
+    if body.get("off"):
+        with CALENDAR_LOCK, contextlib.suppress(FileNotFoundError):
+            os.remove(discord_path("calendar.json"))
+    elif body.get("key"):
+        key = str(body["key"]).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]{20,255}", key):
+            raise ApiError(400, "That doesn't look like a GitHub key. It starts with github_pat_.")
+        with CALENDAR_LOCK:
+            save_file(discord_path("calendar.json"), json.dumps({"key": key, "copy": calendar_fetch(key), "checked": time.time()}))
+    else:
+        calendar_refresh()
+    return calendar_public()
+
+
+def calendar_page():
+    c = get_calendar().get("copy")
+    if not c:
+        raise ApiError(404, "no calendar yet")
+    page = c["page"]
+    for said in ("Loading your saved ticks\u2026", "Your saved ticks can't be reached yet."):
+        page = page.replace(said, "To tick things off, open this calendar in Claude.")
+    head = CALENDAR_JS.replace("__TICKS__", json.dumps(c["ticks"]).replace("<", "\\u003c"))
+    return re.sub(r"<head[^>]*>", lambda m: m[0] + head, page, count=1)
+
+
+def calendar_loop():
+    while True:
+        try:
+            calendar_refresh()
+        except Exception as e:
+            print(f"Calendar: {e}", flush=True)
+        time.sleep(1800)
+
+
 def listening_ports(pids):
     """TCP ports the given processes are listening on (read from /proc, no tools needed)."""
     by_inode = {}
@@ -6427,6 +6520,8 @@ PAGE = r"""<!DOCTYPE html>
   .tk{flex:none;border:0;background:#2c3042;color:#fff;border-radius:7px;padding:9px 12px;font-size:14px;min-width:40px}
   .tk.on{background:var(--accent)}
   body.termview footer{display:none}
+  .calbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:10px;font-size:13px}.calbar span{flex:1 1 300px}.calbar .pill{margin:0}
+  .calframe{display:block;width:100%;height:calc(100dvh - 190px);min-height:420px;border:0;border-radius:14px;background:#0b1726}
   .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin:6px 0 22px;flex-wrap:wrap}
   #time{font-weight:300;line-height:1;letter-spacing:-1px;text-shadow:0 2px 12px rgba(0,0,0,.3)}
   #date{font-size:16px;color:#dfe2f2;margin-top:6px}
@@ -6606,6 +6701,7 @@ PAGE = r"""<!DOCTYPE html>
     <button class="pill" data-t="monitor"><i>📊</i><span>Monitor</span></button>
     <button class="pill" data-t="files"><i>📁</i><span>Files</span></button>
     <div id="navMore">
+      <button class="pill" data-t="calendar"><i>🗓️</i><span>Calendar</span></button>
       <button class="pill" data-t="ai"><i>🤖</i><span>AI chat</span></button>
       <button class="pill" data-t="control"><i>🎛️</i><span>Control Panel</span></button>
       <button class="pill" data-t="terminal"><i>💻</i><span>Terminal</span></button>
@@ -6641,6 +6737,7 @@ PAGE = r"""<!DOCTYPE html>
   <section id="vCP" hidden></section>
   <section id="vAI" hidden></section>
   <section id="vGames" hidden></section>
+  <section id="vCal" hidden></section>
 </main>
 <footer>Server GUI v__VERSION__</footer>
 <div id="toast"></div>
@@ -6688,6 +6785,7 @@ function route(){
   else if(parts[0]==='docker'){ store.set('filter','docker'); location.replace('#/apps'); return; }
   else if(parts[0]==='terminal'){ show('terminal'); openTerminal(); }
   else if(parts[0]==='ai'){ show('ai'); openChat(); }
+  else if(parts[0]==='calendar'){ show('calendar'); openCalendar(); }
   else if(parts[0]==='games'){ show('games'); openGames(parts[1]); }
   else if(parts[0]==='control'){ show('control'); openControl(parts[1]); }
   else if(parts[0]==='files'){
@@ -6704,10 +6802,10 @@ function show(view){
   if(VIEW !== view) intro();
   VIEW = view;
   if(view!=='ai') quiet();
-  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', store:'#vStore', terminal:'#vTerm', control:'#vCP', ai:'#vAI', games:'#vGames'};
+  const V = {apps:'#vApps', files:'#vFiles', app:'#vApp', monitor:'#vMon', updates:'#vUpd', settings:'#vSet', store:'#vStore', terminal:'#vTerm', control:'#vCP', ai:'#vAI', games:'#vGames', calendar:'#vCal'};
   Object.entries(V).forEach(([k,sel]) => $(sel).hidden = k!==view);
   $('#nav').querySelectorAll('button[data-t]').forEach(b => b.classList.toggle('on', b.dataset.t===(view==='games' ? 'ai' : view)));
-  $('#moreBtn').classList.toggle('on', ['updates','settings','terminal','control','ai','games'].includes(view));
+  $('#moreBtn').classList.toggle('on', ['calendar','updates','settings','terminal','control','ai','games'].includes(view));
   window.scrollTo(0, 0);
   document.body.classList.toggle('termview', view==='terminal');
 }
@@ -7031,7 +7129,7 @@ function score(q, text){
 }
 function paletteItems(q){
   const items = [];
-  const pages = [['🏠','Home / Apps','#/apps'],['📊','Monitor (Task Manager)','#/monitor'],['📁','Files','#/files'],
+  const pages = [['🏠','Home / Apps','#/apps'],['📊','Monitor (Task Manager)','#/monitor'],['📁','Files','#/files'],['🗓️','Calendar','#/calendar'],
     ['🛍️','App Store','#/store'],['🐳','Docker apps','#/docker'],['💻','Terminal','#/terminal'],['🤖','AI chat','#/ai'],['🎮','Games with the AI','#/games'],['🎛️','Control Panel','#/control'],['👤','Users','#/control/users'],['🗂️','File sharing','#/control/shares'],
     ['🔌','Devices & drives','#/control/devices'],['🖥️','Hardware & power','#/control/hardware'],['🔧','Server commands','#/control/server'],['🌐','Network','#/control/network'],
     ['🛡️','Security & firewall','#/control/security'],['📜','Logs','#/control/logs'],['🕐','Date & time','#/control/time'],['🧠','AI notes and files','#/control/ai'],['📋','Processes','#/monitor/processes'],['📅','History graphs','#/monitor/history'],['🧰','All tools','#/control/tools'],['⬆️','Updates','#/updates'],['⚙️','Settings','#/settings'],['🗑️','Trash','#/files?p='+enc(TRASH)]];
@@ -8159,6 +8257,32 @@ async function sendChat(){
     if(live() && !ans.content){ CHAT.splice(-2); const c = $('#cin'); if(c && !c.value){ c.value = q; c.oninput(); } }   // nothing came: your message goes back in the box
     CHATCTL = null; store.set('chat', CHAT.slice(-100)); drawChat(true);
   }
+}
+
+/* ---------- calendar: a copy of your Claude calendar ---------- */
+async function openCalendar(){
+  const el = $('#vCal'); let c;
+  try { c = await call('api/calendar'); } catch(e){ el.innerHTML = `<div class="card settings"><p>${esc(e.message)}</p></div>`; return; }
+  const send = async (b, body, done) => { b.disabled = true;
+    try { const r = await call('api/calendar', body); toast(r.error || done, !!r.error); if(VIEW==='calendar') openCalendar(); }
+    catch(e){ toast(e.message, true); b.disabled = false; } };
+  if(!c.set){
+    const link = 'https://github.com/settings/personal-access-tokens/new?name=Calendar+on+my+server&description=Lets+my+dashboard+read+my+calendar&expires_in=none&contents=read';
+    el.innerHTML = `<div class="card settings"><h3>🗓️ Calendar</h3>
+      <p>Shows your calendar from Claude. Claude puts a copy in <b>${esc(c.repo)}</b>, your private place on GitHub, and this page reads it from there. It needs a key once:</p>
+      <div class="srow"><span class="sl">1. Make a key</span><a class="btn" href="${link}" target="_blank" rel="noopener">Open GitHub ↗</a></div>
+      <p>There, under <b>Repository access</b>, pick <b>Only select repositories</b> and choose <b>${esc(c.repo)}</b>. Then tap <b>Generate token</b> and copy it. The key can only read that one place.</p>
+      <div class="srow"><label class="sl" for="calKey">2. Paste it</label><input type="password" class="find" id="calKey" style="max-width:320px" autocomplete="off" placeholder="github_pat_…"></div>
+      <div class="srow"><button class="btn blue" id="calSave">Show my calendar</button></div></div>`;
+    $('#calSave').onclick = e => send(e.target, {key:$('#calKey').value || ' '}, 'Calendar connected');
+    return; }
+  const at = new Date(c.at), old = Date.now() - at > 864e5;
+  el.innerHTML = `<div class="calbar"><span>${old ? '⚠️ ' : ''}Copied from Claude ${esc(at.toLocaleString([], {weekday:'short', month:'short', day:'numeric', hour:'numeric', minute:'2-digit'}))}${
+      old ? '. A newer copy should be here by now' : ''}${c.error ? ' · ⚠️ ' + esc(c.error) : ''}</span>
+    <button class="pill" id="calNow">↻ Check now</button><button class="pill" id="calOff">Disconnect</button></div>
+    <iframe class="calframe" title="Your calendar" src="calendar" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"></iframe>`;
+  $('#calNow').onclick = e => send(e.target, {}, 'This is the newest copy');
+  $('#calOff').onclick = e => confirm('Take the calendar and its key off this server? Your calendar in Claude stays.') && send(e.target, {off:true}, 'Calendar disconnected');
 }
 
 /* ---------- games with the AI: the server keeps the rules, this only draws ---------- */
@@ -9469,6 +9593,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"name": play_film(q.get("ready"))})
         elif url.path == "/api/weather":
             self.send_json(weather())
+        elif url.path == "/api/calendar":
+            self.send_json(calendar_public())
+        elif url.path == "/calendar":
+            data = calendar_page().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", CALENDAR_CSP)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
         elif url.path == "/api/geocode":
             self.send_json(geocode(q.get("q")))
         elif url.path == "/icon":
@@ -9575,6 +9711,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(fn(body))
         elif path == "/api/terminal":
             self.send_json(set_terminal(body))
+        elif path == "/api/calendar":
+            self.send_json(set_calendar(body))
         elif path == "/api/fan":
             self.send_json(set_fan(body))
         elif path == "/api/discord":
@@ -9728,6 +9866,7 @@ def main():
     threading.Thread(target=schedule_loop, daemon=True).start()
     threading.Thread(target=drive_loop, daemon=True).start()
     threading.Thread(target=history_loop, daemon=True).start()
+    threading.Thread(target=calendar_loop, daemon=True).start()
     if has_login:
         threading.Thread(target=films_loop, daemon=True).start()
     discord_start()
